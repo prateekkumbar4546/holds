@@ -1,0 +1,131 @@
+{
+  "caught": 12,
+  "total": 12,
+  "variants": [
+    {
+      "variant": "cap rounds up",
+      "detected": true,
+      "verdict": "FAILED",
+      "cases_run": 273,
+      "counterexample": {
+        "args": "(1, 37)",
+        "result": "1"
+      }
+    },
+    {
+      "variant": "cap off by one",
+      "detected": true,
+      "verdict": "FAILED",
+      "cases_run": 1,
+      "counterexample": {
+        "args": "(0, 0)",
+        "result": "1"
+      }
+    },
+    {
+      "variant": "cap via float",
+      "detected": true,
+      "verdict": "FAILED",
+      "cases_run": 76,
+      "counterexample": {
+        "args": "(682450999832070, 4541)",
+        "result": "309900999023743",
+        "original_args": "(682450999832070, 4541)"
+      }
+    },
+    {
+      "variant": "cap ignores bps",
+      "detected": true,
+      "verdict": "FAILED",
+      "cases_run": 679,
+      "counterexample": {
+        "args": "(2, 5032)",
+        "result": "0"
+      }
+    },
+    {
+      "variant": "quantile sorts, loses median",
+      "detected": true,
+      "verdict": "FAILED",
+      "cases_run": 45,
+      "counterexample": {
+        "args": "(-5, 1, -5)",
+        "result": "(0, 0, 1)"
+      }
+    },
+    {
+      "variant": "quantile no clamp",
+      "detected": true,
+      "verdict": "FAILED",
+      "cases_run": 1,
+      "counterexample": {
+        "args": "(-5, -5, -5)",
+        "result": "(-5, -5, -5)"
+      }
+    },
+    {
+      "variant": "quantile swaps tails",
+      "detected": true,
+      "verdict": "FAILED",
+      "cases_run": 3,
+      "counterexample": {
+        "args": "(-5, -5, 1)",
+        "result": "(0, 0, 0)"
+      }
+    },
+    {
+      "variant": "quantile mean anchor",
+      "detected": true,
+      "verdict": "FAILED",
+      "cases_run": 7,
+      "counterexample": {
+        "args": "(-5, -5, 13)",
+        "result": "(0, 1, 13)"
+      }
+    },
+    {
+      "variant": "chunk drops last",
+      "detected": true,
+      "verdict": "FAILED",
+      "cases_run": 2,
+      "counterexample": {
+        "args": "([[], [0]], 1)",
+        "result": "[[[]]]",
+        "original_args": "([[1], [9], [0], [7], [4], [8], [3], [3], [7]], 4)"
+      }
+    },
+    {
+      "variant": "chunk off by one",
+      "detected": true,
+      "verdict": "FAILED",
+      "cases_run": 2,
+      "counterexample": {
+        "args": "([[], []], 1)",
+        "result": "[[[], []]]",
+        "original_args": "([[1], [9], [0], [7], [4], [8], [3], [3], [7]], 4)"
+      }
+    },
+    {
+      "variant": "chunk reverses order",
+      "detected": true,
+      "verdict": "FAILED",
+      "cases_run": 2,
+      "counterexample": {
+        "args": "([[0], [1]], 1)",
+        "result": "[[[1]], [[0]]]",
+        "original_args": "([[1], [9], [0], [7], [4], [8], [3], [3], [7]], 4)"
+      }
+    },
+    {
+      "variant": "chunk duplicates boundary",
+      "detected": true,
+      "verdict": "FAILED",
+      "cases_run": 2,
+      "counterexample": {
+        "args": "([[], [0]], 2)",
+        "result": "[[[], [0]], [[0]]]",
+        "original_args": "([[1], [9], [0], [7], [4], [8], [3], [3], [7]], 4)"
+      }
+    }
+  ]
+}

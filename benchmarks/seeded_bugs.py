@@ -1,0 +1,169 @@
+"""Seeded-bug benchmark: can contract checking catch plausible but
+wrong implementations?
+
+Twelve buggy variants of the case-study components, each the kind of
+mistake a fast implementation makes: rounding the wrong way, sorting
+away the median anchor, dropping a chunk boundary row, and so on.
+Each variant is checked against the same contract as the correct
+version. Detection means a concrete counterexample was found.
+
+Run: PYTHONPATH=src:examples python3 benchmarks/seeded_bugs.py
+Writes benchmarks/results.json and prints a table.
+"""
+import json
+import os
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..",
+                                "examples"))
+
+from holds import Contract, check, ints, lists_of_ints, prove_bounded
+from case_studies import cap_value_cents, repair_quantiles, chunk_rows
+
+CAP = cap_value_cents.__contract__
+QUANT = repair_quantiles.__contract__
+CHUNK = chunk_rows.__contract__
+
+
+def cap_rounds_up(equity, bps):
+    return -(-equity * bps // 10_000)
+
+
+def cap_off_by_one(equity, bps):
+    return equity * bps // 10_000 + 1
+
+
+def cap_float(equity, bps):
+    return int(equity * (bps / 10_000))
+
+
+def cap_ignores_bps(equity, bps):
+    return equity // 4
+
+
+def quant_sorts(p10, p50, p90):
+    return tuple(sorted((max(0, p10), max(0, p50), max(0, p90))))
+
+
+def quant_no_clamp(p10, p50, p90):
+    med = p50
+    return (min(p10, med), med, max(p90, med))
+
+
+def quant_swaps_tails(p10, p50, p90):
+    med = max(0, p50)
+    return (min(max(0, p90), med), med, max(p10, med))
+
+
+def quant_mean_anchor(p10, p50, p90):
+    med = max(0, (p10 + p50 + p90) // 3)
+    return (min(max(0, p10), med), med, max(p90, med))
+
+
+def chunk_drops_last(rows, chunk):
+    parts = [rows[i:i + chunk]
+             for i in range(0, len(rows), chunk)]
+    return parts[:-1] if len(parts) > 1 else parts
+
+
+def chunk_off_by_one(rows, chunk):
+    return [rows[i:i + chunk + 1]
+            for i in range(0, len(rows), chunk + 1)]
+
+
+def chunk_reverses(rows, chunk):
+    return [rows[i:i + chunk]
+            for i in range(0, len(rows), chunk)][::-1]
+
+
+def chunk_duplicates_boundary(rows, chunk):
+    parts = []
+    i = 0
+    while i < len(rows):
+        parts.append(rows[i:i + chunk])
+        i += max(1, chunk - 1)
+    return parts
+
+
+VARIANTS = [
+    ("cap rounds up", cap_rounds_up, CAP,
+     lambda: prove_bounded(cap_rounds_up,
+                           [range(0, 500), range(0, 10_001, 37)],
+                           contract=CAP)),
+    ("cap off by one", cap_off_by_one, CAP,
+     lambda: prove_bounded(cap_off_by_one,
+                           [range(0, 500), range(0, 10_001, 37)],
+                           contract=CAP)),
+    ("cap via float", cap_float, CAP,
+     lambda: check(cap_float,
+                   [ints(0, 10**15), ints(0, 10_000)],
+                   cases=2000, seed=7, contract=CAP)),
+    ("cap ignores bps", cap_ignores_bps, CAP,
+     lambda: prove_bounded(cap_ignores_bps,
+                           [range(0, 500), range(0, 10_001, 37)],
+                           contract=CAP)),
+    ("quantile sorts, loses median", quant_sorts, QUANT,
+     lambda: prove_bounded(quant_sorts,
+                           [range(-5, 60, 3)] * 3, contract=QUANT)),
+    ("quantile no clamp", quant_no_clamp, QUANT,
+     lambda: prove_bounded(quant_no_clamp,
+                           [range(-5, 60, 3)] * 3, contract=QUANT)),
+    ("quantile swaps tails", quant_swaps_tails, QUANT,
+     lambda: prove_bounded(quant_swaps_tails,
+                           [range(-5, 60, 3)] * 3, contract=QUANT)),
+    ("quantile mean anchor", quant_mean_anchor, QUANT,
+     lambda: prove_bounded(quant_mean_anchor,
+                           [range(-5, 60, 3)] * 3, contract=QUANT)),
+    ("chunk drops last", chunk_drops_last, CHUNK,
+     lambda: check(chunk_drops_last,
+                   [lambda rng: [[rng.randint(0, 9)]
+                                 for _ in range(rng.randint(0, 9))],
+                    ints(1, 4)],
+                   cases=500, seed=3, contract=CHUNK)),
+    ("chunk off by one", chunk_off_by_one, CHUNK,
+     lambda: check(chunk_off_by_one,
+                   [lambda rng: [[rng.randint(0, 9)]
+                                 for _ in range(rng.randint(0, 9))],
+                    ints(1, 4)],
+                   cases=500, seed=3, contract=CHUNK)),
+    ("chunk reverses order", chunk_reverses, CHUNK,
+     lambda: check(chunk_reverses,
+                   [lambda rng: [[rng.randint(0, 9)]
+                                 for _ in range(rng.randint(0, 9))],
+                    ints(1, 4)],
+                   cases=500, seed=3, contract=CHUNK)),
+    ("chunk duplicates boundary", chunk_duplicates_boundary, CHUNK,
+     lambda: check(chunk_duplicates_boundary,
+                   [lambda rng: [[rng.randint(0, 9)]
+                                 for _ in range(rng.randint(0, 9))],
+                    ints(1, 4)],
+                   cases=500, seed=3, contract=CHUNK)),
+]
+
+
+def main():
+    rows = []
+    for name, fn, _c, run in VARIANTS:
+        report = run()
+        detected = str(report.verdict) == "FAILED"
+        rows.append({
+            "variant": name,
+            "detected": detected,
+            "verdict": str(report.verdict),
+            "cases_run": report.cases_run,
+            "counterexample": report.counterexample,
+        })
+        print(f"{name:32s} {'CAUGHT' if detected else 'MISSED'} "
+              f"cases={report.cases_run}")
+    caught = sum(r["detected"] for r in rows)
+    print(f"\n{caught}/{len(rows)} seeded bugs caught")
+    out = os.path.join(os.path.dirname(__file__), "results.json")
+    with open(out, "w") as fh:
+        json.dump({"caught": caught, "total": len(rows),
+                   "variants": rows}, fh, indent=2)
+    return 0 if caught == len(rows) else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

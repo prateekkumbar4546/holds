@@ -1,0 +1,112 @@
+import os
+import sys
+import unittest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..",
+                                "examples"))
+
+from holds import (Contract, ContractViolation, Verdict, check,
+                   contract, ints, prove_bounded)
+from case_studies import (cap_value_cents, chunk_rows,
+                          csv_round_trip, repair_quantiles)
+
+
+class TestEnforcement(unittest.TestCase):
+    def test_requires_enforced(self):
+        with self.assertRaises(ContractViolation):
+            cap_value_cents(-1, 100)
+
+    def test_ensures_enforced(self):
+        @contract(ensures=lambda x, r: r > x)
+        def bad(x):
+            return x
+        with self.assertRaises(ContractViolation):
+            bad(1)
+
+    def test_good_call_passes(self):
+        self.assertEqual(cap_value_cents(10_000, 2_500), 2_500)
+
+
+class TestBoundedProof(unittest.TestCase):
+    def test_cap_proved_bounded(self):
+        report = prove_bounded(
+            cap_value_cents,
+            [range(0, 2_000), range(0, 10_001, 13)])
+        self.assertEqual(report.verdict, Verdict.PROVED_BOUNDED)
+        self.assertGreater(report.cases_run, 100_000)
+        self.assertIsNotNone(report.domain_size)
+
+    def test_quantiles_proved_bounded(self):
+        report = prove_bounded(repair_quantiles,
+                               [range(-10, 121, 2)] * 3)
+        self.assertEqual(report.verdict, Verdict.PROVED_BOUNDED)
+
+    def test_domain_too_large_refused(self):
+        with self.assertRaises(ValueError):
+            prove_bounded(cap_value_cents,
+                          [range(10**6), range(10**6)])
+
+
+class TestCounterexampleSearch(unittest.TestCase):
+    def test_buggy_cap_caught_and_shrunk(self):
+        def rounds_up(equity, bps):
+            return -(-equity * bps // 10_000)
+        report = check(rounds_up, [ints(0, 100_000),
+                                   ints(0, 10_000)],
+                       cases=500, seed=1,
+                       contract=cap_value_cents.__contract__)
+        self.assertEqual(report.verdict, Verdict.FAILED)
+        self.assertIsNotNone(report.counterexample)
+
+    def test_chunk_conservation_tested(self):
+        report = check(
+            chunk_rows,
+            [lambda rng: [[rng.randint(0, 9), rng.randint(0, 9)]
+                          for _ in range(rng.randint(0, 12))],
+             ints(1, 5)],
+            cases=1000, seed=42)
+        self.assertEqual(report.verdict, Verdict.TESTED)
+        self.assertEqual(report.seed, 42)
+
+    def test_csv_round_trip(self):
+        import random
+        import string
+        alphabet = string.ascii_letters + ',"\r\n '
+        report = check(
+            csv_round_trip,
+            [lambda rng: "".join(rng.choice(alphabet)
+                                 for _ in range(rng.randint(0, 12)))],
+            cases=2000, seed=5)
+        self.assertEqual(report.verdict, Verdict.TESTED)
+
+
+class TestVacuity(unittest.TestCase):
+    def test_vacuous_contract_flagged(self):
+        @contract(ensures=lambda x, r: True)
+        def anything(x):
+            return x + 1
+        report = check(anything, [ints(0, 100)], cases=100, seed=0)
+        self.assertEqual(report.verdict, Verdict.VACUOUS)
+
+    def test_real_contract_not_vacuous(self):
+        report = prove_bounded(cap_value_cents,
+                               [range(0, 100), range(0, 10_001, 101)])
+        self.assertEqual(report.verdict, Verdict.PROVED_BOUNDED)
+        self.assertLess(
+            report.vacuity["perturbations_accepted"],
+            report.vacuity["perturbations_tried"])
+
+
+class TestReport(unittest.TestCase):
+    def test_json_round_trip(self):
+        import json
+        report = prove_bounded(cap_value_cents,
+                               [range(0, 10), range(0, 10_001, 1000)])
+        data = json.loads(report.to_json())
+        self.assertEqual(data["verdict"], "PROVED_BOUNDED")
+        self.assertIn("domain_size", data)
+
+
+if __name__ == "__main__":
+    unittest.main()
