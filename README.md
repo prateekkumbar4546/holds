@@ -39,6 +39,19 @@ print(report.summary())
 | `FAILED` | A concrete counterexample, shrunk to a small case you can paste into a debugger. |
 | `VACUOUS` | The contract accepts every perturbed wrong output tried. It proves nothing, and the report says so instead of passing quietly. |
 
+## Demo
+
+`examples/demo.py` runs one of each verdict, plus a leaking split.
+Real output:
+
+```console
+$ PYTHONPATH=src:examples python3 examples/demo.py
+cap_value_cents: PROVED_BOUNDED cases=135500 domain=135500
+cap_value_cents: FAILED cases=2 seed=1 counterexample={'args': '(1, 1)', 'result': '1', 'original_args': '(61898, 3439)'}
+anything_goes: VACUOUS cases=100 seed=0
+check_separation: FAILED cases=3 counterexample={'reason': 'group on both sides (leakage)', 'group': "'store-a'"}
+```
+
 ## Why this exists
 
 Verified languages showed the direction in December 2026: code
@@ -74,6 +87,11 @@ It is deliberately honest about limits:
 4. CSV field round trip: quoting then decoding is identity,
    including commas, quotes, and line breaks.
 
+`examples/dataframe_contracts.py` adds three dataframe shaped
+components over plain dict rows: group split (no group on both
+sides), time split (train strictly before the cutoff), and feature
+selection (no target, no forbidden columns, nothing dropped).
+
 ## Seeded-bug benchmark
 
 `benchmarks/seeded_bugs.py` runs twelve plausible but wrong
@@ -89,6 +107,48 @@ implementation, because that implementation satisfies the weak
 contract. The fix was a stronger contract, not more test cases.
 That is the whole point of writing the contract down where it can
 be argued with.
+
+## Dataframe contracts
+
+`holds.frames` checks the invariants that quietly break models,
+over plain dict rows, no dataframe library needed:
+
+- Separation: train and test share no row id and no group, rows
+  are conserved, and with a time column the latest train time is
+  strictly before the earliest test time.
+- Schema: exactly the stated columns, values of the stated types.
+  A bool is not an int; a stray True in a count column is a bug.
+- Leakage: the target and forbidden columns are not features, and
+  no feature column exactly copies the target (checked with at
+  least 20 rows, so small samples do not cry wolf; a transformed
+  target is not caught, and the report says so).
+
+Each invariant is a predicate (`is_separated`, `schema_holds`,
+`leakage_free`), a contract factory for `check()`
+(`separation_contract`, `schema_contract`, `leakage_contract`),
+and a direct checker for data you already have
+(`check_separation`, `check_schema`, `check_leakage`). Direct
+checks return verdict TESTED with the row count: exact over these
+rows, silent about tomorrow's.
+
+## Task suite and counterexample leaderboard
+
+`suite/` ships 20 exact data-code tasks, each with a contract, a
+reference implementation, seeded generators, and two seeded faulty
+implementations: money rounding, quantile repair, allocation,
+basis point normalization, dedupe, cumsum, top-k, ranking,
+groupby, join, histogram, date shift, imputation, percentage
+change, latest-per-id, group and time splits, feature selection,
+chunking, and CSV round trip.
+
+`python3 suite/run_suite.py` scores candidates on the same seeds
+and case counts and regenerates `suite/leaderboard.md`. Current
+seeded run: reference implementations 20/20 tasks, a bundle built
+from the first seeded fault of each task 0/20, and 40/40 seeded
+faults caught with concrete counterexamples. Both candidates ship
+with the suite to show it discriminates; there are no external
+submissions yet. See `suite/README.md` to score your own
+candidate mapping.
 
 ## Use as an eval harness
 
@@ -111,17 +171,18 @@ fail means here is the input that breaks it.
 ```sh
 PYTHONPATH=src:examples python3 -m unittest discover -s tests
 PYTHONPATH=src:examples python3 benchmarks/seeded_bugs.py
+python3 suite/run_suite.py
 ```
 
 ## Roadmap
 
 - SMT backend for unbounded integer arithmetic where a solver is
   available, with the same evidence-graded verdicts.
-- Contracts for dataframe shaped data: schema, leakage, and
-  train/test separation invariants.
 - Shrinking for strings and nested structures.
-- A public task suite for evaluating generated data code against
-  contracts, with a leaderboard that reports counterexamples.
+- More suite tasks, and external candidates on the leaderboard
+  scored by the same runner.
+- Leakage checks beyond exact copies, with false-positive rates
+  stated instead of hidden.
 
 ## License
 

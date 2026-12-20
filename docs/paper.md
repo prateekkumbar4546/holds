@@ -74,10 +74,21 @@ either covers at the stated rate over a distribution or it does
 not; no per-call contract can state that. The honest split is
 exact contracts for exact components, evaluation with held-out
 data for statistical claims, and reports that never blur the two.
-Future work: an SMT backend for unbounded integer arithmetic,
-dataframe invariants (schema, leakage, train/test separation),
-and a public task suite scoring generated data code against
-contracts it was not written against.
+Future work: an SMT backend for unbounded integer arithmetic, and
+leakage checks beyond exact target copies with false-positive
+rates stated.
+
+Version 0.2 adds two of the items earlier drafts listed as future
+work. Dataframe invariants (schema, leakage, train/test
+separation with no shared group or time overlap) ship as contracts
+over plain dict rows. A public task suite of 20 exact components
+scores any candidate mapping against the same contracts, seeds,
+and case counts, and publishes a counterexample leaderboard
+generated from real runs: reference implementations pass 20 of 20
+tasks at 400 seeded cases each, and 40 of 40 seeded faulty
+implementations are caught. The leaderboard candidates are seeded
+and labeled as such; no external submissions exist yet, so the
+suite currently demonstrates discrimination, not ranking.
 
 ## 6. Limitations
 

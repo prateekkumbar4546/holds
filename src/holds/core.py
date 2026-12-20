@@ -240,6 +240,33 @@ def _perturb(result: Any) -> Iterable[Any]:
         if result:
             yield result[:-1]
             yield result + result[:1]
+            if isinstance(result[0], dict) and result[0]:
+                # Row-shaped results: dropping or adding a column
+                # is the wrong output a schema contract must reject,
+                # even though a shorter list of valid rows passes.
+                first = dict(result[0])
+                first.pop(next(iter(first)))
+                yield type(result)([first]) + result[1:] \
+                    if isinstance(result, list) else \
+                    (first,) + result[1:]
+                extra = dict(result[0])
+                extra["__unexpected__"] = 0
+                yield type(result)([extra]) + result[1:] \
+                    if isinstance(result, list) else \
+                    (extra,) + result[1:]
+    elif isinstance(result, dict):
+        yield {}
+        if result:
+            key = next(iter(result))
+            yield {k: v for k, v in result.items() if k != key}
+            bumped = dict(result)
+            if isinstance(bumped[key], int) and not isinstance(
+                    bumped[key], bool):
+                bumped[key] = bumped[key] + 1
+                yield bumped
+    elif isinstance(result, str):
+        yield result + "x"
+        yield ""
     elif result is None:
         yield 0
         yield ""

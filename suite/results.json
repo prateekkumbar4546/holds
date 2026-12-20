@@ -1,0 +1,785 @@
+{
+  "tasks": 20,
+  "cases_per_task": 400,
+  "seed": 11,
+  "candidates": [
+    {
+      "name": "reference implementations (seeded)",
+      "passed": 20,
+      "total": 20,
+      "tasks": [
+        {
+          "task": "cap_value_cents",
+          "verdict": "TESTED",
+          "cases_run": 400,
+          "counterexample": null
+        },
+        {
+          "task": "repair_quantiles",
+          "verdict": "TESTED",
+          "cases_run": 400,
+          "counterexample": null
+        },
+        {
+          "task": "chunk_rows",
+          "verdict": "TESTED",
+          "cases_run": 400,
+          "counterexample": null
+        },
+        {
+          "task": "csv_round_trip",
+          "verdict": "TESTED",
+          "cases_run": 400,
+          "counterexample": null
+        },
+        {
+          "task": "allocate_cents",
+          "verdict": "TESTED",
+          "cases_run": 400,
+          "counterexample": null
+        },
+        {
+          "task": "normalize_bps",
+          "verdict": "TESTED",
+          "cases_run": 400,
+          "counterexample": null
+        },
+        {
+          "task": "dedupe_first",
+          "verdict": "TESTED",
+          "cases_run": 400,
+          "counterexample": null
+        },
+        {
+          "task": "cumsum",
+          "verdict": "TESTED",
+          "cases_run": 400,
+          "counterexample": null
+        },
+        {
+          "task": "top_k",
+          "verdict": "TESTED",
+          "cases_run": 400,
+          "counterexample": null
+        },
+        {
+          "task": "rank_competition",
+          "verdict": "TESTED",
+          "cases_run": 400,
+          "counterexample": null
+        },
+        {
+          "task": "groupby_sum",
+          "verdict": "TESTED",
+          "cases_run": 400,
+          "counterexample": null
+        },
+        {
+          "task": "inner_join",
+          "verdict": "TESTED",
+          "cases_run": 400,
+          "counterexample": null
+        },
+        {
+          "task": "histogram_counts",
+          "verdict": "TESTED",
+          "cases_run": 400,
+          "counterexample": null
+        },
+        {
+          "task": "add_days",
+          "verdict": "TESTED",
+          "cases_run": 400,
+          "counterexample": null
+        },
+        {
+          "task": "impute_median",
+          "verdict": "TESTED",
+          "cases_run": 400,
+          "counterexample": null
+        },
+        {
+          "task": "pct_change_bps",
+          "verdict": "TESTED",
+          "cases_run": 400,
+          "counterexample": null
+        },
+        {
+          "task": "latest_per_id",
+          "verdict": "TESTED",
+          "cases_run": 400,
+          "counterexample": null
+        },
+        {
+          "task": "split_by_group",
+          "verdict": "TESTED",
+          "cases_run": 400,
+          "counterexample": null
+        },
+        {
+          "task": "split_by_time",
+          "verdict": "TESTED",
+          "cases_run": 400,
+          "counterexample": null
+        },
+        {
+          "task": "select_features",
+          "verdict": "TESTED",
+          "cases_run": 400,
+          "counterexample": null
+        }
+      ]
+    },
+    {
+      "name": "seeded-fault bundle (seeded)",
+      "passed": 0,
+      "total": 20,
+      "tasks": [
+        {
+          "task": "cap_value_cents",
+          "verdict": "FAILED",
+          "cases_run": 1,
+          "counterexample": {
+            "args": "(1, 1)",
+            "result": "1",
+            "original_args": "(586963, 7629)"
+          }
+        },
+        {
+          "task": "repair_quantiles",
+          "verdict": "FAILED",
+          "cases_run": 1,
+          "counterexample": {
+            "args": "(0, 1, 0)",
+            "result": "(0, 0, 1)",
+            "original_args": "(99, 28, -1)"
+          }
+        },
+        {
+          "task": "chunk_rows",
+          "verdict": "FAILED",
+          "cases_run": 1,
+          "counterexample": {
+            "args": "([[], [0]], 1)",
+            "result": "[[[]]]",
+            "original_args": "([[8, 7], [7, 8], [9, 3], [2, 8], [7, 9], [2, 1], [7, 4]], 4)"
+          }
+        },
+        {
+          "task": "csv_round_trip",
+          "verdict": "FAILED",
+          "cases_run": 8,
+          "counterexample": {
+            "args": "('DuCL\"mHoOsFa',)",
+            "result": "'DuCLmHoOsFa\"'",
+            "original_args": "('DuCL\"mHoOsFa',)"
+          }
+        },
+        {
+          "task": "allocate_cents",
+          "verdict": "FAILED",
+          "cases_run": 1,
+          "counterexample": {
+            "args": "(1, 2)",
+            "result": "[0, 0]",
+            "original_args": "(9171, 8)"
+          }
+        },
+        {
+          "task": "normalize_bps",
+          "verdict": "FAILED",
+          "cases_run": 5,
+          "counterexample": {
+            "args": "([1, 1, 1],)",
+            "result": "[3333, 3333, 3333]",
+            "original_args": "([2, 20, 13, 15, 20, 6],)"
+          }
+        },
+        {
+          "task": "dedupe_first",
+          "verdict": "FAILED",
+          "cases_run": 1,
+          "counterexample": {
+            "args": "([1, 0],)",
+            "result": "[0, 1]",
+            "original_args": "([3, 4, 1, 4, 0, 1, 4],)"
+          }
+        },
+        {
+          "task": "cumsum",
+          "verdict": "FAILED",
+          "cases_run": 1,
+          "counterexample": {
+            "args": "([1],)",
+            "result": "[0]",
+            "original_args": "([9, 17, 19, 20, -9, 0, -1],)"
+          }
+        },
+        {
+          "task": "top_k",
+          "verdict": "FAILED",
+          "cases_run": 1,
+          "counterexample": {
+            "args": "([0, 1], 1)",
+            "result": "[0]",
+            "original_args": "([3, 4, 1, 4, 0, 1, 4], 4)"
+          }
+        },
+        {
+          "task": "rank_competition",
+          "verdict": "FAILED",
+          "cases_run": 1,
+          "counterexample": {
+            "args": "([4, 0, 4],)",
+            "result": "[1, 2, 1]",
+            "original_args": "([3, 4, 1, 4, 0, 1, 4],)"
+          }
+        },
+        {
+          "task": "groupby_sum",
+          "verdict": "FAILED",
+          "cases_run": 1,
+          "counterexample": {
+            "args": "([(3, 1), (3, 0)],)",
+            "result": "{3: 0}",
+            "original_args": "([(3, 7), (1, -27), (3, 30), (1, -38), (3, -12), (1, -39), (0, 26)],)"
+          }
+        },
+        {
+          "task": "inner_join",
+          "verdict": "FAILED",
+          "cases_run": 1,
+          "counterexample": {
+            "args": "([(0, 0)], [])",
+            "result": "[(0, 0, None)]",
+            "original_args": "([(2, 7), (1, 8), (2, 3), (0, 8), (1, 9), (0, 1), (1, 4)], [(0, 8), (2, 0)])"
+          }
+        },
+        {
+          "task": "histogram_counts",
+          "verdict": "FAILED",
+          "cases_run": 2,
+          "counterexample": {
+            "args": "([13], 5)",
+            "result": "[0, 0, 0]",
+            "original_args": "([28, 39, 39, 1, 0, 50, 49, 28, 12], 5)"
+          }
+        },
+        {
+          "task": "add_days",
+          "verdict": "FAILED",
+          "cases_run": 2,
+          "counterexample": {
+            "args": "((1900, 1, 1), -1)",
+            "result": "(1899, 12, 30)",
+            "original_args": "((2024, 9, 28), -43)"
+          }
+        },
+        {
+          "task": "impute_median",
+          "verdict": "FAILED",
+          "cases_run": 2,
+          "counterexample": {
+            "args": "([0, -1, None],)",
+            "result": "[0, -1, 0]",
+            "original_args": "([20, 12, None],)"
+          }
+        },
+        {
+          "task": "pct_change_bps",
+          "verdict": "FAILED",
+          "cases_run": 1,
+          "counterexample": {
+            "args": "(73171, 61033)",
+            "result": "-1658",
+            "original_args": "(73371, 61033)"
+          }
+        },
+        {
+          "task": "latest_per_id",
+          "verdict": "FAILED",
+          "cases_run": 1,
+          "counterexample": {
+            "args": "([(3, 0, 0), (3, 0, 1)],)",
+            "result": "{3: 0}",
+            "original_args": "([(3, 14, 65), (1, 5, 65), (3, 20, 78), (1, 3, 57), (2, 4, 11), (0, 19, 50), (3, 20, 94)],)"
+          }
+        },
+        {
+          "task": "split_by_group",
+          "verdict": "FAILED",
+          "cases_run": 4,
+          "counterexample": {
+            "args": "([{'id': 3, 'group': 3, 'time': 9, 'target': 0}, {'id': 4, 'group': 2, 'time': 43, 'target': 0}, {'id': 5, 'group': 2, 'time': 42, 'target': 0}], 0)",
+            "result": "([{'id': 3, 'group': 3, 'time': 9, 'target': 0}, {'id': 4, 'group': 2, 'time': 43, 'target': 0}], [{'id': 5, 'group': 2, 'time': 42, 'target': 0}])",
+            "original_args": "([{'id': 0, 'group': 0, 'time': 2, 'target': 0}, {'id': 1, 'group': 1, 'time': 26, 'target': 0}, {'id': 2, 'group': 3, 'time': 48, 'target': 1}, {'id': 3, 'group': 3, 'time': 9, 'target': 0}, {'id': 4, 'group': 2, 'time': 43, 'target': 0}, {'id': 5, 'group': 2, 'time': 42, 'target': 0}], 1933)"
+          }
+        },
+        {
+          "task": "split_by_time",
+          "verdict": "FAILED",
+          "cases_run": 2,
+          "counterexample": {
+            "args": "([{'id': 3, 'group': 4, 'time': 3, 'target': 1}], 3)",
+            "result": "([{'id': 3, 'group': 4, 'time': 3, 'target': 1}], [])",
+            "original_args": "([{'id': 0, 'group': 1, 'time': 79, 'target': 0}, {'id': 1, 'group': 4, 'time': 8, 'target': 0}, {'id': 2, 'group': 0, 'time': 24, 'target': 0}, {'id': 3, 'group': 4, 'time': 3, 'target': 1}, {'id': 4, 'group': 2, 'time': 56, 'target': 0}, {'id': 5, 'group': 4, 'time': 29, 'target': 1}, {'id': 6, 'group': 3, 'time': 0, 'target': 0}, {'id': 7, 'group': 3, 'time': 83, 'target': 1}, {'id': 8, 'group': 3, 'time': 70, 'target': 0}, {'id': 9, 'group': 2, 'time': 40, 'target': 0}], 3)"
+          }
+        },
+        {
+          "task": "select_features",
+          "verdict": "FAILED",
+          "cases_run": 1,
+          "counterexample": {
+            "args": "([{'a': 8, 'b': 7, 'target': 1, 'row_id': 0}], 'a', ())",
+            "result": "['a', 'b', 'target', 'row_id']",
+            "original_args": "([{'a': 8, 'b': 7, 'target': 1, 'row_id': 0}, {'a': 8, 'b': 9, 'target': 0, 'row_id': 1}, {'a': 2, 'b': 8, 'target': 1, 'row_id': 2}, {'a': 9, 'b': 2, 'target': 0, 'row_id': 3}], 'a', ('row_id',))"
+          }
+        }
+      ]
+    }
+  ],
+  "faults_caught": 40,
+  "faults_total": 40,
+  "faults": [
+    {
+      "task": "cap_value_cents",
+      "fault": "rounds up",
+      "caught": true,
+      "cases_run": 1,
+      "counterexample": {
+        "args": "(1, 1)",
+        "result": "1",
+        "original_args": "(586963, 7629)"
+      }
+    },
+    {
+      "task": "cap_value_cents",
+      "fault": "off by one",
+      "caught": true,
+      "cases_run": 1,
+      "counterexample": {
+        "args": "(0, 0)",
+        "result": "1",
+        "original_args": "(586963, 7629)"
+      }
+    },
+    {
+      "task": "repair_quantiles",
+      "fault": "sorts, loses median",
+      "caught": true,
+      "cases_run": 1,
+      "counterexample": {
+        "args": "(0, 1, 0)",
+        "result": "(0, 0, 1)",
+        "original_args": "(99, 28, -1)"
+      }
+    },
+    {
+      "task": "repair_quantiles",
+      "fault": "swaps tails",
+      "caught": true,
+      "cases_run": 1,
+      "counterexample": {
+        "args": "(1, 0, 0)",
+        "result": "(0, 0, 1)",
+        "original_args": "(99, 28, -1)"
+      }
+    },
+    {
+      "task": "chunk_rows",
+      "fault": "drops last chunk",
+      "caught": true,
+      "cases_run": 1,
+      "counterexample": {
+        "args": "([[], [0]], 1)",
+        "result": "[[[]]]",
+        "original_args": "([[8, 7], [7, 8], [9, 3], [2, 8], [7, 9], [2, 1], [7, 4]], 4)"
+      }
+    },
+    {
+      "task": "chunk_rows",
+      "fault": "duplicates boundary",
+      "caught": true,
+      "cases_run": 1,
+      "counterexample": {
+        "args": "([[], [0]], 2)",
+        "result": "[[[], [0]], [[0]]]",
+        "original_args": "([[8, 7], [7, 8], [9, 3], [2, 8], [7, 9], [2, 1], [7, 4]], 4)"
+      }
+    },
+    {
+      "task": "csv_round_trip",
+      "fault": "does not double quotes",
+      "caught": true,
+      "cases_run": 8,
+      "counterexample": {
+        "args": "('DuCL\"mHoOsFa',)",
+        "result": "'DuCLmHoOsFa\"'",
+        "original_args": "('DuCL\"mHoOsFa',)"
+      }
+    },
+    {
+      "task": "csv_round_trip",
+      "fault": "strips whitespace",
+      "caught": true,
+      "cases_run": 1,
+      "counterexample": {
+        "args": "('\\nJ\\rXDCG',)",
+        "result": "'J\\rXDCG'",
+        "original_args": "('\\nJ\\rXDCG',)"
+      }
+    },
+    {
+      "task": "allocate_cents",
+      "fault": "drops remainder",
+      "caught": true,
+      "cases_run": 1,
+      "counterexample": {
+        "args": "(1, 2)",
+        "result": "[0, 0]",
+        "original_args": "(9171, 8)"
+      }
+    },
+    {
+      "task": "allocate_cents",
+      "fault": "remainder to last",
+      "caught": true,
+      "cases_run": 1,
+      "counterexample": {
+        "args": "(1, 2)",
+        "result": "[0, 1]",
+        "original_args": "(9171, 8)"
+      }
+    },
+    {
+      "task": "normalize_bps",
+      "fault": "rounds each share",
+      "caught": true,
+      "cases_run": 5,
+      "counterexample": {
+        "args": "([1, 1, 1],)",
+        "result": "[3333, 3333, 3333]",
+        "original_args": "([2, 20, 13, 15, 20, 6],)"
+      }
+    },
+    {
+      "task": "normalize_bps",
+      "fault": "floors each share",
+      "caught": true,
+      "cases_run": 1,
+      "counterexample": {
+        "args": "([2, 1],)",
+        "result": "[6666, 3333]",
+        "original_args": "([18, 15, 15, 17],)"
+      }
+    },
+    {
+      "task": "dedupe_first",
+      "fault": "sorted set",
+      "caught": true,
+      "cases_run": 1,
+      "counterexample": {
+        "args": "([1, 0],)",
+        "result": "[0, 1]",
+        "original_args": "([3, 4, 1, 4, 0, 1, 4],)"
+      }
+    },
+    {
+      "task": "dedupe_first",
+      "fault": "keeps last occurrence",
+      "caught": true,
+      "cases_run": 1,
+      "counterexample": {
+        "args": "([4, 0, 4],)",
+        "result": "[0, 4]",
+        "original_args": "([3, 4, 1, 4, 0, 1, 4],)"
+      }
+    },
+    {
+      "task": "cumsum",
+      "fault": "excludes current",
+      "caught": true,
+      "cases_run": 1,
+      "counterexample": {
+        "args": "([1],)",
+        "result": "[0]",
+        "original_args": "([9, 17, 19, 20, -9, 0, -1],)"
+      }
+    },
+    {
+      "task": "cumsum",
+      "fault": "drops first",
+      "caught": true,
+      "cases_run": 1,
+      "counterexample": {
+        "args": "([0],)",
+        "result": "[]",
+        "original_args": "([9, 17, 19, 20, -9, 0, -1],)"
+      }
+    },
+    {
+      "task": "top_k",
+      "fault": "ascending",
+      "caught": true,
+      "cases_run": 1,
+      "counterexample": {
+        "args": "([0, 1], 1)",
+        "result": "[0]",
+        "original_args": "([3, 4, 1, 4, 0, 1, 4], 4)"
+      }
+    },
+    {
+      "task": "top_k",
+      "fault": "ties reversed",
+      "caught": true,
+      "cases_run": 1,
+      "counterexample": {
+        "args": "([4, 4], 1)",
+        "result": "[1]",
+        "original_args": "([3, 4, 1, 4, 0, 1, 4], 4)"
+      }
+    },
+    {
+      "task": "rank_competition",
+      "fault": "dense ranking",
+      "caught": true,
+      "cases_run": 1,
+      "counterexample": {
+        "args": "([4, 0, 4],)",
+        "result": "[1, 2, 1]",
+        "original_args": "([3, 4, 1, 4, 0, 1, 4],)"
+      }
+    },
+    {
+      "task": "rank_competition",
+      "fault": "ordinal ranking",
+      "caught": true,
+      "cases_run": 1,
+      "counterexample": {
+        "args": "([4, 4],)",
+        "result": "[1, 2]",
+        "original_args": "([3, 4, 1, 4, 0, 1, 4],)"
+      }
+    },
+    {
+      "task": "groupby_sum",
+      "fault": "last wins",
+      "caught": true,
+      "cases_run": 1,
+      "counterexample": {
+        "args": "([(3, 1), (3, 0)],)",
+        "result": "{3: 0}",
+        "original_args": "([(3, 7), (1, -27), (3, 30), (1, -38), (3, -12), (1, -39), (0, 26)],)"
+      }
+    },
+    {
+      "task": "groupby_sum",
+      "fault": "counts rows",
+      "caught": true,
+      "cases_run": 1,
+      "counterexample": {
+        "args": "([(0, 0)],)",
+        "result": "{0: 1}",
+        "original_args": "([(3, 7), (1, -27), (3, 30), (1, -38), (3, -12), (1, -39), (0, 26)],)"
+      }
+    },
+    {
+      "task": "inner_join",
+      "fault": "left join",
+      "caught": true,
+      "cases_run": 1,
+      "counterexample": {
+        "args": "([(0, 0)], [])",
+        "result": "[(0, 0, None)]",
+        "original_args": "([(2, 7), (1, 8), (2, 3), (0, 8), (1, 9), (0, 1), (1, 4)], [(0, 8), (2, 0)])"
+      }
+    },
+    {
+      "task": "inner_join",
+      "fault": "first match only",
+      "caught": true,
+      "cases_run": 2,
+      "counterexample": {
+        "args": "([(1, 0)], [(1, 0), (1, 0)])",
+        "result": "[(1, 0, 0)]",
+        "original_args": "([(1, 7), (2, 9), (2, 2), (2, 0), (2, 1), (0, 0), (0, 3), (2, 0), (1, 5)], [(2, 3), (2, 3), (2, 4), (1, 0), (2, 1), (1, 4), (1, 8)])"
+      }
+    },
+    {
+      "task": "histogram_counts",
+      "fault": "rounds to nearest bin",
+      "caught": true,
+      "cases_run": 2,
+      "counterexample": {
+        "args": "([13], 5)",
+        "result": "[0, 0, 0]",
+        "original_args": "([28, 39, 39, 1, 0, 50, 49, 28, 12], 5)"
+      }
+    },
+    {
+      "task": "histogram_counts",
+      "fault": "drops maximum bin",
+      "caught": true,
+      "cases_run": 1,
+      "counterexample": {
+        "args": "([0], 1)",
+        "result": "[]",
+        "original_args": "([49, 32, 12, 1, 39, 6, 9], 1)"
+      }
+    },
+    {
+      "task": "add_days",
+      "fault": "30-day months",
+      "caught": true,
+      "cases_run": 2,
+      "counterexample": {
+        "args": "((1900, 1, 1), -1)",
+        "result": "(1899, 12, 30)",
+        "original_args": "((2024, 9, 28), -43)"
+      }
+    },
+    {
+      "task": "add_days",
+      "fault": "clamps day to 28",
+      "caught": true,
+      "cases_run": 9,
+      "counterexample": {
+        "args": "((1900, 3, 18), 42)",
+        "result": "(1900, 4, 28)",
+        "original_args": "((2024, 8, 19), 42)"
+      }
+    },
+    {
+      "task": "impute_median",
+      "fault": "mean fill",
+      "caught": true,
+      "cases_run": 2,
+      "counterexample": {
+        "args": "([0, -1, None],)",
+        "result": "[0, -1, 0]",
+        "original_args": "([20, 12, None],)"
+      }
+    },
+    {
+      "task": "impute_median",
+      "fault": "zero fill",
+      "caught": true,
+      "cases_run": 1,
+      "counterexample": {
+        "args": "([None, 1],)",
+        "result": "[0, 1]",
+        "original_args": "([None, None, None, 18, 16, 19, None, 9],)"
+      }
+    },
+    {
+      "task": "pct_change_bps",
+      "fault": "truncates toward zero",
+      "caught": true,
+      "cases_run": 1,
+      "counterexample": {
+        "args": "(73171, 61033)",
+        "result": "-1658",
+        "original_args": "(73371, 61033)"
+      }
+    },
+    {
+      "task": "pct_change_bps",
+      "fault": "new value denominator",
+      "caught": true,
+      "cases_run": 1,
+      "counterexample": {
+        "args": "(1, 0)",
+        "result": "0",
+        "original_args": "(73371, 61033)"
+      }
+    },
+    {
+      "task": "latest_per_id",
+      "fault": "first wins",
+      "caught": true,
+      "cases_run": 1,
+      "counterexample": {
+        "args": "([(3, 0, 0), (3, 0, 1)],)",
+        "result": "{3: 0}",
+        "original_args": "([(3, 14, 65), (1, 5, 65), (3, 20, 78), (1, 3, 57), (2, 4, 11), (0, 19, 50), (3, 20, 94)],)"
+      }
+    },
+    {
+      "task": "latest_per_id",
+      "fault": "max value wins",
+      "caught": true,
+      "cases_run": 2,
+      "counterexample": {
+        "args": "([(1, 1, 0), (1, 0, 1)],)",
+        "result": "{1: 1}",
+        "original_args": "([(1, 19, 1), (0, 1, 4), (1, 7, 76), (0, 14, 41), (3, 18, 25), (1, 20, 37), (3, 0, 84), (0, 14, 83), (2, 13, 70)],)"
+      }
+    },
+    {
+      "task": "split_by_group",
+      "fault": "row-wise split",
+      "caught": true,
+      "cases_run": 4,
+      "counterexample": {
+        "args": "([{'id': 3, 'group': 3, 'time': 9, 'target': 0}, {'id': 4, 'group': 2, 'time': 43, 'target': 0}, {'id': 5, 'group': 2, 'time': 42, 'target': 0}], 0)",
+        "result": "([{'id': 3, 'group': 3, 'time': 9, 'target': 0}, {'id': 4, 'group': 2, 'time': 43, 'target': 0}], [{'id': 5, 'group': 2, 'time': 42, 'target': 0}])",
+        "original_args": "([{'id': 0, 'group': 0, 'time': 2, 'target': 0}, {'id': 1, 'group': 1, 'time': 26, 'target': 0}, {'id': 2, 'group': 3, 'time': 48, 'target': 1}, {'id': 3, 'group': 3, 'time': 9, 'target': 0}, {'id': 4, 'group': 2, 'time': 43, 'target': 0}, {'id': 5, 'group': 2, 'time': 42, 'target': 0}], 1933)"
+      }
+    },
+    {
+      "task": "split_by_group",
+      "fault": "id parity split",
+      "caught": true,
+      "cases_run": 1,
+      "counterexample": {
+        "args": "([{'id': 3, 'group': 4, 'time': 23, 'target': 0}, {'id': 6, 'group': 4, 'time': 50, 'target': 1}], 0)",
+        "result": "([{'id': 6, 'group': 4, 'time': 50, 'target': 1}], [{'id': 3, 'group': 4, 'time': 23, 'target': 0}])",
+        "original_args": "([{'id': 0, 'group': 4, 'time': 99, 'target': 1}, {'id': 1, 'group': 3, 'time': 65, 'target': 0}, {'id': 2, 'group': 1, 'time': 65, 'target': 1}, {'id': 3, 'group': 4, 'time': 23, 'target': 0}, {'id': 4, 'group': 3, 'time': 38, 'target': 0}, {'id': 5, 'group': 0, 'time': 68, 'target': 0}, {'id': 6, 'group': 4, 'time': 50, 'target': 1}], 2580)"
+      }
+    },
+    {
+      "task": "split_by_time",
+      "fault": "boundary in train",
+      "caught": true,
+      "cases_run": 2,
+      "counterexample": {
+        "args": "([{'id': 3, 'group': 4, 'time': 3, 'target': 1}], 3)",
+        "result": "([{'id': 3, 'group': 4, 'time': 3, 'target': 1}], [])",
+        "original_args": "([{'id': 0, 'group': 1, 'time': 79, 'target': 0}, {'id': 1, 'group': 4, 'time': 8, 'target': 0}, {'id': 2, 'group': 0, 'time': 24, 'target': 0}, {'id': 3, 'group': 4, 'time': 3, 'target': 1}, {'id': 4, 'group': 2, 'time': 56, 'target': 0}, {'id': 5, 'group': 4, 'time': 29, 'target': 1}, {'id': 6, 'group': 3, 'time': 0, 'target': 0}, {'id': 7, 'group': 3, 'time': 83, 'target': 1}, {'id': 8, 'group': 3, 'time': 70, 'target': 0}, {'id': 9, 'group': 2, 'time': 40, 'target': 0}], 3)"
+      }
+    },
+    {
+      "task": "split_by_time",
+      "fault": "alternating split",
+      "caught": true,
+      "cases_run": 1,
+      "counterexample": {
+        "args": "([{'id': 0, 'group': 4, 'time': 99, 'target': 1}], 0)",
+        "result": "([{'id': 0, 'group': 4, 'time': 99, 'target': 1}], [])",
+        "original_args": "([{'id': 0, 'group': 4, 'time': 99, 'target': 1}, {'id': 1, 'group': 3, 'time': 65, 'target': 0}, {'id': 2, 'group': 1, 'time': 65, 'target': 1}, {'id': 3, 'group': 4, 'time': 23, 'target': 0}, {'id': 4, 'group': 3, 'time': 38, 'target': 0}, {'id': 5, 'group': 0, 'time': 68, 'target': 0}, {'id': 6, 'group': 4, 'time': 50, 'target': 1}], 78)"
+      }
+    },
+    {
+      "task": "select_features",
+      "fault": "keeps target",
+      "caught": true,
+      "cases_run": 1,
+      "counterexample": {
+        "args": "([{'a': 8, 'b': 7, 'target': 1, 'row_id': 0}], 'a', ())",
+        "result": "['a', 'b', 'target', 'row_id']",
+        "original_args": "([{'a': 8, 'b': 7, 'target': 1, 'row_id': 0}, {'a': 8, 'b': 9, 'target': 0, 'row_id': 1}, {'a': 2, 'b': 8, 'target': 1, 'row_id': 2}, {'a': 9, 'b': 2, 'target': 0, 'row_id': 3}], 'a', ('row_id',))"
+      }
+    },
+    {
+      "task": "select_features",
+      "fault": "drops first feature",
+      "caught": true,
+      "cases_run": 1,
+      "counterexample": {
+        "args": "([{'a': 8, 'b': 7, 'target': 1, 'row_id': 0}], 'a', ())",
+        "result": "['target', 'row_id']",
+        "original_args": "([{'a': 8, 'b': 7, 'target': 1, 'row_id': 0}, {'a': 8, 'b': 9, 'target': 0, 'row_id': 1}, {'a': 2, 'b': 8, 'target': 1, 'row_id': 2}, {'a': 9, 'b': 2, 'target': 0, 'row_id': 3}], 'a', ('row_id',))"
+      }
+    }
+  ]
+}

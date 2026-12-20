@@ -17,6 +17,10 @@ No verdict overstates the evidence. A bounded proof is a proof over
 that domain only. Random testing is testing, not proof. The report
 says which one you got, every time.
 
+Dataframe shaped data gets its own contracts in holds.frames:
+train/test separation with no shared id, group, or time overlap,
+schema, and target leakage, over plain dict rows.
+
 Standard library only. Runs on a laptop.
 """
 from .core import (
@@ -31,8 +35,19 @@ from .core import (
     floats,
     lists_of_ints,
 )
+from .frames import (
+    check_leakage,
+    check_schema,
+    check_separation,
+    is_separated,
+    leakage_contract,
+    leakage_free,
+    schema_contract,
+    schema_holds,
+    separation_contract,
+)
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 __all__ = [
     "Contract",
     "ContractViolation",
@@ -44,5 +59,14 @@ __all__ = [
     "ints",
     "floats",
     "lists_of_ints",
+    "is_separated",
+    "schema_holds",
+    "leakage_free",
+    "separation_contract",
+    "schema_contract",
+    "leakage_contract",
+    "check_separation",
+    "check_schema",
+    "check_leakage",
     "__version__",
 ]

@@ -13,4 +13,5 @@ Issues and pull requests are welcome.
 ```sh
 PYTHONPATH=src:examples python3 -m unittest discover -s tests
 PYTHONPATH=src:examples python3 benchmarks/seeded_bugs.py
+python3 suite/run_suite.py
 ```
