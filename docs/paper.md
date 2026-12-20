@@ -1,6 +1,6 @@
 # Prove the contract, not the code: evidence-graded verification for Python data pipelines
 
-Draft, December 2026. Not submitted anywhere yet.
+Preprint manuscript, December 2026. Approved for preprint publication; DOI pending upload. Numbers below are from v0.2.0.
 
 ## Abstract
 
