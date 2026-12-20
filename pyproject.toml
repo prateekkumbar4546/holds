@@ -4,12 +4,15 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "holds"
-version = "0.2.0"
+version = "0.3.0"
 description = "Contracts for Python data code: prove within bounds, or get the counterexample"
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
 keywords = ["contracts", "verification", "property-testing", "data-quality", "evaluation"]
+
+[project.optional-dependencies]
+smt = ["z3-solver"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

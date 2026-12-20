@@ -37,6 +37,9 @@ from .core import (
 )
 from .frames import (
     check_leakage,
+    check_unique,
+    unique_contract,
+    unique_keys,
     check_schema,
     check_separation,
     is_separated,
@@ -47,7 +50,7 @@ from .frames import (
     separation_contract,
 )
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 __all__ = [
     "Contract",
     "ContractViolation",
@@ -68,5 +71,8 @@ __all__ = [
     "check_separation",
     "check_schema",
     "check_leakage",
+    "unique_keys",
+    "unique_contract",
+    "check_unique",
     "__version__",
 ]

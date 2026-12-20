@@ -146,6 +146,45 @@ def leakage_free(rows, features, target, forbidden=(),
     return True, None
 
 
+def unique_keys(rows, key_cols):
+    """Every row carries ``key_cols`` and no two rows share the same
+    key values. A duplicated key silently doubles counts in every
+    join and groupby downstream, so it is checked exactly, with
+    the duplicated key in the counterexample. Key values are
+    compared by repr, so unhashable values (lists, dicts) work and
+    1 and True stay distinct."""
+    key_cols = list(key_cols)
+    if not key_cols:
+        return False, {"reason": "no key columns stated"}
+    seen = {}
+    for i, row in enumerate(rows):
+        if not isinstance(row, dict):
+            return False, {"reason": "row is not a dict", "row": i}
+        missing = [c for c in key_cols if c not in row]
+        if missing:
+            return False, {"reason": "missing key column", "row": i,
+                           "column": missing[0]}
+        key = tuple(repr(row[c]) for c in key_cols)
+        if key in seen:
+            return False, {"reason": "duplicate key",
+                           "key": {c: repr(row[c]) for c in key_cols},
+                           "rows": [seen[key], i]}
+        seen[key] = i
+    return True, None
+
+
+def unique_contract(key_cols, name="unique"):
+    """Contract for fn(...) -> rows with unique ``key_cols``."""
+    def ensures(*args):
+        rows = args[-1]
+        if not isinstance(rows, list):
+            return False
+        ok, _ = unique_keys(rows, key_cols)
+        return ok
+
+    return Contract(ensures=ensures, name=name)
+
+
 def separation_contract(id_col="id", group_col=None, time_col=None,
                         name="split"):
     """Contract for fn(rows, ...) -> (train, test). Extra arguments
@@ -225,6 +264,15 @@ def check_schema(rows, spec, allow_extra=False) -> Report:
     ok, counterexample = schema_holds(rows, spec, allow_extra)
     return _direct_report(
         "check_schema", ok, counterexample, len(rows),
+        "exact over the rows given; future rows are not covered")
+
+
+def check_unique(rows, key_cols) -> Report:
+    """Exact duplicate-key check over rows you already have."""
+    rows = list(rows)
+    ok, counterexample = unique_keys(rows, key_cols)
+    return _direct_report(
+        "check_unique", ok, counterexample, len(rows),
         "exact over the rows given; future rows are not covered")
 
 

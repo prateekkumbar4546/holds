@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.3.0
+
+- Optional SMT backend in `holds.smt` (`pip install 'holds[smt]'`):
+  `prove_smt` proves exact integer components for all inputs via
+  Z3, with verdicts PROVED_SMT, FAILED with concrete model values,
+  VACUOUS for an unsatisfiable precondition, and UNKNOWN on
+  solver timeout. The core library stays standard library only;
+  SMT tests skip cleanly when z3-solver is absent.
+- Shrinking now covers strings and dicts, not just numbers and
+  lists, so counterexamples in text and row-shaped inputs shrink
+  to the smallest failing case.
+- Dataframe uniqueness: `unique_keys`, `unique_contract`, and
+  `check_unique` catch duplicated key columns exactly, naming
+  the duplicated key and both row positions.
+
 ## 0.2.0
 
 - Dataframe contracts in `holds.frames`: train/test separation

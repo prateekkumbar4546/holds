@@ -18,9 +18,11 @@ class ContractViolation(AssertionError):
 
 class Verdict(enum.Enum):
     PROVED_BOUNDED = "PROVED_BOUNDED"
+    PROVED_SMT = "PROVED_SMT"
     TESTED = "TESTED"
     FAILED = "FAILED"
     VACUOUS = "VACUOUS"
+    UNKNOWN = "UNKNOWN"
 
     def __str__(self) -> str:
         return self.value
@@ -187,6 +189,25 @@ def _shrink_candidates(value: Any) -> Iterable[Any]:
                     yield value[:i] + [cand] + value[i + 1:] \
                         if isinstance(value, list) else \
                         value[:i] + (cand,) + value[i + 1:]
+    elif isinstance(value, str):
+        if value:
+            yield ""
+            yield value[: len(value) // 2]
+            for i in range(len(value)):
+                yield value[:i] + value[i + 1:]
+            for i, ch in enumerate(value):
+                if ch != "a":
+                    yield value[:i] + "a" + value[i + 1:]
+    elif isinstance(value, dict):
+        if value:
+            yield {}
+            for key in list(value):
+                yield {k: v for k, v in value.items() if k != key}
+            for key, item in value.items():
+                for cand in _shrink_candidates(item):
+                    shrunk = dict(value)
+                    shrunk[key] = cand
+                    yield shrunk
 
 
 def _fails(fn, c: Contract, args: tuple) -> Optional[Any]:

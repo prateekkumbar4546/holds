@@ -38,6 +38,8 @@ print(report.summary())
 | `TESTED` | Seeded random search, no counterexample in N cases. Evidence, not proof. Seed and case count are in the report. |
 | `FAILED` | A concrete counterexample, shrunk to a small case you can paste into a debugger. |
 | `VACUOUS` | The contract accepts every perturbed wrong output tried. It proves nothing, and the report says so instead of passing quietly. |
+| `PROVED_SMT` | An SMT solver proved the symbolic statement for every integer input meeting the precondition. Only as good as the symbolic statement matching the code. |
+| `UNKNOWN` | The solver could not decide in time. Reported, never rounded up to a pass. |
 
 ## Demo
 
@@ -118,6 +120,8 @@ over plain dict rows, no dataframe library needed:
   strictly before the earliest test time.
 - Schema: exactly the stated columns, values of the stated types.
   A bool is not an int; a stray True in a count column is a bug.
+- Uniqueness: no two rows share the stated key columns, with the
+  duplicated key named. A duplicated key doubles every join.
 - Leakage: the target and forbidden columns are not features, and
   no feature column exactly copies the target (checked with at
   least 20 rows, so small samples do not cry wolf; a transformed
@@ -174,11 +178,22 @@ PYTHONPATH=src:examples python3 benchmarks/seeded_bugs.py
 python3 suite/run_suite.py
 ```
 
+## SMT backend (optional)
+
+With `z3-solver` installed (`pip install 'holds[smt]'`),
+`holds.smt.prove_smt` proves exact integer components for all
+inputs, not a bounded domain: state the implementation, the
+precondition, and the postcondition symbolically, and the solver
+either proves it (`PROVED_SMT`), returns concrete model values
+that break it (`FAILED`), or reports that the precondition can
+never hold (`VACUOUS`) or that it could not decide (`UNKNOWN`).
+The position-cap example in `holds/smt.py` is proved unbounded;
+the same contract with rounding up fails with a model you can
+paste into the Python function. Everything else in the library
+stays standard library only.
+
 ## Roadmap
 
-- SMT backend for unbounded integer arithmetic where a solver is
-  available, with the same evidence-graded verdicts.
-- Shrinking for strings and nested structures.
 - More suite tasks, and external candidates on the leaderboard
   scored by the same runner.
 - Leakage checks beyond exact copies, with false-positive rates
