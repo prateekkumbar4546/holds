@@ -1,5 +1,5 @@
-"""Dataframe contracts in use: splits and feature selection over
-plain dict rows, checked with holds.frames.
+"""Dataframe contracts in use: splits, feature selection, and
+joins over plain dict rows, checked with holds.frames.
 
 The split functions are ordinary code. The contract next to each
 one is the part a reviewer reads: no id, group, or time leakage
@@ -7,8 +7,8 @@ across the split, and no target among the features.
 """
 import zlib
 
-from holds import (contract, is_separated, leakage_free,
-                   separation_contract)
+from holds import (contract, is_separated, join_contract,
+                   leakage_free, separation_contract)
 
 
 def _group_bucket(group) -> int:
@@ -80,3 +80,19 @@ def select_features(rows: list, target: str, forbidden: tuple):
         return []
     return [c for c in rows[0]
             if c != target and c not in set(forbidden)]
+
+
+_attach = join_contract("customer_id", how="left",
+                        expect="many_to_one",
+                        name="attach_customer_tier")
+
+
+@contract(requires=_attach.requires, ensures=_attach.ensures,
+          name="attach_customer_tier")
+def attach_customer_tier(orders: list, customers: list):
+    """Left join orders to one customer row each. If the customer
+    table ever grows a duplicate id, the contract fails at the
+    join instead of doubling order totals downstream."""
+    tiers = {row["customer_id"]: row["tier"] for row in customers}
+    return [{**row, "tier": tiers.get(row["customer_id"])}
+            for row in orders]

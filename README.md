@@ -89,10 +89,12 @@ It is deliberately honest about limits:
 4. CSV field round trip: quoting then decoding is identity,
    including commas, quotes, and line breaks.
 
-`examples/dataframe_contracts.py` adds three dataframe shaped
+`examples/dataframe_contracts.py` adds four dataframe shaped
 components over plain dict rows: group split (no group on both
-sides), time split (train strictly before the cutoff), and feature
-selection (no target, no forbidden columns, nothing dropped).
+sides), time split (train strictly before the cutoff), feature
+selection (no target, no forbidden columns, nothing dropped), and
+a many-to-one customer join that fails at the join, not in the
+totals, when the customer table grows a duplicate id.
 
 ## Seeded-bug benchmark
 
@@ -126,14 +128,38 @@ over plain dict rows, no dataframe library needed:
   no feature column exactly copies the target (checked with at
   least 20 rows, so small samples do not cry wolf; a transformed
   target is not caught, and the report says so).
+- Join cardinality: a join stated as many-to-one really is, with
+  the duplicated key named when it is not. Output rows are
+  predicted exactly before the join runs, for inner, left, right,
+  and full joins, and a joined result you already have is checked
+  against the exact key multiset it should carry, so dropped,
+  duplicated, and invented rows are caught even when the row
+  count happens to match. A key containing None matches nothing,
+  SQL style; that rule is stated, not assumed.
 
 Each invariant is a predicate (`is_separated`, `schema_holds`,
-`leakage_free`), a contract factory for `check()`
-(`separation_contract`, `schema_contract`, `leakage_contract`),
-and a direct checker for data you already have
-(`check_separation`, `check_schema`, `check_leakage`). Direct
-checks return verdict TESTED with the row count: exact over these
-rows, silent about tomorrow's.
+`leakage_free`, `unique_keys`, `join_cardinality`), a contract
+factory for `check()` (`separation_contract`, `schema_contract`,
+`leakage_contract`, `unique_contract`, `join_contract`), and a
+direct checker for data you already have (`check_separation`,
+`check_schema`, `check_leakage`, `check_unique`, `check_join`).
+Direct checks return verdict TESTED with the row count: exact
+over these rows, silent about tomorrow's.
+
+The join check, on a customer table that quietly grew a duplicate
+id (real output):
+
+```console
+>>> check_join(orders, customers, "customer_id", how="left",
+...            expect="many_to_one").summary()
+"check_join: FAILED cases=6 counterexample={'reason': 'join is not many_to_one: right key is duplicated', 'side': 'right', 'key': {'customer_id': '10'}, 'rows': [0, 1], 'relationship': 'many_to_many', 'predicted_output_rows': 5, 'left_rows': 3, 'right_rows': 3}"
+```
+
+Three orders in, five rows out, and every total after that join
+is wrong for customer 10. `join_stats` gives the same arithmetic
+without running the join: matched and unmatched rows per side,
+duplicate key counts, and the worst fanout any single row
+produces.
 
 ## Task suite and counterexample leaderboard
 

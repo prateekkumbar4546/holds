@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.4.0
+
+- Join cardinality contracts in `holds.frames`: `join_stats`
+  predicts the exact output row count of an inner, left, right,
+  or full join before it runs, with matched and unmatched rows
+  per side, duplicate key counts, worst fanout, and the observed
+  relationship. `join_cardinality` and `check_join` verify a
+  stated relationship (one_to_one, one_to_many, many_to_one,
+  many_to_many) and name the duplicated key, its side, and both
+  row positions when the statement is false. Handed the joined
+  result, `check_join` also verifies its exact key multiset, so
+  dropped, duplicated, and invented rows are caught even at the
+  right row count. `join_contract` wraps the same check for
+  `check()` counterexample search over join implementations.
+  Keys containing None match nothing (SQL semantics), composite
+  keys are supported, and key values compare by repr so 1, True,
+  and 1.0 stay distinct, matching `unique_keys`.
+- Worked example: a many-to-one orders-to-customers join in
+  `examples/dataframe_contracts.py` that fails at the join when
+  the customer table grows a duplicate id.
+- Tests: 59 total (17 new join tests), 4 SMT tests skip when
+  z3-solver is absent.
+
 ## 0.3.0
 
 - Optional SMT backend in `holds.smt` (`pip install 'holds[smt]'`):

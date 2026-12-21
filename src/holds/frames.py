@@ -13,6 +13,11 @@ when they slip:
   stray True in a count column is a bug, not a 1.
 - leakage: the target and named forbidden columns are not features,
   and no feature column is an exact copy of the target.
+- join cardinality: a join stated as many-to-one really is, the
+  output row count is predicted exactly before the join runs, and
+  a joined result already produced has exactly the keys it should.
+  A duplicated dimension key silently doubles every measure
+  downstream; this is the check that names that key.
 
 Each invariant ships in two forms. A predicate (``is_separated``,
 ``schema_holds``, ``leakage_free``) returns ``(ok, counterexample)``
@@ -285,3 +290,346 @@ def check_leakage(rows, features, target, forbidden=()) -> Report:
         "exact copy detection only, and only with at least 20 "
         "rows; a transformed target (scaled, shifted, binned) "
         "is not caught")
+
+
+# --- join cardinality -------------------------------------------------
+# The most expensive silent bug in data code is a join that fans
+# out: a dimension table that was supposed to have one row per key
+# grows a duplicate, and every sum after the join doubles for that
+# key. Nothing crashes. The numbers are just wrong.
+#
+# join_stats predicts the exact output row count of a join before
+# it runs. join_cardinality checks a stated relationship
+# (one_to_one, one_to_many, many_to_one, many_to_many) and names
+# the duplicated key when the statement is false. check_join runs
+# both over rows you already have, and when handed the joined
+# result too, verifies its row count and its exact key multiset.
+# join_contract wraps the same check for fn(left, right) -> joined
+# so check() can hunt for a faulty join implementation.
+#
+# Key semantics, stated plainly: a key containing None never
+# matches anything, including another None (SQL semantics, not
+# pandas NaN matching). Key values compare by repr, so unhashable
+# values work and 1, True, and 1.0 are three different keys, the
+# same rule unique_keys uses.
+
+_JOIN_HOW = ("inner", "left", "right", "full")
+_JOIN_EXPECT = ("one_to_one", "one_to_many", "many_to_one",
+                "many_to_many")
+
+
+def _key_cols(on):
+    if isinstance(on, str):
+        cols = [on]
+    else:
+        cols = list(on)
+    if not cols or not all(isinstance(c, str) for c in cols):
+        raise ValueError("on must be a column name or a non-empty "
+                         "sequence of column names")
+    return cols
+
+
+def _validate_join_args(how, expect):
+    if how not in _JOIN_HOW:
+        raise ValueError(f"how must be one of {_JOIN_HOW}, "
+                         f"got {how!r}")
+    if expect is not None and expect not in _JOIN_EXPECT:
+        raise ValueError(f"expect must be one of {_JOIN_EXPECT} "
+                         f"or None, got {expect!r}")
+
+
+def _raw_key(row, cols):
+    """Key as a tuple of reprs, None components kept. This is the
+    identity of a key in an output row, matched or not."""
+    return tuple(repr(row[c]) for c in cols)
+
+
+def _match_key(row, cols):
+    """Key for matching, or None when any component is None: a
+    null key matches nothing."""
+    if any(row[c] is None for c in cols):
+        return None
+    return _raw_key(row, cols)
+
+
+def _index_keys(rows, cols, side):
+    """Map match key to row positions. Returns (index, null_rows,
+    counterexample)."""
+    index = {}
+    null_rows = 0
+    for i, row in enumerate(rows):
+        if not isinstance(row, dict):
+            return None, 0, {"reason": f"{side} row is not a dict",
+                             "row": i}
+        missing = [c for c in cols if c not in row]
+        if missing:
+            return None, 0, {"reason": f"{side} row missing key "
+                                       f"column",
+                             "row": i, "column": missing[0]}
+        key = _match_key(row, cols)
+        if key is None:
+            null_rows += 1
+        else:
+            index.setdefault(key, []).append(i)
+    return index, null_rows, None
+
+
+def _first_duplicate(rows, index, cols):
+    """(key dict, [first row, second row]) for the earliest
+    duplicated key, or None."""
+    best = None
+    for positions in index.values():
+        if len(positions) > 1 and (best is None
+                                   or positions[1] < best[1][1]):
+            row = rows[positions[0]]
+            best = ({c: repr(row[c]) for c in cols},
+                    [positions[0], positions[1]])
+    return best
+
+
+def join_stats(left, right, on, how="inner"):
+    """Exact join arithmetic over dict rows, computed without
+    running the join.
+
+    Returns a dict with the predicted output row count for
+    ``how`` in inner/left/right/full, matched and unmatched row
+    counts per side (null keys count as unmatched), the observed
+    relationship (one_to_one, one_to_many, many_to_one, or
+    many_to_many, from key duplication on each side), duplicate
+    key counts, and the worst fanout: the most output rows any
+    single left or right row produces.
+
+    Raises ValueError for a bad ``how`` or ``on``, and for rows
+    that are not dicts or lack a key column. Use
+    ``join_cardinality`` or ``check_join`` when malformed rows
+    should be a FAILED verdict instead of an exception.
+    """
+    _validate_join_args(how, None)
+    cols = _key_cols(on)
+    left, right = list(left), list(right)
+    left_index, left_nulls, bad = _index_keys(left, cols, "left")
+    if bad:
+        raise ValueError(f"{bad['reason']} at row {bad['row']}")
+    right_index, right_nulls, bad = _index_keys(right, cols, "right")
+    if bad:
+        raise ValueError(f"{bad['reason']} at row {bad['row']}")
+
+    matched_pairs = 0
+    matched_left = matched_right = 0
+    max_fanout_left = max_fanout_right = 0
+    for key, positions in left_index.items():
+        partners = len(right_index.get(key, ()))
+        matched_pairs += len(positions) * partners
+        if partners:
+            matched_left += len(positions)
+            max_fanout_left = max(max_fanout_left, partners)
+    for key, positions in right_index.items():
+        partners = len(left_index.get(key, ()))
+        if partners:
+            matched_right += len(positions)
+            max_fanout_right = max(max_fanout_right, partners)
+    unmatched_left = len(left) - matched_left
+    unmatched_right = len(right) - matched_right
+    predicted = matched_pairs
+    if how in ("left", "full"):
+        predicted += unmatched_left
+    if how in ("right", "full"):
+        predicted += unmatched_right
+
+    left_unique = all(len(p) == 1 for p in left_index.values())
+    right_unique = all(len(p) == 1 for p in right_index.values())
+    relationship = (
+        f"{'one' if left_unique else 'many'}"
+        f"_to_{'one' if right_unique else 'many'}")
+    return {
+        "how": how,
+        "on": cols,
+        "left_rows": len(left),
+        "right_rows": len(right),
+        "predicted_output_rows": predicted,
+        "matched_pairs": matched_pairs,
+        "matched_left_rows": matched_left,
+        "unmatched_left_rows": unmatched_left,
+        "matched_right_rows": matched_right,
+        "unmatched_right_rows": unmatched_right,
+        "null_key_left_rows": left_nulls,
+        "null_key_right_rows": right_nulls,
+        "duplicate_left_keys": sum(
+            1 for p in left_index.values() if len(p) > 1),
+        "duplicate_right_keys": sum(
+            1 for p in right_index.values() if len(p) > 1),
+        "max_fanout_left": max_fanout_left,
+        "max_fanout_right": max_fanout_right,
+        "relationship": relationship,
+    }
+
+
+def _expected_key_counts(left, right, cols, how):
+    """Multiset of output keys a correct join must produce, as a
+    dict from raw key to count."""
+    left_index, _, _ = _index_keys(left, cols, "left")
+    right_index, _, _ = _index_keys(right, cols, "right")
+    counts = {}
+    for key, positions in left_index.items():
+        partners = len(right_index.get(key, ()))
+        if partners:
+            counts[key] = counts.get(key, 0) + len(positions) * partners
+    if how in ("left", "full"):
+        for row in left:
+            if _match_key(row, cols) is None or \
+                    _match_key(row, cols) not in right_index:
+                key = _raw_key(row, cols)
+                counts[key] = counts.get(key, 0) + 1
+    if how in ("right", "full"):
+        for row in right:
+            if _match_key(row, cols) is None or \
+                    _match_key(row, cols) not in left_index:
+                key = _raw_key(row, cols)
+                counts[key] = counts.get(key, 0) + 1
+    return counts
+
+
+def _join_verdict(left, right, on, how, expect, joined=None):
+    """(ok, counterexample, stats). Shared by the predicate, the
+    direct checker, and the contract factory so all three mean
+    exactly the same thing by a correct join."""
+    _validate_join_args(how, expect)
+    cols = _key_cols(on)
+    left, right = list(left), list(right)
+    for rows, side in ((left, "left"), (right, "right")):
+        _, _, bad = _index_keys(rows, cols, side)
+        if bad:
+            return False, bad, None
+    stats = join_stats(left, right, cols, how)
+
+    if expect is not None:
+        left_must_be_unique = expect in ("one_to_one", "one_to_many")
+        right_must_be_unique = expect in ("one_to_one", "many_to_one")
+        for rows, side, must in (
+                (left, "left", left_must_be_unique),
+                (right, "right", right_must_be_unique)):
+            if not must:
+                continue
+            index, _, _ = _index_keys(rows, cols, side)
+            duplicate = _first_duplicate(rows, index, cols)
+            if duplicate:
+                key, positions = duplicate
+                return False, {
+                    "reason": f"join is not {expect}: {side} key "
+                              f"is duplicated",
+                    "side": side,
+                    "key": key,
+                    "rows": positions,
+                    "relationship": stats["relationship"],
+                    "predicted_output_rows":
+                        stats["predicted_output_rows"],
+                    "left_rows": stats["left_rows"],
+                    "right_rows": stats["right_rows"],
+                }, stats
+
+    if joined is not None:
+        joined = list(joined)
+        expected = _expected_key_counts(left, right, cols, how)
+        actual = {}
+        for i, row in enumerate(joined):
+            if not isinstance(row, dict):
+                return False, {"reason": "joined row is not a dict",
+                               "row": i}, stats
+            missing = [c for c in cols if c not in row]
+            if missing:
+                return False, {"reason": "joined row missing key "
+                                         "column",
+                               "row": i, "column": missing[0]}, stats
+            key = _raw_key(row, cols)
+            actual[key] = actual.get(key, 0) + 1
+        if actual != expected:
+            differing = sorted(
+                (k for k in set(expected) | set(actual)
+                 if expected.get(k, 0) != actual.get(k, 0)),
+                key=repr)
+            key = differing[0]
+            return False, {
+                "reason": "joined keys do not match the join "
+                          "inputs (rows dropped, duplicated, or "
+                          "invented)",
+                "key": {c: v for c, v in zip(cols, key)},
+                "expected_rows_for_key": expected.get(key, 0),
+                "actual_rows_for_key": actual.get(key, 0),
+                "expected_output_rows":
+                    stats["predicted_output_rows"],
+                "actual_output_rows": len(joined),
+            }, stats
+    return True, None, stats
+
+
+def join_cardinality(left, right, on, how="inner", expect=None):
+    """Predicate form: (True, None) when the join of ``left`` and
+    ``right`` on ``on`` (a column name or sequence of names) has
+    the stated relationship, else (False, counterexample) naming
+    the duplicated key, its side, and both row positions. With
+    ``expect=None`` any relationship passes and only malformed
+    rows fail; use ``join_stats`` for the numbers either way."""
+    ok, counterexample, _ = _join_verdict(left, right, on, how,
+                                          expect)
+    return ok, counterexample
+
+
+def join_contract(on, how="inner", expect=None, name="join"):
+    """Contract for fn(left, right, ...) -> joined rows.
+
+    Ensures the stated relationship holds for the inputs and the
+    joined result carries exactly the key multiset a correct
+    ``how`` join produces: no dropped rows, no fanout beyond what
+    the inputs imply, no invented keys. Joined rows must carry
+    the key columns under their original names.
+    """
+    _validate_join_args(how, expect)
+    cols = _key_cols(on)
+
+    def requires(left, right, *rest):
+        for rows in (left, right):
+            if not isinstance(rows, list):
+                return False
+            _, _, bad = _index_keys(rows, cols, "input")
+            if bad:
+                return False
+        return True
+
+    def ensures(*args):
+        left, right, joined = args[0], args[1], args[-1]
+        if not isinstance(joined, list):
+            return False
+        ok, _, _ = _join_verdict(left, right, cols, how, expect,
+                                 joined=joined)
+        return ok
+
+    return Contract(requires=requires, ensures=ensures, name=name)
+
+
+def check_join(left, right, on, how="inner", expect=None,
+               joined=None) -> Report:
+    """Exact join check over rows you already have.
+
+    Without ``joined``: verifies the stated relationship and
+    reports the predicted output row count in the notes, so the
+    fanout is known before the join runs. With ``joined``: also
+    verifies the result has exactly the predicted keys, catching
+    rows a pipeline dropped, duplicated, or invented. Verdict
+    TESTED is exact over these rows and silent about tomorrow's,
+    same as the other direct checkers.
+    """
+    left, right = list(left), list(right)
+    ok, counterexample, stats = _join_verdict(
+        left, right, on, how, expect, joined=joined)
+    report = _direct_report(
+        "check_join", ok, counterexample, len(left) + len(right),
+        "exact over the rows given; future rows are not covered")
+    if stats is not None:
+        report.notes.append(
+            f"{how} join on {stats['on']}: relationship="
+            f"{stats['relationship']} predicted_output_rows="
+            f"{stats['predicted_output_rows']} "
+            f"unmatched_left={stats['unmatched_left_rows']} "
+            f"unmatched_right={stats['unmatched_right_rows']} "
+            f"max_fanout_left={stats['max_fanout_left']}")
+    return report
