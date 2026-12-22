@@ -128,6 +128,13 @@ over plain dict rows, no dataframe library needed:
   no feature column exactly copies the target (checked with at
   least 20 rows, so small samples do not cry wolf; a transformed
   target is not caught, and the report says so).
+- Point in time: every feature was observed no later than the
+  row's event time, less any stated serving lag, and no earlier
+  than a stated maximum age. This is the leak that survives a
+  clean split: one column joined from the future, a model that
+  scores beautifully offline and cannot exist at serving time.
+  Missing, None, or NaN timestamps fail; unknown timing is not
+  evidence of correctness.
 - Join cardinality: a join stated as many-to-one really is, with
   the duplicated key named when it is not. Output rows are
   predicted exactly before the join runs, for inner, left, right,
@@ -138,13 +145,24 @@ over plain dict rows, no dataframe library needed:
   SQL style; that rule is stated, not assumed.
 
 Each invariant is a predicate (`is_separated`, `schema_holds`,
-`leakage_free`, `unique_keys`, `join_cardinality`), a contract
-factory for `check()` (`separation_contract`, `schema_contract`,
-`leakage_contract`, `unique_contract`, `join_contract`), and a
-direct checker for data you already have (`check_separation`,
-`check_schema`, `check_leakage`, `check_unique`, `check_join`).
+`leakage_free`, `unique_keys`, `point_in_time_ok`,
+`join_cardinality`), a contract factory for `check()`
+(`separation_contract`, `schema_contract`, `leakage_contract`,
+`unique_contract`, `point_in_time_contract`, `join_contract`),
+and a direct checker for data you already have
+(`check_separation`, `check_schema`, `check_leakage`,
+`check_unique`, `check_point_in_time`, `check_join`).
 Direct checks return verdict TESTED with the row count: exact
 over these rows, silent about tomorrow's.
+
+The point-in-time check, on a traffic feature joined one tick
+too late (real output):
+
+```console
+>>> check_point_in_time(rows, "event_time",
+...                     {"traffic": "traffic_observed_at"}).summary()
+"check_point_in_time: FAILED cases=1 counterexample={'reason': 'feature observed after the event time (future leakage)', 'row': 0, 'feature': 'traffic', 'event_time': '100', 'observed_at': '101', 'lag': 'None'}"
+```
 
 The join check, on a customer table that quietly grew a duplicate
 id (real output):

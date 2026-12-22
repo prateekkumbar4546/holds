@@ -13,6 +13,10 @@ when they slip:
   stray True in a count column is a bug, not a 1.
 - leakage: the target and named forbidden columns are not features,
   and no feature column is an exact copy of the target.
+- point in time: every feature was observed no later than the
+  row's event time, less any stated lag, and no earlier than a
+  stated maximum age. A feature built from tomorrow's data
+  scores beautifully offline and cannot exist at serving time.
 - join cardinality: a join stated as many-to-one really is, the
   output row count is predicted exactly before the join runs, and
   a joined result already produced has exactly the keys it should.
@@ -290,6 +294,165 @@ def check_leakage(rows, features, target, forbidden=()) -> Report:
         "exact copy detection only, and only with at least 20 "
         "rows; a transformed target (scaled, shifted, binned) "
         "is not caught")
+
+
+# --- point in time ----------------------------------------------------
+# The leak that survives a clean split: a feature whose value was
+# only knowable after the moment being predicted. The split is
+# honest, the schema is honest, and the model still trains on the
+# future, because one joined column was observed too late. Each
+# row states its event time and, per feature, the column holding
+# when that feature value was observed. The check is exact over
+# the stated times; whether those timestamps tell the truth about
+# the source system is a claim no row check can settle, and the
+# report note says so.
+
+
+def _validate_point_in_time_args(event_time_col, feature_time_cols,
+                                 lag, max_age):
+    if not isinstance(event_time_col, str) or not event_time_col:
+        raise ValueError("event_time_col must be a column name")
+    if not isinstance(feature_time_cols, dict) \
+            or not feature_time_cols:
+        raise ValueError("feature_time_cols must be a non-empty "
+                         "dict of feature name to observed-at "
+                         "column name")
+    for feature, col in feature_time_cols.items():
+        if not isinstance(feature, str) or not feature \
+                or not isinstance(col, str) or not col:
+            raise ValueError("feature_time_cols keys and values "
+                             "must be column names")
+    for name, bound in (("lag", lag), ("max_age", max_age)):
+        if isinstance(bound, bool):
+            raise ValueError(f"{name} must be a duration, not a bool")
+        if bound is not None:
+            try:
+                negative = bound < bound * 0
+            except TypeError:
+                negative = False
+            if negative:
+                raise ValueError(f"{name} must not be negative")
+
+
+def _time_problem(value):
+    if value is None:
+        return "time is None"
+    if isinstance(value, bool):
+        return "time is a bool"
+    if isinstance(value, float) and value != value:
+        return "time is NaN"
+    return None
+
+
+def point_in_time_ok(rows, event_time_col, feature_time_cols,
+                     lag=None, max_age=None):
+    """Every feature observed in time for the row it describes.
+
+    ``feature_time_cols`` maps each feature name to the column
+    holding when that feature's value was observed. A row passes
+    when, for every feature, the observed time is no later than
+    the event time less ``lag`` (the delay before a value could
+    actually be served) and, when ``max_age`` is stated, no
+    earlier than ``max_age`` before the event time, so stale
+    values fail instead of passing silently. Boundary values
+    pass: observed exactly at the deadline, or exactly
+    ``max_age`` old, is in time.
+
+    Times may be numbers or datetimes; ``lag`` and ``max_age``
+    must be durations of the matching kind (numbers for numeric
+    times, timedeltas for datetimes). A missing feature, a
+    missing or None time, a NaN, or times that cannot be
+    compared all fail with the row and feature named: unknown
+    timing is not evidence of correctness. Bad arguments (an
+    empty mapping, a negative bound) raise ValueError instead.
+    """
+    _validate_point_in_time_args(event_time_col, feature_time_cols,
+                                 lag, max_age)
+    for i, row in enumerate(rows):
+        if not isinstance(row, dict):
+            return False, {"reason": "row is not a dict", "row": i}
+        if event_time_col not in row:
+            return False, {"reason": "missing event time column",
+                           "row": i, "column": event_time_col}
+        event = row[event_time_col]
+        problem = _time_problem(event)
+        if problem:
+            return False, {"reason": problem, "row": i,
+                           "column": event_time_col,
+                           "value": repr(event)}
+        for feature, col in feature_time_cols.items():
+            if feature not in row:
+                return False, {"reason": "missing feature column",
+                               "row": i, "column": feature}
+            if col not in row:
+                return False, {"reason": "missing observed-at "
+                                         "column",
+                               "row": i, "column": col,
+                               "feature": feature}
+            observed = row[col]
+            problem = _time_problem(observed)
+            if problem:
+                return False, {"reason": problem, "row": i,
+                               "column": col, "feature": feature,
+                               "value": repr(observed)}
+            try:
+                deadline = event if not lag else event - lag
+                age = event - observed
+                too_late = observed > deadline
+                too_old = max_age is not None and age > max_age
+            except TypeError:
+                return False, {"reason": "times are not comparable",
+                               "row": i, "feature": feature,
+                               "event_time": repr(event),
+                               "observed_at": repr(observed)}
+            if too_late:
+                return False, {
+                    "reason": "feature observed after the event "
+                              "time (future leakage)",
+                    "row": i, "feature": feature,
+                    "event_time": repr(event),
+                    "observed_at": repr(observed),
+                    "lag": repr(lag)}
+            if too_old:
+                return False, {
+                    "reason": "feature older than max_age (stale)",
+                    "row": i, "feature": feature,
+                    "event_time": repr(event),
+                    "observed_at": repr(observed),
+                    "age": repr(age),
+                    "max_age": repr(max_age)}
+    return True, None
+
+
+def point_in_time_contract(event_time_col, feature_time_cols,
+                           lag=None, max_age=None,
+                           name="point_in_time"):
+    """Contract for fn(...) -> rows whose features were all
+    observed in time for each row's event."""
+    _validate_point_in_time_args(event_time_col, feature_time_cols,
+                                 lag, max_age)
+
+    def ensures(*args):
+        rows = args[-1]
+        if not isinstance(rows, list):
+            return False
+        ok, _ = point_in_time_ok(rows, event_time_col,
+                                 feature_time_cols, lag, max_age)
+        return ok
+
+    return Contract(ensures=ensures, name=name)
+
+
+def check_point_in_time(rows, event_time_col, feature_time_cols,
+                        lag=None, max_age=None) -> Report:
+    """Exact point-in-time check over rows you already have."""
+    rows = list(rows)
+    ok, counterexample = point_in_time_ok(
+        rows, event_time_col, feature_time_cols, lag, max_age)
+    return _direct_report(
+        "check_point_in_time", ok, counterexample, len(rows),
+        "exact over the stated timestamps; whether the source "
+        "system recorded those times truthfully is not checked")
 
 
 # --- join cardinality -------------------------------------------------

@@ -19,8 +19,8 @@ says which one you got, every time.
 
 Dataframe shaped data gets its own contracts in holds.frames:
 train/test separation with no shared id, group, or time overlap,
-schema, target leakage, and join cardinality with exact output
-row prediction, over plain dict rows.
+schema, target leakage, point-in-time correctness, and join
+cardinality with exact output row prediction, over plain dict rows.
 
 Standard library only. Runs on a laptop.
 """
@@ -39,6 +39,7 @@ from .core import (
 from .frames import (
     check_join,
     check_leakage,
+    check_point_in_time,
     check_unique,
     join_cardinality,
     join_contract,
@@ -50,12 +51,14 @@ from .frames import (
     is_separated,
     leakage_contract,
     leakage_free,
+    point_in_time_contract,
+    point_in_time_ok,
     schema_contract,
     schema_holds,
     separation_contract,
 )
 
-__version__ = "0.4.1"
+__version__ = "0.5.0"
 __all__ = [
     "Contract",
     "ContractViolation",
@@ -76,6 +79,9 @@ __all__ = [
     "check_separation",
     "check_schema",
     "check_leakage",
+    "point_in_time_ok",
+    "point_in_time_contract",
+    "check_point_in_time",
     "unique_keys",
     "unique_contract",
     "check_unique",

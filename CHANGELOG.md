@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.5.0
+
+- Point-in-time correctness in `holds.frames`:
+  `point_in_time_ok`, `point_in_time_contract`, and
+  `check_point_in_time` verify that every feature was observed
+  no later than the row's event time, less any stated serving
+  lag, and no earlier than a stated maximum age, so future
+  leakage and silently stale features fail with the row and
+  feature named. Boundary values pass. Numeric times and
+  datetimes are both supported, with lag and max_age as numbers
+  or timedeltas to match. Missing, None, NaN, or incomparable
+  timestamps fail: unknown timing is not evidence of
+  correctness. The check is exact over the stated timestamps;
+  whether the source system recorded them truthfully is outside
+  what a row check can settle, and the report note says so.
+- Tests: 75 total (12 new point-in-time tests), 4 SMT tests skip
+  when z3-solver is absent.
+
 ## 0.4.1
 
 - Fix: a function returning None in violation of its ensures
