@@ -59,6 +59,36 @@ class TestJoinStats(unittest.TestCase):
         self.assertEqual(stats["duplicate_left_keys"], 1)
         self.assertEqual(stats["duplicate_right_keys"], 1)
 
+    def test_outer_join_fanout_counts_preserved_rows(self):
+        # Fanout is output rows per input row. An unmatched row
+        # preserved by an outer join produces exactly one output
+        # row, so the worst fanout on that side is at least 1,
+        # never 0. The dropped side of an outer join, and both
+        # sides of an inner join with no matches, produce 0.
+        left = [{"k": 1}, {"k": 2}]
+        right = [{"k": 9}]
+        stats = join_stats(left, right, "k", how="left")
+        self.assertEqual(stats["max_fanout_left"], 1)
+        self.assertEqual(stats["max_fanout_right"], 0)
+        stats = join_stats(left, right, "k", how="right")
+        self.assertEqual(stats["max_fanout_left"], 0)
+        self.assertEqual(stats["max_fanout_right"], 1)
+        stats = join_stats(left, right, "k", how="full")
+        self.assertEqual(stats["max_fanout_left"], 1)
+        self.assertEqual(stats["max_fanout_right"], 1)
+        stats = join_stats(left, right, "k", how="inner")
+        self.assertEqual(stats["max_fanout_left"], 0)
+        self.assertEqual(stats["max_fanout_right"], 0)
+        # A preserved unmatched row does not lower a real fanout.
+        stats = join_stats([{"k": 1}, {"k": 2}],
+                           [{"k": 1}, {"k": 1}, {"k": 1}], "k",
+                           how="left")
+        self.assertEqual(stats["max_fanout_left"], 3)
+        # An empty preserved side has no rows, so fanout stays 0.
+        stats = join_stats([], right, "k", how="left")
+        self.assertEqual(stats["max_fanout_left"], 0)
+        self.assertEqual(stats["max_fanout_right"], 0)
+
     def test_null_keys_never_match(self):
         left = [{"k": None}, {"k": 1}]
         right = [{"k": None}, {"k": 1}]

@@ -397,7 +397,8 @@ def join_stats(left, right, on, how="inner"):
     relationship (one_to_one, one_to_many, many_to_one, or
     many_to_many, from key duplication on each side), duplicate
     key counts, and the worst fanout: the most output rows any
-    single left or right row produces.
+    single left or right row produces, counting the one output
+    row an unmatched row preserved by an outer join produces.
 
     Raises ValueError for a bad ``how`` or ``on``, and for rows
     that are not dicts or lack a key column. Use
@@ -433,8 +434,14 @@ def join_stats(left, right, on, how="inner"):
     predicted = matched_pairs
     if how in ("left", "full"):
         predicted += unmatched_left
+        # A preserved unmatched row still produces one output
+        # row, so worst fanout on that side is at least 1.
+        if unmatched_left:
+            max_fanout_left = max(max_fanout_left, 1)
     if how in ("right", "full"):
         predicted += unmatched_right
+        if unmatched_right:
+            max_fanout_right = max(max_fanout_right, 1)
 
     left_unique = all(len(p) == 1 for p in left_index.values())
     right_unique = all(len(p) == 1 for p in right_index.values())

@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.4.1
+
+- Fix: a function returning None in violation of its ensures
+  clause was reported as passing. The counterexample search used
+  None as its no-failure sentinel, so a bad None result collided
+  with it and `check` returned TESTED and `prove_bounded`
+  returned PROVED_BOUNDED over domains containing the failing
+  input. The search now carries the failure flag separately from
+  the result, None counterexamples are reported and shrunk like
+  any other, and a valid None result still passes.
+- Fix: `join_stats` worst fanout now counts the one output row
+  an unmatched row preserved by a left, right, or full join
+  produces. A left join with no matches reported
+  `max_fanout_left` 0 while predicting one output row per left
+  row; it now reports 1. Inner joins and empty sides are
+  unchanged.
+- Tests: 63 total (4 new regression tests), 4 SMT tests skip
+  when z3-solver is absent.
+
 ## 0.4.0
 
 - Join cardinality contracts in `holds.frames`: `join_stats`

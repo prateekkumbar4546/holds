@@ -81,6 +81,39 @@ class TestCounterexampleSearch(unittest.TestCase):
         self.assertEqual(report.verdict, Verdict.TESTED)
 
 
+class TestNoneResults(unittest.TestCase):
+    """A None result is a result. When it breaks ensures it is a
+    counterexample like any other, not a pass."""
+
+    def _sometimes_none(self):
+        @contract(requires=lambda x: x >= 1,
+                  ensures=lambda x, r: r is not None and r > 0)
+        def lookup(x):
+            return None if x >= 3 else x
+        return lookup
+
+    def test_none_counterexample_caught_by_check_and_shrunk(self):
+        report = check(self._sometimes_none(), [ints(3, 100)],
+                       cases=50, seed=0)
+        self.assertEqual(report.verdict, Verdict.FAILED)
+        self.assertEqual(report.counterexample["result"], "None")
+        self.assertEqual(report.counterexample["args"], "(3,)")
+
+    def test_none_counterexample_caught_by_bounded_proof(self):
+        report = prove_bounded(self._sometimes_none(),
+                               [range(1, 6)])
+        self.assertEqual(report.verdict, Verdict.FAILED)
+        self.assertEqual(report.counterexample["args"], "(3,)")
+        self.assertEqual(report.counterexample["result"], "None")
+
+    def test_valid_none_result_still_passes(self):
+        @contract(ensures=lambda x, r: r is None)
+        def clear(x):
+            return None
+        report = check(clear, [ints(0, 10)], cases=20, seed=0)
+        self.assertEqual(report.verdict, Verdict.TESTED)
+
+
 class TestVacuity(unittest.TestCase):
     def test_vacuous_contract_flagged(self):
         @contract(ensures=lambda x, r: True)

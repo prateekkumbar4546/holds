@@ -210,19 +210,22 @@ def _shrink_candidates(value: Any) -> Iterable[Any]:
                     yield shrunk
 
 
-def _fails(fn, c: Contract, args: tuple) -> Optional[Any]:
-    """Return the bad result if args is a counterexample, else None.
-    Uses the unwrapped function so enforcement does not mask it."""
+def _fails(fn, c: Contract, args: tuple) -> tuple:
+    """Return (True, bad result) if args is a counterexample, else
+    (False, None). The flag is separate from the result because a
+    bad result can itself be None, and a sentinel collision there
+    would turn a counterexample into a pass. Uses the unwrapped
+    function so enforcement does not mask it."""
     raw = getattr(fn, "__wrapped__", fn)
     if not c.precondition_holds(args):
-        return None
+        return False, None
     try:
         result = raw(*args)
     except Exception as exc:  # a crash inside the domain is a failure
-        return f"<raised {type(exc).__name__}: {exc}>"
+        return True, f"<raised {type(exc).__name__}: {exc}>"
     if not c.postcondition_holds(args, result):
-        return result
-    return None
+        return True, result
+    return False, None
 
 
 def _shrink(fn, c: Contract, args: tuple) -> tuple:
@@ -234,7 +237,7 @@ def _shrink(fn, c: Contract, args: tuple) -> tuple:
         for i, value in enumerate(args):
             for cand in _shrink_candidates(value):
                 trial = args[:i] + (cand,) + args[i + 1:]
-                if _fails(fn, c, trial) is not None:
+                if _fails(fn, c, trial)[0]:
                     args = trial
                     improved = True
                     break
@@ -347,13 +350,13 @@ def check(fn, generators: Sequence[Callable], cases: int = 1000,
         report.cases_run += 1
         if len(samples) < 50:
             samples.append(args)
-        bad = _fails(fn, c, args)
-        if bad is not None:
+        failed, _ = _fails(fn, c, args)
+        if failed:
             small = _shrink(fn, c, args)
             report.verdict = Verdict.FAILED
             report.counterexample = {
                 "args": repr(small),
-                "result": repr(_fails(fn, c, small)),
+                "result": repr(_fails(fn, c, small)[1]),
                 "original_args": repr(args),
             }
             report.seconds = time.perf_counter() - start
@@ -399,8 +402,8 @@ def prove_bounded(fn, domains: Sequence[Sequence[Any]],
         report.cases_run += 1
         if len(samples) < 50:
             samples.append(args)
-        bad = _fails(fn, c, args)
-        if bad is not None:
+        failed, bad = _fails(fn, c, args)
+        if failed:
             report.verdict = Verdict.FAILED
             report.counterexample = {"args": repr(args),
                                      "result": repr(bad)}
