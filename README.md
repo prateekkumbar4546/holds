@@ -307,6 +307,20 @@ stays standard library only.
 - Leakage checks beyond exact affine copies (binned or rounded
   targets), with false-positive rates stated instead of hidden.
 
+## Citation
+
+If you use this software, please cite it:
+
+```bibtex
+@software{holds2026,
+  author = {Kumbar, Prateek Kumar},
+  title = {holds: contracts for Python data code},
+  version = {0.7.0},
+  year = {2026},
+  url = {https://github.com/prateekkumbar4546/holds}
+}
+```
+
 ## License
 
 MIT.

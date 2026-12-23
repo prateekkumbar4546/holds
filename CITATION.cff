@@ -2,6 +2,12 @@ cff-version: 1.2.0
 title: "holds: contracts for Python data code"
 message: "If you use this software, please cite it as below."
 type: software
+authors:
+  - family-names: Kumbar
+    given-names: Prateek Kumar
+abstract: "Contracts for Python data code: prove within bounds, or get the counterexample."
 version: 0.7.0
+repository-code: "https://github.com/prateekkumbar4546/holds"
+url: "https://github.com/prateekkumbar4546/holds"
 date-released: 2026-12-23
 license: MIT
