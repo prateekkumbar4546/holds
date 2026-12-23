@@ -89,13 +89,14 @@ It is deliberately honest about limits:
 4. CSV field round trip: quoting then decoding is identity,
    including commas, quotes, and line breaks.
 
-`examples/dataframe_contracts.py` adds five dataframe shaped
+`examples/dataframe_contracts.py` adds six dataframe shaped
 components over plain dict rows: group split (no group on both
 sides), time split (train strictly before the cutoff), feature
 selection (no target, no forbidden columns, nothing dropped), a
 many-to-one customer join that fails at the join, not in the
-totals, when the customer table grows a duplicate id, and event
-deduplication that keeps the first copy of each event.
+totals, when the customer table grows a duplicate id, event
+deduplication that keeps the first copy of each event, and daily
+store totals whose sums conserve exactly.
 
 ## Seeded-bug benchmark
 
@@ -156,18 +157,33 @@ over plain dict rows, no dataframe library needed:
   and NaN keys dedupe together here, because the question is
   whether a key was seen before, not whether two keys match.
   That rule is stated too.
+- Aggregation conservation: a groupby result carries exactly one
+  row per input group, and every stated measure (sum, count,
+  mean, min, max) recomputes exactly from the input rows in
+  rational arithmetic, so a group dropped by a stray filter, an
+  invented group, or a total doubled by an upstream join fails
+  with the group named. `aggregation_stats` predicts the output
+  row count and the grand totals a correct result conserves
+  before the groupby runs. A None group key is a group like any
+  other, because those rows still carry money that must land
+  somewhere. A None, NaN, bool, or string in a summed column
+  fails instead of being skipped, since a silently skipped value
+  is how a total stops conserving. Float outputs get a stated
+  relative tolerance (default 1e-9) because a mean like 5/3 has
+  no exact float form; int outputs must be exact.
 
 Each invariant is a predicate (`is_separated`, `schema_holds`,
 `leakage_free`, `unique_keys`, `point_in_time_ok`,
-`join_cardinality`, `dedupe_ok`, `idempotent_ok`), a contract
-factory for `check()`
+`join_cardinality`, `dedupe_ok`, `idempotent_ok`,
+`aggregation_ok`), a contract factory for `check()`
 (`separation_contract`, `schema_contract`, `leakage_contract`,
 `unique_contract`, `point_in_time_contract`, `join_contract`,
-`dedupe_contract`, `idempotency_contract`),
+`dedupe_contract`, `idempotency_contract`,
+`aggregation_contract`),
 and a direct checker for data you already have
 (`check_separation`, `check_schema`, `check_leakage`,
 `check_unique`, `check_point_in_time`, `check_join`,
-`check_dedupe`, `check_idempotent`).
+`check_dedupe`, `check_idempotent`, `check_aggregation`).
 Direct checks return verdict TESTED with the row count: exact
 over these rows, silent about tomorrow's.
 
@@ -207,6 +223,25 @@ of the original event (real output):
 
 The second line is the rerun guarantee: deduping already deduped
 rows changes nothing, so the job is safe to retry.
+
+The aggregation check, on daily store totals where one store was
+filtered out before grouping (real output):
+
+```console
+>>> check_aggregation(rows, grouped, "store",
+...                   {"total_cents": ("amount_cents", "sum"),
+...                    "orders": (None, "count")}).summary()
+"check_aggregation: FAILED cases=3 counterexample={'reason': 'group dropped by aggregation', 'group': {'store': \"'b\"'}, 'input_rows_in_group': 1}"
+```
+
+And the transformed-target check, on a feature that is the
+target doubled under a new name (real output):
+
+```console
+>>> check_leakage(rows, ["minutes_x2"], "target",
+...               check_transformed=True).summary()
+"check_leakage: FAILED cases=30 counterexample={'reason': 'feature is an exact affine transform of the target (scaled or shifted copy)', 'column': 'minutes_x2', 'scale': '2.0', 'offset': '0.0'}"
+```
 
 ## Task suite and counterexample leaderboard
 
@@ -269,8 +304,8 @@ stays standard library only.
 
 - More suite tasks, and external candidates on the leaderboard
   scored by the same runner.
-- Leakage checks beyond exact copies, with false-positive rates
-  stated instead of hidden.
+- Leakage checks beyond exact affine copies (binned or rounded
+  targets), with false-positive rates stated instead of hidden.
 
 ## License
 

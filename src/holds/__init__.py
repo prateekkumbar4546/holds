@@ -21,7 +21,8 @@ Dataframe shaped data gets its own contracts in holds.frames:
 train/test separation with no shared id, group, or time overlap,
 schema, target leakage, point-in-time correctness, join
 cardinality with exact output row prediction, and deduplication
-and idempotency, over plain dict rows.
+and idempotency, and aggregation conservation, over plain
+dict rows.
 
 Standard library only. Runs on a laptop.
 """
@@ -38,6 +39,10 @@ from .core import (
     lists_of_ints,
 )
 from .frames import (
+    aggregation_contract,
+    aggregation_ok,
+    aggregation_stats,
+    check_aggregation,
     check_dedupe,
     check_idempotent,
     check_join,
@@ -66,7 +71,7 @@ from .frames import (
     separation_contract,
 )
 
-__version__ = "0.6.0"
+__version__ = "0.7.0"
 __all__ = [
     "Contract",
     "ContractViolation",
@@ -101,6 +106,10 @@ __all__ = [
     "idempotency_contract",
     "check_idempotent",
     "join_stats",
+    "aggregation_stats",
+    "aggregation_ok",
+    "aggregation_contract",
+    "check_aggregation",
     "join_cardinality",
     "join_contract",
     "check_join",

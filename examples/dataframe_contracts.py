@@ -1,5 +1,6 @@
 """Dataframe contracts in use: splits, feature selection, joins,
-and deduplication over plain dict rows, checked with holds.frames.
+deduplication, and aggregation over plain dict rows, checked
+with holds.frames.
 
 The split functions are ordinary code. The contract next to each
 one is the part a reviewer reads: no id, group, or time leakage
@@ -7,9 +8,9 @@ across the split, and no target among the features.
 """
 import zlib
 
-from holds import (contract, dedupe_contract, is_separated,
-                   join_contract, leakage_free,
-                   separation_contract)
+from holds import (aggregation_contract, contract,
+                   dedupe_contract, is_separated, join_contract,
+                   leakage_free, separation_contract)
 
 
 def _group_bucket(group) -> int:
@@ -120,3 +121,30 @@ def dedupe_events(rows: list):
             seen.add(repr(row["event_id"]))
             out.append(row)
     return out
+
+
+_store_day = aggregation_contract(
+    ["store", "day"],
+    {"total_cents": ("amount_cents", "sum"),
+     "orders": (None, "count")},
+    name="aggregate_store_day")
+
+
+@contract(requires=_store_day.requires, ensures=_store_day.ensures,
+          name="aggregate_store_day")
+def aggregate_store_day(rows: list):
+    """Daily totals per store. The contract is the conservation
+    statement a reviewer actually cares about: one row per store
+    and day present in the input, totals that recompute exactly
+    from the orders, and no group dropped by a stray filter or
+    doubled by a join upstream. Money stays in integer cents, so
+    the sum is exact and no tolerance is involved."""
+    grouped = {}
+    for row in rows:
+        key = (row["store"], row["day"])
+        entry = grouped.setdefault(
+            key, {"store": row["store"], "day": row["day"],
+                  "total_cents": 0, "orders": 0})
+        entry["total_cents"] += row["amount_cents"]
+        entry["orders"] += 1
+    return list(grouped.values())

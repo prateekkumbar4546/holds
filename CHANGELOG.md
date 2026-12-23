@@ -1,5 +1,39 @@
 # Changelog
 
+## 0.7.0
+
+- Aggregation conservation contracts in `holds.frames`:
+  `aggregation_ok`, `aggregation_contract`, and
+  `check_aggregation` verify that a groupby result carries
+  exactly one row per input group and that every stated measure
+  (sum, count, mean, min, max) recomputes exactly from the input
+  rows in rational arithmetic, so a group dropped by a stray
+  filter, an invented group, a duplicated group row, or a total
+  doubled by an upstream join fails with the group named.
+  `aggregation_stats` predicts the output row count and the
+  grand totals a correct result conserves before the groupby
+  runs. A None group key is a group like any other; 1, True, and
+  1.0 are three different groups. A None, NaN, bool, or string in
+  a summed column fails with the row named instead of being
+  skipped. Float outputs get a stated relative tolerance
+  (default 1e-9) because a mean like 5/3 has no exact float
+  form; int, Decimal, and Fraction outputs must be exact.
+- Transformed-target leakage, opt-in: `leakage_free`,
+  `leakage_contract`, and `check_leakage` accept
+  `check_transformed=True`, which fails a numeric feature that
+  is an exact affine transform of the target on every row
+  (scaled, shifted, or negated), naming the scale and offset.
+  It needs at least 20 rows and three distinct target values, so
+  a binary target never looks affine, and it stays opt-in
+  because a deterministic relation can be legitimate the other
+  way round (a pre-tax subtotal feature, a tax-inclusive
+  target). A binned, rounded, or noisy transform is not caught,
+  and the report note says so.
+- Worked example: daily store totals in
+  `examples/dataframe_contracts.py`.
+- Tests: 121 total (21 new aggregation and transformed-leakage
+  tests), 4 SMT tests skip when z3-solver is absent.
+
 ## 0.6.0
 
 - Deduplication and idempotency contracts in `holds.frames`,

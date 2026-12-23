@@ -12,7 +12,14 @@ when they slip:
   the stated types. A bool is not an int here, because in data a
   stray True in a count column is a bug, not a 1.
 - leakage: the target and named forbidden columns are not features,
-  and no feature column is an exact copy of the target.
+  and no feature column is an exact copy of the target. With
+  ``check_transformed=True`` a feature that is an exact affine
+  transform of the target (scaled, shifted, or negated) fails too.
+- aggregation: a groupby result carries exactly one row per input
+  group, and every stated measure (sum, count, mean, min, max)
+  recomputes exactly from the input rows. A dropped group, an
+  invented group, or a total that does not conserve fails with
+  the group named.
 - point in time: every feature was observed no later than the
   row's event time, less any stated lag, and no earlier than a
   stated maximum age. A feature built from tomorrow's data
@@ -41,6 +48,9 @@ these rows says nothing about rows that arrive tomorrow.
 from __future__ import annotations
 
 import copy
+import math
+from decimal import Decimal
+from fractions import Fraction
 from typing import Optional, Sequence
 
 from .core import Contract, Report, Verdict
@@ -126,15 +136,79 @@ def schema_holds(rows, spec, allow_extra=False):
     return True, None
 
 
+def _as_fraction(value):
+    """Exact Fraction for a finite int, float, Decimal, or
+    Fraction, else None. Bools are not numbers here, matching
+    schema_holds: a stray True is a bug, not a 1."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, Fraction):
+        return value
+    if isinstance(value, int):
+        return Fraction(value)
+    if isinstance(value, Decimal):
+        return Fraction(value) if value.is_finite() else None
+    if isinstance(value, float):
+        return Fraction(value) if math.isfinite(value) else None
+    return None
+
+
+def _affine_copy(target_values, feature_values):
+    """(scale, offset) as Fractions when every feature value is
+    exactly ``scale * target + offset`` with a nonzero scale and
+    at least three distinct target values, else None. Three
+    distinct values is the floor because any two points fit a
+    line: with a binary target, a column that merely separates
+    the classes would look affine and cry wolf. Arithmetic is
+    exact (floats convert to their exact binary value), so a
+    column that is only approximately affine is not flagged;
+    that limit is stated in the check_leakage report note."""
+    pairs = []
+    for tv, fv in zip(target_values, feature_values):
+        t, f = _as_fraction(tv), _as_fraction(fv)
+        if t is None or f is None:
+            return None
+        pairs.append((t, f))
+    distinct = {}
+    for t, f in pairs:
+        if t in distinct and distinct[t] != f:
+            return None
+        distinct[t] = f
+    if len(distinct) < 3:
+        return None
+    points = sorted(distinct.items())
+    (t0, f0), (t1, f1) = points[0], points[1]
+    scale = (f1 - f0) / (t1 - t0)
+    if scale == 0:
+        return None
+    offset = f0 - scale * t0
+    if all(f == scale * t + offset for t, f in pairs):
+        return scale, offset
+    return None
+
+
 def leakage_free(rows, features, target, forbidden=(),
-                 check_copies=True, min_copy_rows=20):
+                 check_copies=True, min_copy_rows=20,
+                 check_transformed=False):
     """Feature list must exclude the target and forbidden columns,
     have no duplicates, name only columns that exist, and include
     no column that exactly copies the target on every row while the
     target varies. A copy under a new name is still the target.
     Copy detection needs at least ``min_copy_rows`` rows: on a
     handful of rows an innocent column can match the target by
-    chance, and a checker that cries wolf gets switched off."""
+    chance, and a checker that cries wolf gets switched off.
+
+    With ``check_transformed=True`` a numeric feature that is an
+    exact affine transform of the target on every row (scaled,
+    shifted, or negated, with at least three distinct target
+    values) also fails, with the scale and offset named. This is
+    opt-in because it can flag a legitimate deterministic
+    relation the other way round: if the target is defined as a
+    tax-inclusive total and the feature is the pre-tax subtotal
+    known before prediction, the relation is real but it is not
+    leakage. Turn it on when no feature should determine the
+    target exactly. A binned, rounded, or noisy transform of the
+    target is not caught either way."""
     features = list(features)
     if target in features:
         return False, {"reason": "target is a feature",
@@ -159,6 +233,19 @@ def leakage_free(rows, features, target, forbidden=(),
                        for row, tv in zip(rows, target_values)):
                     return False, {"reason": "feature copies the target",
                                    "column": col}
+                if check_transformed:
+                    fit = _affine_copy(
+                        target_values,
+                        [row.get(col) for row in rows])
+                    if fit is not None:
+                        scale, offset = fit
+                        return False, {
+                            "reason": "feature is an exact affine "
+                                      "transform of the target "
+                                      "(scaled or shifted copy)",
+                            "column": col,
+                            "scale": repr(float(scale)),
+                            "offset": repr(float(offset))}
     return True, None
 
 
@@ -242,12 +329,14 @@ def schema_contract(spec, allow_extra=False, name="schema"):
 
 
 def leakage_contract(target, forbidden=(), name="features",
-                     check_copies=True, min_copy_rows=20):
+                     check_copies=True, min_copy_rows=20,
+                     check_transformed=False):
     """Contract for fn(rows, ...) -> feature column names."""
     def ensures(*args):
         rows, features = args[0], args[-1]
         ok, _ = leakage_free(rows, features, target, forbidden,
-                             check_copies, min_copy_rows)
+                             check_copies, min_copy_rows,
+                             check_transformed)
         return ok
 
     return Contract(ensures=ensures, name=name)
@@ -292,15 +381,25 @@ def check_unique(rows, key_cols) -> Report:
         "exact over the rows given; future rows are not covered")
 
 
-def check_leakage(rows, features, target, forbidden=()) -> Report:
+def check_leakage(rows, features, target, forbidden=(),
+                  check_transformed=False) -> Report:
     """Exact leakage check over rows and a feature list."""
     rows = list(rows)
-    ok, counterexample = leakage_free(rows, features, target, forbidden)
+    ok, counterexample = leakage_free(
+        rows, features, target, forbidden,
+        check_transformed=check_transformed)
+    if check_transformed:
+        note = ("exact copy and exact affine transform detection, "
+                "and only with at least 20 rows and three distinct "
+                "target values; a binned, rounded, or noisy "
+                "transform of the target is not caught")
+    else:
+        note = ("exact copy detection only, and only with at "
+                "least 20 rows; a transformed target (scaled, "
+                "shifted, binned) is not caught unless "
+                "check_transformed=True")
     return _direct_report(
-        "check_leakage", ok, counterexample, len(rows),
-        "exact copy detection only, and only with at least 20 "
-        "rows; a transformed target (scaled, shifted, binned) "
-        "is not caught")
+        "check_leakage", ok, counterexample, len(rows), note)
 
 
 # --- point in time ----------------------------------------------------
@@ -1101,3 +1200,313 @@ def check_idempotent(transform, rows) -> Report:
         "exact over the rows given, comparing returned rows "
         "only; side effects outside the return value and "
         "future rows are not covered")
+
+
+# --- aggregation conservation ----------------------------------------
+# A groupby is where totals quietly stop adding up: a filter
+# applied before grouping drops a group, a join before grouping
+# doubles one, and the dashboard still renders. These checks
+# recompute the aggregation from the input rows and compare
+# exactly, group by group, so the failure names the group whose
+# total does not conserve instead of surfacing as a wrong number
+# in a report. Arithmetic is exact rational arithmetic; the only
+# tolerance is for float outputs, where a mean like 5/3 has no
+# exact float form, and that tolerance is a stated parameter.
+#
+# Group semantics, stated plainly: a group key containing None is
+# a group like any other (unlike a join key, where None matches
+# nothing), because rows with a missing store or city still carry
+# money that must land somewhere. Key values compare by repr, so
+# 1, True, and 1.0 are three different groups, matching
+# unique_keys. Measure values must be finite numbers: a None, NaN,
+# bool, or string in a summed column fails with the row named
+# rather than being skipped the way some groupby tools skip it,
+# because a silently skipped value is exactly how a total stops
+# conserving. Clean or impute first, then state the contract.
+
+
+_AGGREGATE_OPS = ("sum", "count", "mean", "min", "max")
+
+
+def _validate_aggregation_args(group_cols, measures, rel_tol):
+    if isinstance(group_cols, str):
+        cols = [group_cols]
+    else:
+        cols = list(group_cols)
+    if not cols or not all(isinstance(c, str) and c for c in cols):
+        raise ValueError("group_cols must be a column name or a "
+                         "non-empty sequence of column names")
+    if len(set(cols)) != len(cols):
+        raise ValueError("group_cols must not repeat a column")
+    if not isinstance(measures, dict) or not measures:
+        raise ValueError("measures must be a non-empty dict of "
+                         "output column to (input column, op)")
+    for out_col, spec in measures.items():
+        if not isinstance(out_col, str) or not out_col:
+            raise ValueError("measure output columns must be "
+                             "column names")
+        if out_col in cols:
+            raise ValueError(f"measure output column {out_col!r} "
+                             "is also a group column")
+        if not isinstance(spec, (tuple, list)) or len(spec) != 2:
+            raise ValueError(f"measure {out_col!r} must be "
+                             "(input column, op)")
+        in_col, op = spec
+        if op not in _AGGREGATE_OPS:
+            raise ValueError(f"measure {out_col!r} op must be one "
+                             f"of {_AGGREGATE_OPS}, got {op!r}")
+        if in_col is None:
+            if op != "count":
+                raise ValueError(f"measure {out_col!r}: a None "
+                                 "input column only makes sense "
+                                 "for count (row count)")
+        elif not isinstance(in_col, str) or not in_col:
+            raise ValueError(f"measure {out_col!r} input column "
+                             "must be a column name or None")
+    if isinstance(rel_tol, bool) \
+            or _as_fraction(rel_tol) is None or rel_tol < 0:
+        raise ValueError("rel_tol must be a finite number >= 0")
+    return cols
+
+
+def _expected_groups(rows, cols, measures):
+    """(groups, counterexample): groups maps a repr key tuple to
+    {"group": {col: repr}, "values": {out_col: Fraction or int},
+    "rows": n}, recomputed exactly from the input rows."""
+    groups = {}
+    for i, row in enumerate(rows):
+        if not isinstance(row, dict):
+            return None, {"reason": "row is not a dict", "row": i}
+        missing = [c for c in cols if c not in row]
+        if missing:
+            return None, {"reason": "missing group column",
+                          "row": i, "column": missing[0]}
+        key = tuple(repr(row[c]) for c in cols)
+        entry = groups.setdefault(key, {
+            "group": {c: repr(row[c]) for c in cols},
+            "values": {}, "rows": 0, "_sums": {}, "_counts": {}})
+        entry["rows"] += 1
+        for out_col, (in_col, op) in measures.items():
+            if op == "count":
+                if in_col is None:
+                    entry["values"][out_col] = entry["rows"]
+                else:
+                    if in_col not in row:
+                        return None, {
+                            "reason": "missing measure column",
+                            "row": i, "column": in_col}
+                    counted = entry["_counts"].get(out_col, 0)
+                    if row[in_col] is not None:
+                        counted += 1
+                    entry["_counts"][out_col] = counted
+                    entry["values"][out_col] = counted
+                continue
+            if in_col not in row:
+                return None, {"reason": "missing measure column",
+                              "row": i, "column": in_col}
+            value = _as_fraction(row[in_col])
+            if value is None:
+                return None, {
+                    "reason": "measure value is not a finite "
+                              "number (None, NaN, bool, and "
+                              "strings are not skipped)",
+                    "row": i, "column": in_col,
+                    "value": repr(row[in_col])}
+            if op in ("sum", "mean"):
+                total = entry["_sums"].get(out_col, Fraction(0))
+                entry["_sums"][out_col] = total + value
+                entry["values"][out_col] = (
+                    entry["_sums"][out_col] if op == "sum"
+                    else entry["_sums"][out_col] / entry["rows"])
+            elif op == "min":
+                current = entry["values"].get(out_col)
+                entry["values"][out_col] = (
+                    value if current is None
+                    else min(current, value))
+            else:  # max
+                current = entry["values"].get(out_col)
+                entry["values"][out_col] = (
+                    value if current is None
+                    else max(current, value))
+    for entry in groups.values():
+        del entry["_sums"], entry["_counts"]
+    return groups, None
+
+
+def _measure_matches(expected, actual_raw, rel_tol):
+    actual = _as_fraction(actual_raw)
+    if actual is None:
+        return False
+    expected = Fraction(expected)
+    if actual == expected:
+        return True
+    # Tolerance is only for float outputs, where the exact value
+    # may have no float form. An int, Decimal, or Fraction output
+    # that is not exact is simply wrong.
+    if not isinstance(actual_raw, float):
+        return False
+    tolerance = Fraction(rel_tol) * max(Fraction(1), abs(expected))
+    return abs(actual - expected) <= tolerance
+
+
+def _expected_repr(expected):
+    expected = Fraction(expected)
+    if expected.denominator == 1:
+        return str(expected.numerator)
+    return f"{expected.numerator}/{expected.denominator}"
+
+
+def aggregation_stats(rows, group_cols, measures):
+    """Exact aggregation arithmetic over dict rows, computed
+    without running a groupby: input rows, group count, the
+    predicted output row count (one row per group), and grand
+    totals for sum and count measures, which a correct grouped
+    result must conserve. Raises ValueError for bad arguments or
+    malformed rows; use ``aggregation_ok`` when malformed rows
+    should be a FAILED verdict instead of an exception."""
+    cols = _validate_aggregation_args(group_cols, measures, 0.0)
+    rows = list(rows)
+    groups, bad = _expected_groups(rows, cols, measures)
+    if bad:
+        raise ValueError(f"{bad['reason']} at row {bad['row']}")
+    totals = {}
+    for out_col, (_, op) in measures.items():
+        if op in ("sum", "count"):
+            total = sum((Fraction(entry["values"][out_col])
+                         for entry in groups.values()),
+                        Fraction(0))
+            totals[out_col] = (total.numerator
+                               if total.denominator == 1
+                               else float(total))
+    return {
+        "group_cols": cols,
+        "input_rows": len(rows),
+        "groups": len(groups),
+        "predicted_output_rows": len(groups),
+        "totals": totals,
+    }
+
+
+def aggregation_ok(rows, grouped, group_cols, measures,
+                   rel_tol=1e-9):
+    """Predicate form: (True, None) when ``grouped`` is exactly
+    the aggregation of ``rows`` by ``group_cols`` with the stated
+    ``measures`` (output column to (input column, op), op one of
+    sum, count, mean, min, max; count with a None input column
+    counts rows, count with a column counts non-None values).
+    One output row per input group, no group dropped or
+    invented, and every measure recomputed exactly. Float
+    outputs may differ by ``rel_tol`` relative, because a mean
+    like 5/3 has no exact float form; int outputs must be exact.
+    Extra columns in ``grouped`` are allowed; state a schema
+    contract as well if they should not be there. Else (False,
+    counterexample) naming the group and column that break."""
+    cols = _validate_aggregation_args(group_cols, measures, rel_tol)
+    rows = list(rows)
+    if not isinstance(grouped, list):
+        return False, {"reason": "aggregation must return a list "
+                                 "of rows",
+                       "result_type": type(grouped).__name__}
+    groups, bad = _expected_groups(rows, cols, measures)
+    if bad:
+        return False, bad
+    seen = {}
+    for i, row in enumerate(grouped):
+        if not isinstance(row, dict):
+            return False, {"reason": "output row is not a dict",
+                           "row": i}
+        missing = [c for c in cols if c not in row]
+        if missing:
+            return False, {"reason": "output row missing group "
+                                     "column",
+                           "row": i, "column": missing[0]}
+        missing = [c for c in measures if c not in row]
+        if missing:
+            return False, {"reason": "output row missing measure "
+                                     "column",
+                           "row": i, "column": missing[0]}
+        key = tuple(repr(row[c]) for c in cols)
+        if key in seen:
+            return False, {"reason": "duplicate group row in "
+                                     "aggregation output",
+                           "group": {c: repr(row[c]) for c in cols},
+                           "rows": [seen[key], i]}
+        seen[key] = i
+    for key, i in seen.items():
+        if key not in groups:
+            return False, {"reason": "invented group in "
+                                     "aggregation output (not in "
+                                     "input)",
+                           "group": {c: repr(grouped[i][c])
+                                     for c in cols},
+                           "row": i}
+    for key, entry in groups.items():
+        if key not in seen:
+            return False, {"reason": "group dropped by "
+                                     "aggregation",
+                           "group": entry["group"],
+                           "input_rows_in_group": entry["rows"]}
+    for key, i in seen.items():
+        entry = groups[key]
+        for out_col in measures:
+            expected = entry["values"][out_col]
+            actual = grouped[i][out_col]
+            if not _measure_matches(expected, actual, rel_tol):
+                return False, {
+                    "reason": "measure does not recompute from "
+                              "the input rows (total does not "
+                              "conserve)",
+                    "group": entry["group"],
+                    "column": out_col,
+                    "expected": _expected_repr(expected),
+                    "actual": repr(actual),
+                    "input_rows_in_group": entry["rows"]}
+    return True, None
+
+
+def aggregation_contract(group_cols, measures, name="aggregate",
+                         rel_tol=1e-9):
+    """Contract for fn(rows, ...) -> grouped rows aggregating by
+    ``group_cols`` with the stated ``measures``."""
+    cols = _validate_aggregation_args(group_cols, measures, rel_tol)
+
+    def requires(rows, *rest):
+        if not isinstance(rows, list):
+            return False
+        _, bad = _expected_groups(rows, cols, measures)
+        return bad is None
+
+    def ensures(*args):
+        rows, result = args[0], args[-1]
+        ok, _ = aggregation_ok(rows, result, cols, measures,
+                               rel_tol)
+        return ok
+
+    return Contract(requires=requires, ensures=ensures, name=name)
+
+
+def check_aggregation(rows, grouped, group_cols, measures,
+                      rel_tol=1e-9) -> Report:
+    """Exact aggregation check over input and grouped rows you
+    already have. The notes carry the group count and the grand
+    totals a correct result conserves."""
+    rows = list(rows)
+    ok, counterexample = aggregation_ok(rows, grouped, group_cols,
+                                        measures, rel_tol)
+    report = _direct_report(
+        "check_aggregation", ok, counterexample, len(rows),
+        "exact over the rows given, with float outputs allowed "
+        f"rel_tol={rel_tol:g} relative; future rows are not "
+        "covered")
+    try:
+        stats = aggregation_stats(rows, group_cols, measures)
+    except ValueError:
+        return report
+    report.notes.append(
+        f"aggregation on {stats['group_cols']}: "
+        f"input_rows={stats['input_rows']} "
+        f"groups={stats['groups']} "
+        f"predicted_output_rows="
+        f"{stats['predicted_output_rows']} "
+        f"totals={stats['totals']}")
+    return report
