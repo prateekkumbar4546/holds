@@ -89,12 +89,13 @@ It is deliberately honest about limits:
 4. CSV field round trip: quoting then decoding is identity,
    including commas, quotes, and line breaks.
 
-`examples/dataframe_contracts.py` adds four dataframe shaped
+`examples/dataframe_contracts.py` adds five dataframe shaped
 components over plain dict rows: group split (no group on both
 sides), time split (train strictly before the cutoff), feature
-selection (no target, no forbidden columns, nothing dropped), and
-a many-to-one customer join that fails at the join, not in the
-totals, when the customer table grows a duplicate id.
+selection (no target, no forbidden columns, nothing dropped), a
+many-to-one customer join that fails at the join, not in the
+totals, when the customer table grows a duplicate id, and event
+deduplication that keeps the first copy of each event.
 
 ## Seeded-bug benchmark
 
@@ -143,15 +144,30 @@ over plain dict rows, no dataframe library needed:
   duplicated, and invented rows are caught even when the row
   count happens to match. A key containing None matches nothing,
   SQL style; that rule is stated, not assumed.
+- Deduplication and idempotency: a dedupe keeps exactly the
+  stated occurrence (first or last) of each key, in order, with
+  its payload untouched; no distinct row dropped, none invented,
+  no duplicate left behind. `dedupe_stats` predicts the output
+  row count and duplicate count before the dedupe runs. A
+  transform is idempotent when applying it twice gives exactly
+  the rows one application gives, so a retry or rerun cannot
+  double-count; a transform that appends a marker row or stamps
+  a run id fails with the row that changes. Unlike a join, None
+  and NaN keys dedupe together here, because the question is
+  whether a key was seen before, not whether two keys match.
+  That rule is stated too.
 
 Each invariant is a predicate (`is_separated`, `schema_holds`,
 `leakage_free`, `unique_keys`, `point_in_time_ok`,
-`join_cardinality`), a contract factory for `check()`
+`join_cardinality`, `dedupe_ok`, `idempotent_ok`), a contract
+factory for `check()`
 (`separation_contract`, `schema_contract`, `leakage_contract`,
-`unique_contract`, `point_in_time_contract`, `join_contract`),
+`unique_contract`, `point_in_time_contract`, `join_contract`,
+`dedupe_contract`, `idempotency_contract`),
 and a direct checker for data you already have
 (`check_separation`, `check_schema`, `check_leakage`,
-`check_unique`, `check_point_in_time`, `check_join`).
+`check_unique`, `check_point_in_time`, `check_join`,
+`check_dedupe`, `check_idempotent`).
 Direct checks return verdict TESTED with the row count: exact
 over these rows, silent about tomorrow's.
 
@@ -178,6 +194,19 @@ is wrong for customer 10. `join_stats` gives the same arithmetic
 without running the join: matched and unmatched rows per side,
 duplicate key counts, and the worst fanout any single row
 produces.
+
+The dedupe check, on a retry whose mutated copy was kept instead
+of the original event (real output):
+
+```console
+>>> check_dedupe(rows, kept_last, "event_id").summary()
+'check_dedupe: FAILED cases=4 counterexample={\'reason\': \'kept row is not the first occurrence (payload differs)\', \'key\': {\'event_id\': \'2\'}, \'input_row\': 1, \'output_row\': 1, \'expected\': "{\'event_id\': 2, \'amount\': 20}", \'actual\': "{\'event_id\': 2, \'amount\': 99}"}'
+>>> check_idempotent(dedupe_events, rows).summary()
+'check_idempotent: TESTED cases=4'
+```
+
+The second line is the rerun guarantee: deduping already deduped
+rows changes nothing, so the job is safe to retry.
 
 ## Task suite and counterexample leaderboard
 

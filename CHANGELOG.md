@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.6.0
+
+- Deduplication and idempotency contracts in `holds.frames`,
+  for pipelines that get retried. `dedupe_ok`, `dedupe_contract`,
+  and `check_dedupe` verify that a dedupe keeps exactly the
+  stated occurrence (first or last) of each key, in order, with
+  its payload untouched: no distinct row dropped, none invented,
+  no duplicate left behind, and a mutated retry kept in place of
+  the original fails with the key named. `dedupe_stats` predicts
+  the output row count and duplicate count before the dedupe
+  runs. `idempotent_ok`, `idempotency_contract`, and
+  `check_idempotent` verify that applying a transform twice
+  gives exactly the rows one application gives, so a rerun
+  cannot double-count; a transform that appends a marker row or
+  stamps a run id fails with the row that changes. The transform
+  runs on deep copies, so it cannot rewrite the rows being
+  checked, and side effects outside the returned rows are
+  outside the check, as the report note says. Unlike a join,
+  None and NaN keys dedupe together, because the question is
+  whether a key was seen before; 1, True, and 1.0 stay distinct,
+  matching `unique_keys` and join cardinality.
+- Worked example: event deduplication keeping the first copy of
+  each event in `examples/dataframe_contracts.py`.
+- Tests: 100 total (25 new deduplication and idempotency
+  tests), 4 SMT tests skip when z3-solver is absent.
+
 ## 0.5.0
 
 - Point-in-time correctness in `holds.frames`:

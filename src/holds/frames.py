@@ -22,6 +22,12 @@ when they slip:
   a joined result already produced has exactly the keys it should.
   A duplicated dimension key silently doubles every measure
   downstream; this is the check that names that key.
+- deduplication and idempotency: a dedupe keeps exactly the
+  stated occurrence of each key, in order, with its payload
+  untouched, and no distinct row dropped or invented. A pipeline
+  transform is idempotent when applying it twice gives the same
+  rows as applying it once, so a retry or a rerun cannot
+  double-count. Both are exact; no tolerance is involved.
 
 Each invariant ships in two forms. A predicate (``is_separated``,
 ``schema_holds``, ``leakage_free``) returns ``(ok, counterexample)``
@@ -34,6 +40,7 @@ these rows says nothing about rows that arrive tomorrow.
 """
 from __future__ import annotations
 
+import copy
 from typing import Optional, Sequence
 
 from .core import Contract, Report, Verdict
@@ -803,3 +810,294 @@ def check_join(left, right, on, how="inner", expect=None,
             f"unmatched_right={stats['unmatched_right_rows']} "
             f"max_fanout_left={stats['max_fanout_left']}")
     return report
+
+
+# --- deduplication and idempotency -----------------------------------
+# Pipelines get retried. A job that appends instead of replacing,
+# or a dedupe that quietly keeps the last copy instead of the
+# first, passes every row-count sanity check and still corrupts
+# totals. These checks state the exact relation between input and
+# output rows: one output row per distinct key, the stated
+# occurrence kept with its payload untouched, order preserved,
+# nothing distinct dropped and nothing invented. Idempotency is
+# the same idea for a whole transform: twice must equal once.
+#
+# Key semantics, stated plainly: unlike a join, rows whose key
+# contains None dedupe together, and so do NaN keys, because the
+# question here is "have I seen this key", not "does this key
+# match that one". Key values compare by repr, so unhashable
+# values work and 1, True, and 1.0 are three different keys, the
+# same rule unique_keys and join cardinality use. Payloads also
+# compare by repr per column, so a kept row whose 1 became True
+# fails instead of passing as equal.
+
+
+def _dedupe_cols(key_cols):
+    if isinstance(key_cols, str):
+        cols = [key_cols]
+    else:
+        cols = list(key_cols)
+    if not cols or not all(isinstance(c, str) for c in cols):
+        raise ValueError("key_cols must be a column name or a "
+                         "non-empty sequence of column names")
+    return cols
+
+
+def _validate_keep(keep):
+    if keep not in ("first", "last"):
+        raise ValueError(f"keep must be 'first' or 'last', "
+                         f"got {keep!r}")
+
+
+def _fingerprint(row):
+    """Row identity for exact comparison: column names and repr
+    of values, independent of dict insertion order."""
+    return tuple(sorted((repr(col), repr(value))
+                        for col, value in row.items()))
+
+
+def _kept_rows(rows, cols, keep):
+    """(kept, counterexample): kept is a list of (input index,
+    row) holding the stated occurrence of each distinct key, in
+    the order those occurrences appear."""
+    kept = {}
+    for i, row in enumerate(rows):
+        if not isinstance(row, dict):
+            return None, {"reason": "row is not a dict", "row": i}
+        missing = [c for c in cols if c not in row]
+        if missing:
+            return None, {"reason": "missing key column",
+                          "row": i, "column": missing[0]}
+        key = _raw_key(row, cols)
+        if keep == "first":
+            kept.setdefault(key, (i, row))
+        else:
+            kept[key] = (i, row)
+    return sorted(kept.values(), key=lambda pair: pair[0]), None
+
+
+def dedupe_stats(rows, key_cols):
+    """Exact dedupe arithmetic over dict rows, computed without
+    running a dedupe: input rows, distinct keys, duplicate rows,
+    and the predicted output row count, which is the same for
+    keep='first' and keep='last'.
+
+    Raises ValueError for a bad ``key_cols`` and for rows that
+    are not dicts or lack a key column. Use ``dedupe_ok`` or
+    ``check_dedupe`` when malformed rows should be a FAILED
+    verdict instead of an exception.
+    """
+    cols = _dedupe_cols(key_cols)
+    rows = list(rows)
+    kept, bad = _kept_rows(rows, cols, "first")
+    if bad:
+        raise ValueError(f"{bad['reason']} at row {bad['row']}")
+    return {
+        "key_cols": cols,
+        "input_rows": len(rows),
+        "distinct_keys": len(kept),
+        "duplicate_rows": len(rows) - len(kept),
+        "predicted_output_rows": len(kept),
+    }
+
+
+def dedupe_ok(input_rows, output_rows, key_cols, keep="first"):
+    """Predicate form: (True, None) when ``output_rows`` is
+    exactly the dedupe of ``input_rows`` on ``key_cols`` keeping
+    the ``keep`` occurrence of each key. Else (False,
+    counterexample) naming the key that was duplicated, dropped,
+    invented, kept from the wrong occurrence, or moved out of
+    order. The kept row must match the input row column for
+    column; a dedupe that edits payloads is a transform, and it
+    should say so in its own contract."""
+    _validate_keep(keep)
+    cols = _dedupe_cols(key_cols)
+    input_rows = list(input_rows)
+    if not isinstance(output_rows, list):
+        return False, {"reason": "dedupe must return a list of "
+                                 "rows",
+                       "result_type": type(output_rows).__name__}
+    kept, bad = _kept_rows(input_rows, cols, keep)
+    if bad:
+        return False, bad
+    expected_keys = [_raw_key(row, cols) for _, row in kept]
+    seen = {}
+    for i, row in enumerate(output_rows):
+        if not isinstance(row, dict):
+            return False, {"reason": "output row is not a dict",
+                           "row": i}
+        missing = [c for c in cols if c not in row]
+        if missing:
+            return False, {"reason": "output row missing key "
+                                     "column",
+                           "row": i, "column": missing[0]}
+        key = _raw_key(row, cols)
+        if key in seen:
+            return False, {"reason": "duplicate key left in "
+                                     "dedupe output",
+                           "key": {c: v for c, v in zip(cols, key)},
+                           "rows": [seen[key], i]}
+        seen[key] = i
+    for key in seen:
+        if key not in expected_keys:
+            return False, {"reason": "invented key in dedupe "
+                                     "output (not in input)",
+                           "key": {c: v for c, v in zip(cols, key)},
+                           "row": seen[key]}
+    for key in expected_keys:
+        if key not in seen:
+            return False, {"reason": "distinct key dropped by "
+                                     "dedupe",
+                           "key": {c: v for c, v in zip(cols, key)}}
+    for i, ((input_index, expected), actual) in enumerate(
+            zip(kept, output_rows)):
+        if _raw_key(actual, cols) != _raw_key(expected, cols):
+            return False, {"reason": "dedupe output out of order",
+                           "row": i,
+                           "expected_key": {
+                               c: repr(expected[c]) for c in cols},
+                           "actual_key": {
+                               c: repr(actual[c]) for c in cols}}
+        if _fingerprint(actual) != _fingerprint(expected):
+            return False, {
+                "reason": f"kept row is not the {keep} occurrence "
+                          f"(payload differs)",
+                "key": {c: repr(expected[c]) for c in cols},
+                "input_row": input_index,
+                "output_row": i,
+                "expected": repr(expected),
+                "actual": repr(actual)}
+    return True, None
+
+
+def dedupe_contract(key_cols, keep="first", name="dedupe"):
+    """Contract for fn(rows, ...) -> deduped rows keeping the
+    stated occurrence of each ``key_cols`` key."""
+    _validate_keep(keep)
+    cols = _dedupe_cols(key_cols)
+
+    def requires(rows, *rest):
+        if not isinstance(rows, list):
+            return False
+        _, bad = _kept_rows(rows, cols, keep)
+        return bad is None
+
+    def ensures(*args):
+        rows, result = args[0], args[-1]
+        ok, _ = dedupe_ok(rows, result, cols, keep)
+        return ok
+
+    return Contract(requires=requires, ensures=ensures, name=name)
+
+
+def check_dedupe(input_rows, output_rows, key_cols,
+                 keep="first") -> Report:
+    """Exact dedupe check over rows you already have. The notes
+    carry the duplicate count, so a dedupe that removed nothing
+    from data known to contain retries is visible at a glance."""
+    input_rows = list(input_rows)
+    ok, counterexample = dedupe_ok(input_rows, output_rows,
+                                   key_cols, keep)
+    report = _direct_report(
+        "check_dedupe", ok, counterexample, len(input_rows),
+        "exact over the rows given; future rows are not covered")
+    _, bad = _kept_rows(input_rows, _dedupe_cols(key_cols), keep)
+    if bad is None:
+        stats = dedupe_stats(input_rows, key_cols)
+        report.notes.append(
+            f"dedupe on {stats['key_cols']} keep={keep}: "
+            f"input_rows={stats['input_rows']} "
+            f"distinct_keys={stats['distinct_keys']} "
+            f"duplicate_rows={stats['duplicate_rows']} "
+            f"predicted_output_rows="
+            f"{stats['predicted_output_rows']}")
+    return report
+
+
+def _apply_transform(transform, rows, which):
+    """(output, counterexample). The transform gets a deep copy,
+    so a transform that mutates its input cannot rewrite the
+    rows being checked."""
+    try:
+        output = transform(copy.deepcopy(rows))
+    except Exception as error:
+        return None, {"reason": f"transform raised on the "
+                                f"{which} application: "
+                                f"{type(error).__name__}: {error}"}
+    if not isinstance(output, list) or not all(
+            isinstance(row, dict) for row in output):
+        return None, {"reason": f"transform must return a list "
+                                f"of dict rows ({which} "
+                                f"application)",
+                      "result_type": type(output).__name__}
+    return output, None
+
+
+def idempotent_ok(transform, rows):
+    """Predicate form: (True, None) when applying ``transform``
+    twice to ``rows`` gives exactly the rows one application
+    gives, row for row and column for column. Else (False,
+    counterexample) naming the first row that changes on the
+    second application, or the row counts when a retry appends
+    or drops rows. This is the property that makes a pipeline
+    safe to rerun; a transform that stamps a run id, increments
+    a version, or appends a marker row does not have it."""
+    rows = list(rows)
+    first, bad = _apply_transform(transform, rows, "first")
+    if bad:
+        return False, bad
+    second, bad = _apply_transform(transform, first, "second")
+    if bad:
+        return False, bad
+    if len(first) != len(second):
+        return False, {"reason": "applying the transform twice "
+                                 "changes the row count (not "
+                                 "idempotent)",
+                       "first_output_rows": len(first),
+                       "second_output_rows": len(second)}
+    for i, (once, twice) in enumerate(zip(first, second)):
+        if _fingerprint(once) != _fingerprint(twice):
+            return False, {"reason": "applying the transform "
+                                     "twice changes this row "
+                                     "(not idempotent)",
+                           "row": i,
+                           "after_once": repr(once),
+                           "after_twice": repr(twice)}
+    return True, None
+
+
+def idempotency_contract(transform, name="idempotent"):
+    """Contract for fn(rows, ...) -> rows, where ``transform``
+    is the same function: ensures the result is a fixed point,
+    so check() can hunt inputs whose second application drifts.
+    The transform is applied to a deep copy of the result."""
+    def requires(rows, *rest):
+        return isinstance(rows, list)
+
+    def ensures(*args):
+        result = args[-1]
+        if not isinstance(result, list) or not all(
+                isinstance(row, dict) for row in result):
+            return False
+        again, bad = _apply_transform(transform, result, "second")
+        if bad:
+            return False
+        return len(again) == len(result) and all(
+            _fingerprint(a) == _fingerprint(b)
+            for a, b in zip(result, again))
+
+    return Contract(requires=requires, ensures=ensures, name=name)
+
+
+def check_idempotent(transform, rows) -> Report:
+    """Exact idempotency check: run the transform twice over
+    copies of ``rows`` and compare. Side effects outside the
+    returned rows (writes, counters elsewhere) are not visible
+    to this check, and the report note says so."""
+    rows = list(rows)
+    ok, counterexample = idempotent_ok(transform, rows)
+    return _direct_report(
+        "check_idempotent", ok, counterexample, len(rows),
+        "exact over the rows given, comparing returned rows "
+        "only; side effects outside the return value and "
+        "future rows are not covered")

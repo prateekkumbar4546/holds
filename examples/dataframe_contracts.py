@@ -1,5 +1,5 @@
-"""Dataframe contracts in use: splits, feature selection, and
-joins over plain dict rows, checked with holds.frames.
+"""Dataframe contracts in use: splits, feature selection, joins,
+and deduplication over plain dict rows, checked with holds.frames.
 
 The split functions are ordinary code. The contract next to each
 one is the part a reviewer reads: no id, group, or time leakage
@@ -7,8 +7,9 @@ across the split, and no target among the features.
 """
 import zlib
 
-from holds import (contract, is_separated, join_contract,
-                   leakage_free, separation_contract)
+from holds import (contract, dedupe_contract, is_separated,
+                   join_contract, leakage_free,
+                   separation_contract)
 
 
 def _group_bucket(group) -> int:
@@ -96,3 +97,26 @@ def attach_customer_tier(orders: list, customers: list):
     tiers = {row["customer_id"]: row["tier"] for row in customers}
     return [{**row, "tier": tiers.get(row["customer_id"])}
             for row in orders]
+
+
+_dedupe = dedupe_contract("event_id", keep="first",
+                          name="dedupe_events")
+
+
+@contract(requires=_dedupe.requires, ensures=_dedupe.ensures,
+          name="dedupe_events")
+def dedupe_events(rows: list):
+    """Keep the first copy of each event. Retries deliver the
+    same event twice; keeping the last copy instead would let a
+    late, mutated retry overwrite the original payload, and
+    dropping a distinct event would lose it silently. The
+    contract states all three, and check_idempotent(dedupe_events,
+    rows) verifies a rerun changes nothing."""
+    seen = set()
+    out = []
+    for row in rows:
+        # repr, so 1 and True stay distinct events.
+        if repr(row["event_id"]) not in seen:
+            seen.add(repr(row["event_id"]))
+            out.append(row)
+    return out
