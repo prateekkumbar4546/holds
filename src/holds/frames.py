@@ -50,6 +50,14 @@ when they slip:
   into the future than a stated clock skew bound. A table can
   look fresh overall while one store stopped reporting hours
   ago; the per-group age is the check that names that store.
+- value domains: every value in a stated column is one of the
+  stated allowed values, inside the stated numeric range, or a
+  string matching the stated pattern, with nulls only where the
+  contract allows them and only up to a stated fraction. A
+  column can carry the right type and still hold impossible
+  values: a percentage of 140, a status nobody defined, a
+  temperature in the wrong unit. The schema passes and every
+  number after it is wrong.
 - deduplication and idempotency: a dedupe keeps exactly the
   stated occurrence of each key, in order, with its payload
   untouched, and no distinct row dropped or invented. A pipeline
@@ -71,6 +79,7 @@ from __future__ import annotations
 import bisect
 import copy
 import math
+import re
 from decimal import Decimal
 from fractions import Fraction
 from typing import Optional, Sequence
@@ -3420,4 +3429,466 @@ def check_freshness(rows, time_col, as_of, max_age,
             f"future_rows={stats['future_rows']} "
             f"stalest_group={stats['stalest_group']} "
             f"stalest_age={stats['stalest_age']!r}")
+    return report
+
+
+# --- value domains ----------------------------------------------------
+# The failure the schema cannot see: the column is present, the type
+# is right, and the values are impossible. A discount of 140 percent,
+# a status that no downstream branch handles because an upstream
+# deploy renamed it, a temperature that quietly switched units and
+# now sits outside every range the model was trained on, a sensor
+# reading blanked to null by a broken enrichment. Type checks pass
+# all of these. So the contract states the domain itself, per
+# column: the allowed values, the numeric range, the string
+# pattern, and whether nulls may appear at all and how often. The
+# bounds are part of the contract, stated by whoever writes it;
+# there are no defaults to guess from, because a range inferred
+# from the batch being checked would bless whatever arrived. A
+# value inside its domain is not thereby correct, since two
+# in-range columns can still be swapped, and the report note says
+# so.
+
+_DOMAIN_RULE_KEYS = frozenset({
+    "allowed", "min", "max", "min_exclusive", "max_exclusive",
+    "pattern", "allow_null", "max_null_fraction",
+})
+
+
+def _validate_domain_spec(spec, allow_empty):
+    """Normalized rules, or ValueError. A spec that contradicts
+    itself (an allowed value outside its own range, a pattern
+    beside a numeric range, an empty range) is a mistake in the
+    contract, and it raises here instead of failing every batch
+    that arrives."""
+    if not isinstance(allow_empty, bool):
+        raise ValueError(
+            f"allow_empty must be True or False, got {allow_empty!r}")
+    if not isinstance(spec, dict) or not spec:
+        raise ValueError(
+            "spec must be a non-empty dict of column name to "
+            "domain rule")
+    rules = {}
+    for col, rule in spec.items():
+        if not isinstance(col, str) or not col:
+            raise ValueError(
+                f"spec column names must be non-empty strings, "
+                f"got {col!r}")
+        if not isinstance(rule, dict) or not rule:
+            raise ValueError(
+                f"domain rule for {col!r} must be a non-empty dict")
+        unknown = sorted(set(rule) - _DOMAIN_RULE_KEYS)
+        if unknown:
+            raise ValueError(
+                f"domain rule for {col!r} states unknown keys "
+                f"{unknown}; stated keys are "
+                f"{sorted(_DOMAIN_RULE_KEYS)}")
+        for flag in ("min_exclusive", "max_exclusive", "allow_null"):
+            if flag in rule and not isinstance(rule[flag], bool):
+                raise ValueError(
+                    f"{flag} for {col!r} must be True or False, "
+                    f"got {rule[flag]!r}")
+        bounds = {}
+        for side in ("min", "max"):
+            if side in rule:
+                bound = _as_fraction(rule[side])
+                if bound is None:
+                    raise ValueError(
+                        f"{side} for {col!r} must be a finite "
+                        f"number, got {rule[side]!r}")
+                bounds[side] = bound
+        for flag, side in (("min_exclusive", "min"),
+                           ("max_exclusive", "max")):
+            if rule.get(flag) and side not in bounds:
+                raise ValueError(
+                    f"{flag} for {col!r} states no {side} bound "
+                    "to make exclusive")
+        if "min" in bounds and "max" in bounds:
+            if bounds["min"] > bounds["max"]:
+                raise ValueError(
+                    f"domain for {col!r} is empty: min "
+                    f"{rule['min']!r} is above max {rule['max']!r}")
+            if bounds["min"] == bounds["max"] and (
+                    rule.get("min_exclusive")
+                    or rule.get("max_exclusive")):
+                raise ValueError(
+                    f"domain for {col!r} is empty: min equals max "
+                    "and a bound is exclusive")
+        pattern = None
+        if "pattern" in rule:
+            if bounds:
+                raise ValueError(
+                    f"domain rule for {col!r} states both a "
+                    "pattern and a numeric range; a value cannot "
+                    "be both a matching string and a number")
+            if not isinstance(rule["pattern"], str) \
+                    or not rule["pattern"]:
+                raise ValueError(
+                    f"pattern for {col!r} must be a non-empty "
+                    f"regular expression string, "
+                    f"got {rule['pattern']!r}")
+            try:
+                pattern = re.compile(rule["pattern"])
+            except re.error as exc:
+                raise ValueError(
+                    f"pattern for {col!r} does not compile: {exc}")
+        allowed = None
+        if "allowed" in rule:
+            raw = rule["allowed"]
+            if isinstance(raw, (str, bytes, dict)) \
+                    or not hasattr(raw, "__iter__"):
+                raise ValueError(
+                    f"allowed for {col!r} must be a sequence of "
+                    "allowed values, not a single value")
+            allowed = list(raw)
+            if not allowed:
+                raise ValueError(
+                    f"allowed for {col!r} is empty; no value "
+                    "could ever pass")
+            seen = set()
+            for value in allowed:
+                if value is None:
+                    raise ValueError(
+                        f"allowed for {col!r} contains None; "
+                        "state nulls with allow_null instead")
+                if isinstance(value, float) and math.isnan(value):
+                    raise ValueError(
+                        f"allowed for {col!r} contains NaN, which "
+                        "no row value can match")
+                if repr(value) in seen:
+                    raise ValueError(
+                        f"allowed for {col!r} states {value!r} "
+                        "twice")
+                seen.add(repr(value))
+        max_null_fraction = None
+        if "max_null_fraction" in rule:
+            if not rule.get("allow_null"):
+                raise ValueError(
+                    f"max_null_fraction for {col!r} requires "
+                    "allow_null=True: state that nulls may appear "
+                    "before stating how often")
+            fraction = _as_fraction(rule["max_null_fraction"])
+            if fraction is None or fraction < 0 or fraction > 1:
+                raise ValueError(
+                    f"max_null_fraction for {col!r} must be a "
+                    f"number from 0 to 1, "
+                    f"got {rule['max_null_fraction']!r}")
+            max_null_fraction = fraction
+        if allowed is None and not bounds and pattern is None:
+            raise ValueError(
+                f"domain rule for {col!r} states no allowed "
+                "values, range, or pattern; a null policy alone "
+                "constrains nothing else")
+        normalized = {
+            "allowed": allowed,
+            "allowed_reprs": (None if allowed is None else
+                              frozenset(repr(v) for v in allowed)),
+            "min": bounds.get("min"),
+            "max": bounds.get("max"),
+            "min_exclusive": bool(rule.get("min_exclusive")),
+            "max_exclusive": bool(rule.get("max_exclusive")),
+            "pattern": pattern,
+            "pattern_text": rule.get("pattern"),
+            "allow_null": bool(rule.get("allow_null")),
+            "max_null_fraction": max_null_fraction,
+        }
+        if allowed is not None:
+            for value in allowed:
+                reason = _domain_value_problem(value, normalized,
+                                               check_allowed=False)
+                if reason is not None:
+                    raise ValueError(
+                        f"allowed value {value!r} for {col!r} "
+                        f"breaks its own rule: {reason}")
+        rules[col] = normalized
+    return rules
+
+
+def _domain_value_problem(value, rule, check_allowed=True):
+    """Reason string when a non-null value breaks the rule, else
+    None. Range arithmetic is exact rational arithmetic, so a
+    bound stated as 0.1 means the exact binary value of 0.1 and a
+    value a hair past it fails instead of rounding in."""
+    if check_allowed and rule["allowed_reprs"] is not None \
+            and repr(value) not in rule["allowed_reprs"]:
+        return "value is not one of the allowed values"
+    if rule["min"] is not None or rule["max"] is not None:
+        number = _as_fraction(value)
+        if number is None:
+            return ("value is not a finite number (a bool, "
+                    "string, NaN, or infinity in a ranged column "
+                    "is a bug, not a value to skip)")
+        if rule["min"] is not None and (
+                number < rule["min"]
+                or (rule["min_exclusive"]
+                    and number == rule["min"])):
+            return "value is below the stated minimum"
+        if rule["max"] is not None and (
+                number > rule["max"]
+                or (rule["max_exclusive"]
+                    and number == rule["max"])):
+            return "value is above the stated maximum"
+    if rule["pattern"] is not None:
+        if not isinstance(value, str):
+            return "value is not a string"
+        if rule["pattern"].fullmatch(value) is None:
+            return ("value does not match the stated pattern "
+                    "(the whole value must match, not a part)")
+    return None
+
+
+def _domain_scan(rows, rules):
+    """(per-column stats, first malformed counterexample). Every
+    row is scanned even after a violation, so the counts in a
+    counterexample describe the whole batch, and a malformed row
+    anywhere is reported before any domain violation, matching
+    the other checkers: shape first, then values."""
+    columns = {col: {
+        "nulls": 0, "distinct": set(), "min": None, "max": None,
+        "violations": 0, "first_violation": None,
+    } for col in rules}
+    malformed = None
+    for i, row in enumerate(rows):
+        if not isinstance(row, dict):
+            if malformed is None:
+                malformed = {"reason": "row is not a dict",
+                             "row": i}
+            continue
+        for col, rule in rules.items():
+            entry = columns[col]
+            if col not in row:
+                if malformed is None:
+                    malformed = {"reason": "missing column",
+                                 "row": i, "column": col}
+                continue
+            value = row[col]
+            if value is None:
+                entry["nulls"] += 1
+                if not rule["allow_null"]:
+                    entry["violations"] += 1
+                    if entry["first_violation"] is None:
+                        entry["first_violation"] = {
+                            "reason": "null value where the "
+                                      "contract allows none",
+                            "row": i, "column": col,
+                            "value": repr(value)}
+                continue
+            entry["distinct"].add(repr(value))
+            number = _as_fraction(value)
+            if number is not None:
+                if entry["min"] is None or number < entry["min"]:
+                    entry["min"] = number
+                if entry["max"] is None or number > entry["max"]:
+                    entry["max"] = number
+            reason = _domain_value_problem(value, rule)
+            if reason is not None:
+                entry["violations"] += 1
+                if entry["first_violation"] is None:
+                    entry["first_violation"] = {
+                        "reason": reason, "row": i, "column": col,
+                        "value": repr(value)}
+    return columns, malformed
+
+
+def _domain_stats(rows, rules, columns):
+    return {
+        "rows": len(rows),
+        "columns": {col: {
+            "nulls": entry["nulls"],
+            "null_fraction": (None if not rows else
+                              Fraction(entry["nulls"], len(rows))),
+            "distinct": len(entry["distinct"]),
+            "min": entry["min"],
+            "max": entry["max"],
+            "violations": entry["violations"],
+            "first_violation_row": (
+                None if entry["first_violation"] is None
+                else entry["first_violation"]["row"]),
+        } for col, entry in columns.items()},
+    }
+
+
+def domain_stats(rows, spec):
+    """Exact domain arithmetic over rows of dicts, computed
+    without a verdict: per stated column the null count and its
+    exact fraction of the rows, the distinct non-null value
+    count (compared by repr, so 1, True, 1.0, and "1" are four
+    values), the smallest and largest finite numeric values as
+    exact Fractions, and the violation count with the first
+    violating row. Raises ValueError for a bad spec or malformed
+    rows; use ``domain_ok`` when malformed rows should be a
+    FAILED verdict instead."""
+    rules = _validate_domain_spec(spec, False)
+    rows = list(rows)
+    columns, malformed = _domain_scan(rows, rules)
+    if malformed is not None:
+        raise ValueError(
+            f"{malformed['reason']} at row {malformed['row']}")
+    return _domain_stats(rows, rules, columns)
+
+
+def _domain_verdict(rows, rules, allow_empty):
+    """(ok, counterexample, stats). Shared by the predicate, the
+    direct checker, and the contract factory so all three mean
+    exactly the same thing by in domain."""
+    rows = list(rows)
+    columns, malformed = _domain_scan(rows, rules)
+    if malformed is not None:
+        return False, malformed, None
+    stats = _domain_stats(rows, rules, columns)
+    violations = sum(entry["violations"]
+                     for entry in columns.values())
+    evidence = {"rows": len(rows), "columns": len(rules),
+                "violations": violations}
+    if not rows and not allow_empty:
+        return False, {
+            "reason": "no rows: an empty batch carries no "
+                      "evidence that values land in their "
+                      "domains (state allow_empty=True when an "
+                      "empty batch is legitimate)",
+            **evidence}, stats
+    first = None
+    for entry in columns.values():
+        candidate = entry["first_violation"]
+        if candidate is not None and (
+                first is None or candidate["row"] < first["row"]):
+            first = candidate
+    if first is not None:
+        rule = rules[first["column"]]
+        stated = {}
+        if rule["allowed"] is not None:
+            stated["allowed"] = [repr(v) for v in rule["allowed"]]
+        if rule["min"] is not None:
+            stated["min"] = repr(float(rule["min"])) \
+                if rule["min"].denominator != 1 \
+                else repr(rule["min"].numerator)
+            stated["min_exclusive"] = rule["min_exclusive"]
+        if rule["max"] is not None:
+            stated["max"] = repr(float(rule["max"])) \
+                if rule["max"].denominator != 1 \
+                else repr(rule["max"].numerator)
+            stated["max_exclusive"] = rule["max_exclusive"]
+        if rule["pattern_text"] is not None:
+            stated["pattern"] = rule["pattern_text"]
+        return False, {**first, "stated": stated,
+                       "column_violations":
+                           columns[first["column"]]["violations"],
+                       **evidence}, stats
+    for col, rule in rules.items():
+        limit = rule["max_null_fraction"]
+        if limit is not None and rows and Fraction(
+                columns[col]["nulls"], len(rows)) > limit:
+            return False, {
+                "reason": "null fraction is above the stated "
+                          "maximum (the column is going missing "
+                          "more often than the contract allows)",
+                "column": col,
+                "nulls": columns[col]["nulls"],
+                "null_fraction": repr(float(Fraction(
+                    columns[col]["nulls"], len(rows)))),
+                "max_null_fraction": repr(float(limit)),
+                **evidence}, stats
+    return True, None, stats
+
+
+def domain_ok(rows, spec, allow_empty=False):
+    """Predicate form: (True, None) when every value sits in its
+    stated domain, else (False, counterexample) naming the
+    first violating row and column, the stated rule, and how
+    many violations the batch carries in all.
+
+    ``spec`` maps a column name to a rule dict stating any of:
+    ``allowed`` (the sequence of values the column may carry,
+    compared by repr, so 1, True, 1.0, and "1" are four
+    different values), ``min`` and ``max`` (numeric bounds,
+    included unless ``min_exclusive`` or ``max_exclusive`` is
+    stated, compared in exact rational arithmetic), and
+    ``pattern`` (a regular expression the whole string value
+    must match). Rules combine: allowed values must also sit
+    inside a stated range or match a stated pattern, and a spec
+    whose allowed values break its own rule raises ValueError,
+    as do an empty range, a pattern beside a numeric range, and
+    unknown rule keys. A bool, string, NaN, or infinity in a
+    ranged column fails with the row named instead of being
+    skipped.
+
+    Nulls fail unless the rule states ``allow_null=True``; with
+    ``max_null_fraction`` stated as well, nulls may appear but
+    in at most that fraction of rows, boundary included,
+    compared exactly, so a column quietly going missing fails
+    before it is mostly gone. A missing column fails however
+    the values look. An empty batch fails as no evidence unless
+    ``allow_empty=True`` states that empty is legitimate here.
+    A value inside its domain is not thereby correct: two
+    in-range columns can be swapped and both pass, which is
+    what the other contracts are for."""
+    rules = _validate_domain_spec(spec, allow_empty)
+    ok, counterexample, _ = _domain_verdict(rows, rules,
+                                            allow_empty)
+    return ok, counterexample
+
+
+def domain_contract(spec, allow_empty=False, name="domain"):
+    """Contract for fn(rows, ...) -> rows, where every output
+    value must sit in its stated domain: a publish step whose
+    percentages stay within 0 and 100, whose status column
+    carries only the states downstream handles, whose codes
+    match their stated shape. The spec is snapshotted when the
+    contract is built, so later mutation cannot rewrite it,
+    and a self-contradicting spec raises ValueError there
+    instead of failing every check later. The input batch must
+    be dict rows carrying the stated columns; that
+    precondition is what lets check() shrink a counterexample
+    without shrinking it into a malformed batch that fails for
+    the wrong reason. Domain alone accepts an output that
+    drops the violating rows, or clamps every value into
+    range, so pair it with a conservation statement about the
+    input when the function is supposed to pass rows through;
+    the worked example does exactly that."""
+    rules = _validate_domain_spec(spec, allow_empty)
+    spec_snapshot = copy.deepcopy(spec)
+    cols = list(rules)
+
+    def requires(rows, *rest):
+        if not isinstance(rows, list):
+            return False
+        return all(isinstance(row, dict)
+                   and all(col in row for col in cols)
+                   for row in rows)
+
+    def ensures(*args):
+        result = args[-1]
+        if not isinstance(result, list):
+            return False
+        ok, _, _ = _domain_verdict(
+            result,
+            _validate_domain_spec(spec_snapshot, allow_empty),
+            allow_empty)
+        return ok
+
+    return Contract(requires=requires, ensures=ensures, name=name)
+
+
+def check_domain(rows, spec, allow_empty=False) -> Report:
+    """Exact domain check over rows you already have. The notes
+    carry the per-column violation and null counts, so a column
+    drifting toward its null bound is visible before it
+    crosses. Verdict TESTED is exact over these rows and silent
+    about the next batch, same as the other direct checkers."""
+    rules = _validate_domain_spec(spec, allow_empty)
+    rows = list(rows)
+    ok, counterexample, stats = _domain_verdict(rows, rules,
+                                                allow_empty)
+    report = _direct_report(
+        "check_domain", ok, counterexample, len(rows),
+        "exact over the rows given; a value inside its domain "
+        "is not thereby correct (two in-range columns can be "
+        "swapped), and future rows are not covered")
+    if stats is not None:
+        per_column = ", ".join(
+            f"{col}: violations={entry['violations']} "
+            f"nulls={entry['nulls']}"
+            for col, entry in stats["columns"].items())
+        report.notes.append(
+            f"domain: rows={stats['rows']} {per_column}")
     return report

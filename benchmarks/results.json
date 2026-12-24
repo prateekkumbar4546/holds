@@ -1,6 +1,6 @@
 {
-  "caught": 24,
-  "total": 24,
+  "caught": 27,
+  "total": 27,
   "variants": [
     {
       "variant": "cap rounds up",
@@ -492,6 +492,67 @@
         "group": {
           "store": "'a'"
         }
+      }
+    },
+    {
+      "variant": "readings temp in fahrenheit",
+      "detected": true,
+      "verdict": "FAILED",
+      "cases_run": 4,
+      "counterexample": {
+        "reason": "value is above the stated maximum",
+        "row": 0,
+        "column": "temp_c",
+        "value": "88.7",
+        "stated": {
+          "min": "-40",
+          "min_exclusive": false,
+          "max": "60",
+          "max_exclusive": false
+        },
+        "column_violations": 4,
+        "rows": 4,
+        "columns": 4,
+        "violations": 4
+      }
+    },
+    {
+      "variant": "readings status case changed",
+      "detected": true,
+      "verdict": "FAILED",
+      "cases_run": 4,
+      "counterexample": {
+        "reason": "value is not one of the allowed values",
+        "row": 0,
+        "column": "status",
+        "value": "'OK'",
+        "stated": {
+          "allowed": [
+            "'ok'",
+            "'degraded'",
+            "'offline'"
+          ]
+        },
+        "column_violations": 4,
+        "rows": 4,
+        "columns": 4,
+        "violations": 4
+      }
+    },
+    {
+      "variant": "readings battery blanked",
+      "detected": true,
+      "verdict": "FAILED",
+      "cases_run": 4,
+      "counterexample": {
+        "reason": "null fraction is above the stated maximum (the column is going missing more often than the contract allows)",
+        "column": "battery_pct",
+        "nulls": 4,
+        "null_fraction": "1.0",
+        "max_null_fraction": "0.25",
+        "rows": 4,
+        "columns": 4,
+        "violations": 0
       }
     }
   ]

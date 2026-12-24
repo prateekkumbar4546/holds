@@ -1,5 +1,51 @@
 # Changelog
 
+## 0.12.0
+
+- Value domain contracts in `holds.frames`: `domain_ok`,
+  `domain_contract`, and `check_domain` verify that every
+  value in a stated column is one of the stated allowed
+  values, inside the stated numeric range, or a string
+  matching the stated pattern, so a percentage of 140, a
+  status no downstream branch handles, or a temperature in
+  the wrong unit fails naming the first row and column while
+  the schema still passes. Bounds are included unless
+  `min_exclusive` or `max_exclusive` is stated and compare
+  in exact rational arithmetic, so a value a hair past a
+  stated bound fails instead of rounding in. Allowed values
+  compare by repr, so 1, True, 1.0, and "1" are four
+  different values, and a pattern must match the whole
+  string, not a part of it. Rules combine, and a spec that
+  contradicts itself, such as an allowed value outside its
+  own range, a pattern beside a numeric range, or an empty
+  range, raises ValueError instead of failing every batch.
+  Nulls fail unless the rule states `allow_null=True`; with
+  `max_null_fraction` stated as well, nulls may appear in at
+  most that fraction of rows, boundary included and compared
+  exactly, so a column quietly going missing fails before it
+  is mostly gone. A missing column, or a bool, string, NaN,
+  or infinity in a ranged column, fails with the row named
+  instead of being skipped, and an empty batch fails as no
+  evidence unless `allow_empty=True` states otherwise.
+  `domain_stats` reports per column the null count and exact
+  fraction, the distinct non-null count, the observed
+  numeric extremes as exact Fractions, and the violation
+  count with the first violating row, without a verdict. A
+  value inside its domain is not thereby correct, since two
+  in-range columns can be swapped, and the report note says
+  so. `domain_contract` snapshots the spec when the contract
+  is built, so later mutation cannot rewrite it.
+- Worked example: sensor readings published only while every
+  value sits in its stated domain in
+  `examples/dataframe_contracts.py`, paired with row
+  conservation because domain alone accepts dropping or
+  clamping the violating rows.
+- Seeded-bug benchmark: three reading faults added
+  (temperature in Fahrenheit, status case changed, battery
+  blanked), 27 of 27 caught.
+- Tests: 253 total (26 new domain tests), 4 SMT tests skip
+  when z3-solver is absent.
+
 ## 0.11.0
 
 - Freshness contracts in `holds.frames`: `freshness_ok`,

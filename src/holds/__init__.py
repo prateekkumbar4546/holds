@@ -24,8 +24,10 @@ cardinality with exact output row prediction, deduplication
 and idempotency, aggregation conservation, distribution drift against a
 reference batch, referential integrity between a child
 table and its parent, reconciliation between two
-independently produced tables, and freshness of the latest
-row overall and per expected group as of a stated time,
+independently produced tables, freshness of the latest
+row overall and per expected group as of a stated time, and
+value domains (allowed values, numeric ranges, string
+patterns, and null policy) per column,
 over plain dict rows.
 
 Standard library only. Runs on a laptop.
@@ -68,6 +70,10 @@ from .frames import (
     reconciliation_contract,
     reconciliation_ok,
     reconciliation_stats,
+    check_domain,
+    domain_contract,
+    domain_ok,
+    domain_stats,
     check_freshness,
     freshness_contract,
     freshness_ok,
@@ -91,7 +97,7 @@ from .frames import (
     separation_contract,
 )
 
-__version__ = "0.11.0"
+__version__ = "0.12.0"
 __all__ = [
     "Contract",
     "ContractViolation",
@@ -146,6 +152,10 @@ __all__ = [
     "freshness_ok",
     "freshness_contract",
     "check_freshness",
+    "domain_stats",
+    "domain_ok",
+    "domain_contract",
+    "check_domain",
     "join_cardinality",
     "join_contract",
     "check_join",

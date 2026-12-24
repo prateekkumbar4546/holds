@@ -1,6 +1,7 @@
 """Dataframe contracts in use: splits, feature selection, joins,
 deduplication, aggregation, distribution drift, referential
-integrity, reconciliation, and freshness over plain dict rows,
+integrity, reconciliation, freshness, and value domains
+over plain dict rows,
 checked with holds.frames.
 
 The split functions are ordinary code. The contract next to each
@@ -10,7 +11,8 @@ across the split, and no target among the features.
 import zlib
 
 from holds import (aggregation_contract, contract,
-                   dedupe_contract, drift_contract,
+                   dedupe_contract, domain_contract,
+                   drift_contract,
                    foreign_key_contract, freshness_contract,
                    is_separated,
                    join_contract, leakage_free,
@@ -318,4 +320,56 @@ def publish_events(rows: list):
     went missing inside the hour; the contract also requires
     the input rows back exactly, because freshness alone
     would accept quietly dropping the old ones."""
+    return [dict(row) for row in rows]
+
+
+# Sensor readings with their domains stated once. The domain
+# contract snapshots the spec, so the bounds below are the
+# contract even if this dict is reused later.
+READING_SPEC = {
+    "temp_c": {"min": -40, "max": 60},
+    "status": {"allowed": ["ok", "degraded", "offline"]},
+    "battery_pct": {"min": 0, "max": 100,
+                    "allow_null": True,
+                    "max_null_fraction": 0.25},
+    "sensor": {"pattern": r"[a-z]+-[0-9]+"},
+}
+READINGS = [
+    {"sensor": "roof-1", "temp_c": 31.5, "status": "ok",
+     "battery_pct": 87},
+    {"sensor": "roof-2", "temp_c": 33.0, "status": "ok",
+     "battery_pct": 64},
+    {"sensor": "yard-1", "temp_c": 29.5, "status": "degraded",
+     "battery_pct": None},
+    {"sensor": "yard-2", "temp_c": 30.0, "status": "ok",
+     "battery_pct": 92},
+]
+
+_readings = domain_contract(READING_SPEC, name="publish_readings")
+
+
+def _publish_readings_ensures(rows, result):
+    # Domain alone accepts a publish step that drops the rows
+    # whose values break the rules, or clamps them into range,
+    # since the survivors are in domain either way. Conservation
+    # is the other half: exactly the input rows come out.
+    return result == rows and _readings.ensures(rows, result)
+
+
+@contract(requires=_readings.requires,
+          ensures=_publish_readings_ensures,
+          name="publish_readings")
+def publish_readings(rows: list):
+    """Publish sensor readings whose values sit in their stated
+    domains. The schema can stay perfect while the values go
+    impossible: a temperature that switched to Fahrenheit
+    upstream, a status renamed by a deploy that no downstream
+    branch handles, a battery column blanked by a broken
+    enrichment. The contract states the range, the allowed
+    states, the code shape, and how often battery may be
+    missing, and fails naming the first row that breaks them.
+    A reading inside its domain is not thereby right, since a
+    swapped pair of in-range columns passes, and the contract
+    also requires the input rows back exactly, because domain
+    alone would accept quietly dropping the bad rows."""
     return [dict(row) for row in rows]

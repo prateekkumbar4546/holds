@@ -89,7 +89,7 @@ It is deliberately honest about limits:
 4. CSV field round trip: quoting then decoding is identity,
    including commas, quotes, and line breaks.
 
-`examples/dataframe_contracts.py` adds ten dataframe shaped
+`examples/dataframe_contracts.py` adds eleven dataframe shaped
 components over plain dict rows: group split (no group on both
 sides), time split (train strictly before the cutoff), feature
 selection (no target, no forbidden columns, nothing dropped), a
@@ -100,20 +100,22 @@ store totals whose sums conserve exactly, a minutes column
 published under a drift bound against a reference batch,
 orders published only when each one references a known
 customer, an order load that must reconcile per store
-against the source ledger, and a store event feed published
+against the source ledger, a store event feed published
 only while every expected store has reported within the
-stated hour.
+stated hour, and sensor readings published only while every
+value sits in its stated domain.
 
 ## Seeded-bug benchmark
 
-`benchmarks/seeded_bugs.py` runs twenty-four plausible but wrong
+`benchmarks/seeded_bugs.py` runs twenty-seven plausible but wrong
 implementations against the same contracts: rounding the wrong
 way, float money math, sorting away the median anchor, dropping a
 chunk boundary, a batch shifted by a unit change, order ids cast
 to strings so no order references a customer, a load that drops
 a store or converts cents to dollars, a feed that drops a store
-or stalls while still publishing, and similar.
-Current result: 24 of 24 caught, each with a concrete
+or stalls while still publishing, readings whose temperature
+switched units or whose status was renamed, and similar.
+Current result: 27 of 27 caught, each with a concrete
 counterexample. Results in `benchmarks/results.json`.
 
 One honest note from building it: the first quantile contract
@@ -286,31 +288,54 @@ over plain dict rows, no dataframe library needed:
   the report note says so. Freshness alone also accepts
   dropping every old row; the worked example pairs it with
   row conservation.
+- Value domains: every value in a stated column is one of the
+  stated allowed values, inside the stated numeric range, or
+  a string matching the stated pattern, so a percentage of
+  140, a status no downstream branch handles, or a
+  temperature in the wrong unit fails naming the first row
+  and column while the schema still passes. Bounds are
+  included unless stated exclusive and compare in exact
+  rational arithmetic, allowed values compare by repr, so 1,
+  True, 1.0, and "1" are four different values, and a pattern
+  must match the whole string, not a part of it. Nulls fail
+  unless the rule allows them, and with a stated maximum
+  null fraction they may appear only that often, boundary
+  included, so a column quietly going missing fails before
+  it is mostly gone. A bool, string, NaN, or infinity in a
+  ranged column fails with the row named instead of being
+  skipped, an empty batch fails as no evidence unless
+  allow_empty states otherwise, and a spec that contradicts
+  itself, such as an allowed value outside its own range,
+  raises instead of failing every batch. A value inside its
+  domain is not thereby correct, since two in-range columns
+  can be swapped, and the report note says so. Domain alone
+  also accepts dropping or clamping the violating rows; the
+  worked example pairs it with row conservation.
 
 Each invariant is a predicate (`is_separated`, `schema_holds`,
 `leakage_free`, `unique_keys`, `point_in_time_ok`,
 `join_cardinality`, `dedupe_ok`, `idempotent_ok`,
 `aggregation_ok`, `drift_ok`, `foreign_key_ok`,
-`reconciliation_ok`, `freshness_ok`), a contract
+`reconciliation_ok`, `freshness_ok`, `domain_ok`), a contract
 factory for `check()`
 (`separation_contract`, `schema_contract`, `leakage_contract`,
 `unique_contract`, `point_in_time_contract`, `join_contract`,
 `dedupe_contract`, `idempotency_contract`,
 `aggregation_contract`, `drift_contract`,
 `foreign_key_contract`, `reconciliation_contract`,
-`freshness_contract`),
+`freshness_contract`, `domain_contract`),
 and a direct checker for data you already have
 (`check_separation`, `check_schema`, `check_leakage`,
 `check_unique`, `check_point_in_time`, `check_join`,
 `check_dedupe`, `check_idempotent`, `check_aggregation`,
 `check_drift`, `check_foreign_key`, `check_reconciliation`,
-`check_freshness`).
+`check_freshness`, `check_domain`).
 `drift_stats` gives the
 per-column PSI, bin
 shares, and quantile shifts without a verdict, the way
 `join_stats`, `aggregation_stats`, `foreign_key_stats`,
-`reconciliation_stats`, and `freshness_stats` give their
-arithmetic.
+`reconciliation_stats`, `freshness_stats`, and `domain_stats`
+give their arithmetic.
 Direct checks return verdict TESTED with the row count: exact
 over these rows, silent about tomorrow's.
 
@@ -450,6 +475,23 @@ unexpected groups, and the future-row count, without a
 verdict, so a group approaching its bound is visible before
 it crosses.
 
+The domain check, on sensor readings whose temperature column
+switched to Fahrenheit upstream while the schema stayed perfect
+(real output):
+
+```console
+>>> check_domain(readings_fahrenheit, READING_SPEC).summary()
+"check_domain: FAILED cases=4 counterexample={'reason': 'value is above the stated maximum', 'row': 0, 'column': 'temp_c', 'value': '88.7', 'stated': {'min': '-40', 'min_exclusive': False, 'max': '60', 'max_exclusive': False}, 'column_violations': 4, 'rows': 4, 'columns': 4, 'violations': 4}"
+>>> check_domain(readings, READING_SPEC).summary()
+'check_domain: TESTED cases=4'
+```
+
+Every reading is out of range, and the counterexample names the
+first row, the stated bounds, and the violation count for the
+whole batch. `domain_stats` gives the per-column null counts
+and exact fractions, distinct counts, observed numeric extremes,
+and violation counts without a verdict.
+
 And the transformed-target check, on a feature that is the
 target doubled under a new name (real output):
 
@@ -531,7 +573,7 @@ If you use this software, please cite it:
 @software{holds2026,
   author = {Kumbar, Prateek Kumar},
   title = {holds: contracts for Python data code},
-  version = {0.11.0},
+  version = {0.12.0},
   year = {2026},
   url = {https://github.com/prateekkumbar4546/holds}
 }

@@ -1,7 +1,7 @@
 """Seeded-bug benchmark: can contract checking catch plausible but
 wrong implementations?
 
-Twenty-four buggy variants: twelve of the case-study components,
+Twenty-seven buggy variants: twelve of the case-study components,
 each the kind of mistake a fast implementation makes (rounding
 the wrong way, sorting away the median anchor, dropping a chunk
 boundary row, and so on), three batch transforms that drift
@@ -9,7 +9,9 @@ away from a reference batch while keeping a perfect schema,
 three order transforms that break referential integrity against
 the customer table, three load transforms that stop
 reconciling with the source ledger, and three feed transforms
-that stop being fresh as of the stated time. Each
+that stop being fresh as of the stated time, and three reading
+transforms that push values out of their stated domains while
+keeping a perfect schema. Each
 variant is checked against the same contract as the correct
 version. Detection means a concrete counterexample was found.
 
@@ -24,17 +26,20 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..",
                                 "examples"))
 
-from holds import (Contract, check, check_drift,
+from holds import (Contract, check, check_domain,
+                   check_drift,
                    check_foreign_key, check_freshness,
                    check_reconciliation, ints, lists_of_ints,
                    prove_bounded)
 from case_studies import cap_value_cents, repair_quantiles, chunk_rows
 from dataframe_contracts import (CUSTOMERS, EVENT_AS_OF,
                                  EVENTS, LEDGER_ORDERS, ORDERS,
+                                 READING_SPEC, READINGS,
                                  REFERENCE_MINUTES, load_orders,
                                  publish_events,
                                  publish_minutes,
-                                 publish_orders)
+                                 publish_orders,
+                                 publish_readings)
 
 CAP = cap_value_cents.__contract__
 QUANT = repair_quantiles.__contract__
@@ -43,6 +48,7 @@ MINUTES = publish_minutes.__contract__
 ORDERS_CONTRACT = publish_orders.__contract__
 LOAD_CONTRACT = load_orders.__contract__
 EVENTS_CONTRACT = publish_events.__contract__
+READINGS_CONTRACT = publish_readings.__contract__
 
 
 def cap_rounds_up(equity, bps):
@@ -216,6 +222,34 @@ def freshness_report(transform):
         expected_groups=["a", "b", "c"], max_future_skew=5)
 
 
+def readings_temp_in_fahrenheit(rows):
+    # A unit change upstream: Celsius readings land as
+    # Fahrenheit, same column, same type, impossible values.
+    return [{**row, "temp_c": row["temp_c"] * 9 / 5 + 32}
+            for row in rows]
+
+
+def readings_status_case_changed(rows):
+    # A deploy renames the states; no downstream branch handles
+    # the new spelling, and the schema still passes.
+    return [{**row, "status": row["status"].upper()}
+            for row in rows]
+
+
+def readings_battery_blanked(rows):
+    # A broken enrichment blanks the battery column instead of
+    # filling it, far past the stated null fraction.
+    return [{**row, "battery_pct": None} for row in rows]
+
+
+def domain_report(transform):
+    # Domain faults are checked directly against the stated
+    # spec, so the counterexample names the row and column
+    # instead of a shrunk input batch.
+    return check_domain(
+        transform([dict(row) for row in READINGS]), READING_SPEC)
+
+
 VARIANTS = [
     ("cap rounds up", cap_rounds_up, CAP,
      lambda: prove_bounded(cap_rounds_up,
@@ -303,6 +337,15 @@ VARIANTS = [
     ("feed clock runs ahead", feed_clock_runs_ahead,
      EVENTS_CONTRACT,
      lambda: freshness_report(feed_clock_runs_ahead)),
+    ("readings temp in fahrenheit",
+     readings_temp_in_fahrenheit, READINGS_CONTRACT,
+     lambda: domain_report(readings_temp_in_fahrenheit)),
+    ("readings status case changed",
+     readings_status_case_changed, READINGS_CONTRACT,
+     lambda: domain_report(readings_status_case_changed)),
+    ("readings battery blanked", readings_battery_blanked,
+     READINGS_CONTRACT,
+     lambda: domain_report(readings_battery_blanked)),
 ]
 
 
