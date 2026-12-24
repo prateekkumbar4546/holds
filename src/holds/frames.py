@@ -39,6 +39,11 @@ when they slip:
   key, the parent key is unique, and the orphan fraction stays
   within a stated bound. An orphan is the row an inner join
   drops without a word.
+- reconciliation: two independently produced tables agree per
+  key on summed measures, and on row counts when stated, within
+  a stated tolerance that is zero by default. Grand totals can
+  match while two keys have swapped amounts; the per-key
+  comparison is the one that names the key where they part.
 - deduplication and idempotency: a dedupe keeps exactly the
   stated occurrence of each key, in order, with its payload
   untouched, and no distinct row dropped or invented. A pipeline
@@ -2324,4 +2329,487 @@ def check_foreign_key(child, parent, child_key, parent_key=None,
             f"child_null_keys={stats['child_null_key_rows']} "
             f"unreferenced_parents="
             f"{stats['unreferenced_parent_keys']}")
+    return report
+
+
+# --- reconciliation ---------------------------------------------------
+# Aggregation checks a result against the input it was derived
+# from. Reconciliation checks two tables that were produced
+# independently: a source ledger against the rows that landed in
+# the warehouse, or order detail against control totals from the
+# finance system. Neither side is derived from the other here, so
+# agreement is evidence about the pipeline between them, and
+# disagreement names the key where they part. The comparison is
+# per key, not just grand totals, because grand totals can match
+# while two stores have swapped amounts, and a dashboard over
+# either store is still wrong.
+#
+# Each side is summed per key over the stated measures, so detail
+# rows reconcile against a control table carrying one row per key,
+# and two detail tables reconcile against each other. Row counts
+# per key compare only when compare_counts=True states they
+# should, since detail against control totals legitimately has
+# different counts. The tolerance is part of the contract, stated
+# by whoever writes it, and it is zero by default: a difference
+# passes when it is at most abs_tol plus rel_tol times the larger
+# side, with the boundary passing. A stated tolerance hides
+# differences inside it, by design, and the report note carries
+# the stated values so the hiding is visible. Arithmetic is exact
+# rational arithmetic, so float values compare as the exact binary
+# fractions they are; 0.1 + 0.2 against 0.3 fails at zero
+# tolerance and passes under a stated one, and both behaviors are
+# pinned by tests.
+#
+# Key semantics match aggregation: a key containing None is a
+# group like any other, because those rows still carry money that
+# must land somewhere, and it reconciles against a None key on
+# the other side. Key values compare by repr, so 1, True, 1.0,
+# and "1" are four different keys. A NaN key fails on either
+# side, because NaN is not an identity two tables can agree on.
+# A None, NaN, bool, or string in a measure column fails with the
+# side, row, and column named instead of being skipped, since a
+# skipped value is exactly how two totals drift apart quietly.
+# Agreement is not correctness: both sides can be wrong the same
+# way when they share an upstream bug, and the report note says
+# so.
+
+def _validate_reconciliation_args(key, measures, right_key,
+                                  abs_tol, rel_tol,
+                                  compare_counts):
+    left_cols = _key_cols(key)
+    right_cols = (list(left_cols) if right_key is None
+                  else _key_cols(right_key))
+    if len(left_cols) != len(right_cols):
+        raise ValueError(
+            "key and right_key must name the same number of "
+            f"columns, got {left_cols} and {right_cols}")
+    if len(set(left_cols)) != len(left_cols):
+        raise ValueError("key columns must not repeat")
+    if len(set(right_cols)) != len(right_cols):
+        raise ValueError("right_key columns must not repeat")
+    if not isinstance(compare_counts, bool):
+        raise ValueError("compare_counts must be True or False, "
+                         f"got {compare_counts!r}")
+    if isinstance(measures, str):
+        pairs = [(measures, measures)]
+    elif isinstance(measures, dict):
+        pairs = list(measures.items())
+    elif measures is None:
+        pairs = []
+    else:
+        pairs = [(column, column) for column in measures]
+    if not pairs and not compare_counts:
+        raise ValueError(
+            "measures must name at least one measure column, "
+            "unless compare_counts=True states a count-only "
+            "reconciliation")
+    for left_col, right_col in pairs:
+        for column in (left_col, right_col):
+            if not isinstance(column, str) or not column:
+                raise ValueError(
+                    "measure columns must be column names, "
+                    f"got {column!r}")
+    left_measures = [left_col for left_col, _ in pairs]
+    right_measures = [right_col for _, right_col in pairs]
+    if len(set(left_measures)) != len(left_measures):
+        raise ValueError("left measure columns must not repeat")
+    if len(set(right_measures)) != len(right_measures):
+        raise ValueError("right measure columns must not repeat")
+    for column in left_measures:
+        if column in left_cols:
+            raise ValueError(
+                f"measure column {column!r} is also a key "
+                "column on the left")
+    for column in right_measures:
+        if column in right_cols:
+            raise ValueError(
+                f"measure column {column!r} is also a key "
+                "column on the right")
+    tolerances = []
+    for name, value in (("abs_tol", abs_tol),
+                        ("rel_tol", rel_tol)):
+        fraction = _as_fraction(value)
+        if fraction is None or fraction < 0:
+            raise ValueError(
+                f"{name} must be a finite number >= 0, "
+                f"got {value!r}")
+        tolerances.append(fraction)
+    return left_cols, right_cols, pairs, tolerances[0], \
+        tolerances[1]
+
+
+def _reconciliation_scan(rows, key_cols, measure_cols, side):
+    """(groups, counterexample): groups maps a repr key tuple to
+    {"key": {col: repr}, "rows": n, "sums": {col: Fraction},
+    "first_row": i} in first-seen key order, summed exactly."""
+    groups = {}
+    for i, row in enumerate(rows):
+        if not isinstance(row, dict):
+            return None, {"reason": f"{side} row is not a dict",
+                          "side": side, "row": i}
+        missing = [c for c in key_cols if c not in row]
+        if missing:
+            return None, {"reason": f"{side} row missing key "
+                                    "column",
+                          "side": side, "row": i,
+                          "column": missing[0]}
+        for col in key_cols:
+            value = row[col]
+            if isinstance(value, float) and math.isnan(value):
+                return None, {
+                    "reason": f"NaN in {side} key column (NaN "
+                              "is not a key identity two tables "
+                              "can agree on)",
+                    "side": side, "row": i, "column": col}
+        key = tuple(repr(row[c]) for c in key_cols)
+        entry = groups.setdefault(key, {
+            "key": {c: repr(row[c]) for c in key_cols},
+            "rows": 0, "sums": {}, "first_row": i})
+        entry["rows"] += 1
+        for col in measure_cols:
+            if col not in row:
+                return None, {"reason": f"{side} row missing "
+                                        "measure column",
+                              "side": side, "row": i,
+                              "column": col}
+            value = _as_fraction(row[col])
+            if value is None:
+                return None, {
+                    "reason": "measure value is not a finite "
+                              "number (None, NaN, bool, and "
+                              "strings are not skipped)",
+                    "side": side, "row": i, "column": col,
+                    "value": repr(row[col])}
+            entry["sums"][col] = (entry["sums"].get(col,
+                                                    Fraction(0))
+                                  + value)
+    return groups, None
+
+
+def _within_tolerance(left_value, right_value, abs_tol, rel_tol):
+    difference = abs(left_value - right_value)
+    bound = abs_tol + rel_tol * max(abs(left_value),
+                                    abs(right_value))
+    return difference <= bound
+
+
+def _fraction_number(value):
+    value = Fraction(value)
+    return (value.numerator if value.denominator == 1
+            else float(value))
+
+
+def _reconciliation_arithmetic(left_groups, right_groups, pairs,
+                               abs_tol, rel_tol, compare_counts):
+    """Exact counts and totals over scanned groups, no verdict."""
+    matched = [key for key in left_groups if key in right_groups]
+    only_left = [key for key in left_groups
+                 if key not in right_groups]
+    only_right = [key for key in right_groups
+                  if key not in left_groups]
+    totals = {}
+    mismatched = set()
+    for left_col, right_col in pairs:
+        left_total = sum((entry["sums"][left_col]
+                          for entry in left_groups.values()),
+                         Fraction(0))
+        right_total = sum((entry["sums"][right_col]
+                           for entry in right_groups.values()),
+                          Fraction(0))
+        max_difference = Fraction(0)
+        for key in matched:
+            left_value = left_groups[key]["sums"][left_col]
+            right_value = right_groups[key]["sums"][right_col]
+            max_difference = max(
+                max_difference, abs(left_value - right_value))
+            if not _within_tolerance(left_value, right_value,
+                                     abs_tol, rel_tol):
+                mismatched.add(key)
+        totals[left_col] = {
+            "right_column": right_col,
+            "left_total": _fraction_number(left_total),
+            "right_total": _fraction_number(right_total),
+            "difference": _fraction_number(left_total
+                                           - right_total),
+            "max_abs_difference": _fraction_number(
+                max_difference),
+        }
+    if compare_counts:
+        for key in matched:
+            if (left_groups[key]["rows"]
+                    != right_groups[key]["rows"]):
+                mismatched.add(key)
+    return {
+        "matched_keys": matched,
+        "only_left": only_left,
+        "only_right": only_right,
+        "totals": totals,
+        "mismatched_keys": len(mismatched),
+    }
+
+
+def reconciliation_stats(left, right, key, measures,
+                         right_key=None, abs_tol=0, rel_tol=0,
+                         compare_counts=False):
+    """Exact reconciliation arithmetic over two tables of dict
+    rows, computed without a verdict: row and distinct key counts
+    per side, matched keys, the keys present on only one side in
+    first-seen order, per-measure grand totals per side with
+    their difference, the largest per-key difference over matched
+    keys, and how many matched keys disagree beyond the stated
+    tolerance (or on row count, when ``compare_counts`` states
+    counts must agree). ``measures`` is a column name, a sequence
+    of column names present on both sides, or a dict mapping a
+    left measure column to the right column carrying the same
+    measure. ``right_key`` defaults to the ``key`` column names;
+    state it when the names differ. Raises ValueError for bad
+    arguments or malformed rows; use ``reconciliation_ok`` when
+    malformed rows should be a FAILED verdict instead."""
+    left_cols, right_cols, pairs, abs_fraction, rel_fraction = \
+        _validate_reconciliation_args(key, measures, right_key,
+                                      abs_tol, rel_tol,
+                                      compare_counts)
+    left, right = list(left), list(right)
+    scanned = {}
+    for rows, cols, measure_cols, side in (
+            (left, left_cols,
+             [left_col for left_col, _ in pairs], "left"),
+            (right, right_cols,
+             [right_col for _, right_col in pairs], "right")):
+        groups, bad = _reconciliation_scan(rows, cols,
+                                           measure_cols, side)
+        if bad:
+            raise ValueError(f"{bad['reason']} at row "
+                             f"{bad['row']}")
+        scanned[side] = groups
+    counts = _reconciliation_arithmetic(
+        scanned["left"], scanned["right"], pairs, abs_fraction,
+        rel_fraction, compare_counts)
+    return {
+        "key": left_cols,
+        "right_key": right_cols,
+        "left_rows": len(left),
+        "right_rows": len(right),
+        "left_keys": len(scanned["left"]),
+        "right_keys": len(scanned["right"]),
+        "matched_keys": len(counts["matched_keys"]),
+        "keys_only_left": [scanned["left"][key]["key"]
+                           for key in counts["only_left"]],
+        "keys_only_right": [scanned["right"][key]["key"]
+                            for key in counts["only_right"]],
+        "mismatched_keys": counts["mismatched_keys"],
+        "totals": counts["totals"],
+    }
+
+
+def _reconciliation_verdict(left, right, key, measures, right_key,
+                            abs_tol, rel_tol, compare_counts):
+    """(ok, counterexample, stats). Shared by the predicate, the
+    direct checker, and the contract factory so all three mean
+    exactly the same thing by reconciliation."""
+    left_cols, right_cols, pairs, abs_fraction, rel_fraction = \
+        _validate_reconciliation_args(key, measures, right_key,
+                                      abs_tol, rel_tol,
+                                      compare_counts)
+    left, right = list(left), list(right)
+    scanned = {}
+    for rows, cols, measure_cols, side in (
+            (left, left_cols,
+             [left_col for left_col, _ in pairs], "left"),
+            (right, right_cols,
+             [right_col for _, right_col in pairs], "right")):
+        groups, bad = _reconciliation_scan(rows, cols,
+                                           measure_cols, side)
+        if bad:
+            return False, bad, None
+        scanned[side] = groups
+    counts = _reconciliation_arithmetic(
+        scanned["left"], scanned["right"], pairs, abs_fraction,
+        rel_fraction, compare_counts)
+    stats = reconciliation_stats(left, right, left_cols,
+                                 dict(pairs), right_cols,
+                                 abs_tol, rel_tol,
+                                 compare_counts)
+    evidence = {
+        "left_rows": len(left),
+        "right_rows": len(right),
+        "matched_keys": len(counts["matched_keys"]),
+        "keys_only_left": len(counts["only_left"]),
+        "keys_only_right": len(counts["only_right"]),
+        "mismatched_keys": counts["mismatched_keys"],
+    }
+    if counts["only_left"]:
+        entry = scanned["left"][counts["only_left"][0]]
+        return False, {
+            "reason": "key present on the left with no matching "
+                      "key on the right (rows landed on one side "
+                      "only)",
+            "side": "left",
+            "key": entry["key"],
+            "row": entry["first_row"],
+            "rows_in_key": entry["rows"],
+            **evidence}, stats
+    if counts["only_right"]:
+        entry = scanned["right"][counts["only_right"][0]]
+        return False, {
+            "reason": "key present on the right with no matching "
+                      "key on the left (rows landed on one side "
+                      "only)",
+            "side": "right",
+            "key": entry["key"],
+            "row": entry["first_row"],
+            "rows_in_key": entry["rows"],
+            **evidence}, stats
+    for key_tuple in counts["matched_keys"]:
+        left_entry = scanned["left"][key_tuple]
+        right_entry = scanned["right"][key_tuple]
+        if compare_counts and (left_entry["rows"]
+                               != right_entry["rows"]):
+            return False, {
+                "reason": "row count for the key does not "
+                          "reconcile between the two tables",
+                "key": left_entry["key"],
+                "left_rows_in_key": left_entry["rows"],
+                "right_rows_in_key": right_entry["rows"],
+                **evidence}, stats
+        for left_col, right_col in pairs:
+            left_value = left_entry["sums"][left_col]
+            right_value = right_entry["sums"][right_col]
+            if not _within_tolerance(left_value, right_value,
+                                     abs_fraction,
+                                     rel_fraction):
+                return False, {
+                    "reason": "measure sum for the key does not "
+                              "reconcile between the two tables "
+                              "within the stated tolerance",
+                    "key": left_entry["key"],
+                    "column": left_col,
+                    "right_column": right_col,
+                    "left_total": _expected_repr(left_value),
+                    "right_total": _expected_repr(right_value),
+                    "difference": _expected_repr(left_value
+                                                 - right_value),
+                    "abs_tol": repr(abs_tol),
+                    "rel_tol": repr(rel_tol),
+                    "left_rows_in_key": left_entry["rows"],
+                    "right_rows_in_key": right_entry["rows"],
+                    **evidence}, stats
+    return True, None, stats
+
+
+def reconciliation_ok(left, right, key, measures, right_key=None,
+                      abs_tol=0, rel_tol=0, compare_counts=False):
+    """Predicate form: (True, None) when the two tables reconcile
+    per key, else (False, counterexample) naming the first key
+    where they part and the counts around it.
+
+    Each side is summed per key over ``measures`` (a column name,
+    a sequence of names present on both sides, or a dict mapping
+    a left column to the right column carrying the same measure),
+    so detail rows reconcile against control totals carrying one
+    row per key, and two detail tables reconcile against each
+    other. A key present on only one side fails, however small
+    its total. Row counts per key compare only when
+    ``compare_counts`` is True. A per-key difference passes when
+    it is at most ``abs_tol`` plus ``rel_tol`` times the larger
+    side; both are zero by default, so the default contract is
+    exact, and a stated tolerance is part of the contract, not a
+    fudge factor applied after the fact. Composite keys are
+    supported, and ``right_key`` names the right key columns when
+    they differ from the left. A key containing None is a group
+    like any other and reconciles against a None key on the
+    other side; a NaN key fails on either side."""
+    ok, counterexample, _ = _reconciliation_verdict(
+        left, right, key, measures, right_key, abs_tol, rel_tol,
+        compare_counts)
+    return ok, counterexample
+
+
+def reconciliation_contract(right, key, measures, right_key=None,
+                            abs_tol=0, rel_tol=0,
+                            compare_counts=False,
+                            name="reconcile"):
+    """Contract for fn(rows, ...) -> rows, where the output rows
+    must reconcile per key against the captured ``right`` table:
+    a load step whose output must agree with the source ledger,
+    or a totals publish step that must agree with control totals.
+    The right table is snapshotted when the contract is built, so
+    later mutation of the caller's rows cannot rewrite the
+    contract, and a malformed right table raises ValueError here
+    instead of failing every check later. The input batch must be
+    dict rows carrying the key and measure columns; that
+    precondition is what lets check() shrink a counterexample
+    without shrinking it into a malformed batch that fails for
+    the wrong reason. Reconciliation alone accepts an output that
+    copies the right table regardless of its input, so pair it
+    with a conservation statement about the input when the
+    function is supposed to transform the rows it was given; the
+    worked example does exactly that."""
+    left_cols, right_cols, pairs, _, _ = \
+        _validate_reconciliation_args(key, measures, right_key,
+                                      abs_tol, rel_tol,
+                                      compare_counts)
+    snapshot = copy.deepcopy(list(right))
+    _, bad = _reconciliation_scan(
+        snapshot, right_cols,
+        [right_col for _, right_col in pairs], "right")
+    if bad:
+        raise ValueError(f"right: {bad['reason']} at row "
+                         f"{bad['row']}")
+
+    def requires(rows, *rest):
+        if not isinstance(rows, list):
+            return False
+        _, bad = _reconciliation_scan(
+            rows, left_cols,
+            [left_col for left_col, _ in pairs], "left")
+        return bad is None
+
+    def ensures(*args):
+        result = args[-1]
+        if not isinstance(result, list):
+            return False
+        ok, _, _ = _reconciliation_verdict(
+            result, snapshot, left_cols, dict(pairs), right_cols,
+            abs_tol, rel_tol, compare_counts)
+        return ok
+
+    return Contract(requires=requires, ensures=ensures, name=name)
+
+
+def check_reconciliation(left, right, key, measures,
+                         right_key=None, abs_tol=0, rel_tol=0,
+                         compare_counts=False) -> Report:
+    """Exact reconciliation check over two tables you already
+    have. The notes carry the matched, one-sided, and mismatched
+    key counts and the grand totals per measure, so a table
+    approaching a stated tolerance is visible before it crosses.
+    Verdict TESTED is exact over these rows and silent about the
+    next load, same as the other direct checkers."""
+    left, right = list(left), list(right)
+    ok, counterexample, stats = _reconciliation_verdict(
+        left, right, key, measures, right_key, abs_tol, rel_tol,
+        compare_counts)
+    report = _direct_report(
+        "check_reconciliation", ok, counterexample,
+        len(left) + len(right),
+        "exact over the two tables given, within the stated "
+        f"tolerance abs_tol={abs_tol!r} rel_tol={rel_tol!r}; "
+        "agreement is not correctness, since both sides can be "
+        "wrong the same way through a shared upstream bug, and "
+        "rows that arrive in the next load are not covered")
+    if stats is not None:
+        totals = {column: (entry["left_total"],
+                           entry["right_total"])
+                  for column, entry in stats["totals"].items()}
+        report.notes.append(
+            f"reconciliation on {stats['key']} -> "
+            f"{stats['right_key']}: "
+            f"left_rows={stats['left_rows']} "
+            f"right_rows={stats['right_rows']} "
+            f"matched_keys={stats['matched_keys']} "
+            f"keys_only_left={len(stats['keys_only_left'])} "
+            f"keys_only_right={len(stats['keys_only_right'])} "
+            f"mismatched_keys={stats['mismatched_keys']} "
+            f"totals(left, right)={totals}")
     return report

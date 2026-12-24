@@ -89,7 +89,7 @@ It is deliberately honest about limits:
 4. CSV field round trip: quoting then decoding is identity,
    including commas, quotes, and line breaks.
 
-`examples/dataframe_contracts.py` adds eight dataframe shaped
+`examples/dataframe_contracts.py` adds nine dataframe shaped
 components over plain dict rows: group split (no group on both
 sides), time split (train strictly before the cutoff), feature
 selection (no target, no forbidden columns, nothing dropped), a
@@ -99,16 +99,18 @@ deduplication that keeps the first copy of each event, daily
 store totals whose sums conserve exactly, a minutes column
 published under a drift bound against a reference batch, and
 orders published only when each one references a known
-customer.
+customer, and an order load that must reconcile per store
+against the source ledger.
 
 ## Seeded-bug benchmark
 
-`benchmarks/seeded_bugs.py` runs eighteen plausible but wrong
+`benchmarks/seeded_bugs.py` runs twenty-one plausible but wrong
 implementations against the same contracts: rounding the wrong
 way, float money math, sorting away the median anchor, dropping a
 chunk boundary, a batch shifted by a unit change, order ids cast
-to strings so no order references a customer, and similar.
-Current result: 18 of 18 caught, each with a concrete
+to strings so no order references a customer, a load that drops
+a store or converts cents to dollars, and similar.
+Current result: 21 of 21 caught, each with a concrete
 counterexample. Results in `benchmarks/results.json`.
 
 One honest note from building it: the first quantile contract
@@ -218,26 +220,59 @@ over plain dict rows, no dataframe library needed:
   since the survivors still reference real parents; the worked
   example pairs it with row conservation, and the vacuity probe
   is what caught the weaker version while it was being built.
+- Reconciliation: two independently produced tables agree per
+  key, so a source ledger against the rows that landed in the
+  warehouse, or order detail against control totals from the
+  finance system, fails naming the key where they part instead
+  of surfacing as a wrong dashboard total. Each side is summed
+  per key over the stated measures, so detail rows reconcile
+  against a control table carrying one row per key, and the
+  measure and key columns can carry different names on the
+  right. The comparison is per key, not grand totals, because
+  grand totals can match while two stores have swapped amounts.
+  A key present on only one side fails however small its total.
+  Row counts per key compare only with `compare_counts=True`,
+  since detail against control totals legitimately has
+  different counts; a count-only reconciliation states no
+  measures at all. The tolerance is part of the contract and
+  zero by default: a per-key difference passes when it is at
+  most `abs_tol` plus `rel_tol` times the larger side, boundary
+  included, and a stated tolerance hides differences inside it
+  by design, with the stated values carried in the report note
+  so the hiding is visible. Arithmetic is exact rational
+  arithmetic, so 0.1 + 0.2 against 0.3 fails at zero tolerance
+  and passes under a stated one. A None key is a group like any
+  other and reconciles against a None key on the other side; a
+  NaN key fails on either side. A None, NaN, bool, or string in
+  a measure column fails with the side, row, and column named
+  instead of being skipped. Agreement is not correctness: both
+  sides can be wrong the same way through a shared upstream
+  bug, and the report note says so. Reconciliation alone also
+  accepts an output that copies the right table regardless of
+  its input; the worked example pairs it with order-id
+  conservation.
 
 Each invariant is a predicate (`is_separated`, `schema_holds`,
 `leakage_free`, `unique_keys`, `point_in_time_ok`,
 `join_cardinality`, `dedupe_ok`, `idempotent_ok`,
-`aggregation_ok`, `drift_ok`, `foreign_key_ok`), a contract
+`aggregation_ok`, `drift_ok`, `foreign_key_ok`,
+`reconciliation_ok`), a contract
 factory for `check()`
 (`separation_contract`, `schema_contract`, `leakage_contract`,
 `unique_contract`, `point_in_time_contract`, `join_contract`,
 `dedupe_contract`, `idempotency_contract`,
 `aggregation_contract`, `drift_contract`,
-`foreign_key_contract`),
+`foreign_key_contract`, `reconciliation_contract`),
 and a direct checker for data you already have
 (`check_separation`, `check_schema`, `check_leakage`,
 `check_unique`, `check_point_in_time`, `check_join`,
 `check_dedupe`, `check_idempotent`, `check_aggregation`,
-`check_drift`, `check_foreign_key`). `drift_stats` gives the
+`check_drift`, `check_foreign_key`, `check_reconciliation`).
+`drift_stats` gives the
 per-column PSI, bin
 shares, and quantile shifts without a verdict, the way
-`join_stats`, `aggregation_stats`, and `foreign_key_stats`
-give their arithmetic.
+`join_stats`, `aggregation_stats`, `foreign_key_stats`, and
+`reconciliation_stats` give their arithmetic.
 Direct checks return verdict TESTED with the row count: exact
 over these rows, silent about tomorrow's.
 
@@ -327,6 +362,30 @@ output saying so. `foreign_key_stats` gives the matched,
 orphan, and null counts, the distinct orphan keys, and the
 parent keys no child references, without a verdict.
 
+The reconciliation check, on detail rows whose control totals
+have the two stores swapped, so the grand total still matches
+at 350 while both stores are wrong (real output, with `detail`
+holding store a orders of 100 and 50 and a store b order of
+200, and `swapped` carrying control totals of 200 for a and
+150 for b):
+
+```console
+>>> check_reconciliation(detail, swapped, "store",
+...                      {"amount_cents":
+...                       "total_cents"}).summary()
+"check_reconciliation: FAILED cases=5 counterexample={'reason': 'measure sum for the key does not reconcile between the two tables within the stated tolerance', 'key': {'store': \"'a\"'}, 'column': 'amount_cents', 'right_column': 'total_cents', 'left_total': '150', 'right_total': '200', 'difference': '-50', 'abs_tol': '0', 'rel_tol': '0', 'left_rows_in_key': 2, 'right_rows_in_key': 1, 'left_rows': 3, 'right_rows': 2, 'matched_keys': 2, 'keys_only_left': 0, 'keys_only_right': 0, 'mismatched_keys': 2}"
+>>> check_reconciliation(detail, control, "store",
+...                      {"amount_cents":
+...                       "total_cents"}).summary()
+'check_reconciliation: TESTED cases=5'
+```
+
+A grand-total check passes the first pair and the dashboard
+for either store is still wrong. `reconciliation_stats` gives
+the matched, one-sided, and mismatched key counts, the grand
+totals per side, and the largest per-key difference, without
+a verdict.
+
 And the transformed-target check, on a feature that is the
 target doubled under a new name (real output):
 
@@ -408,7 +467,7 @@ If you use this software, please cite it:
 @software{holds2026,
   author = {Kumbar, Prateek Kumar},
   title = {holds: contracts for Python data code},
-  version = {0.9.0},
+  version = {0.10.0},
   year = {2026},
   url = {https://github.com/prateekkumbar4546/holds}
 }

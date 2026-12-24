@@ -1,6 +1,7 @@
 """Dataframe contracts in use: splits, feature selection, joins,
-deduplication, aggregation, distribution drift, and referential
-integrity over plain dict rows, checked with holds.frames.
+deduplication, aggregation, distribution drift, referential
+integrity, and reconciliation over plain dict rows, checked with
+holds.frames.
 
 The split functions are ordinary code. The contract next to each
 one is the part a reviewer reads: no id, group, or time leakage
@@ -12,6 +13,7 @@ from holds import (aggregation_contract, contract,
                    dedupe_contract, drift_contract,
                    foreign_key_contract, is_separated,
                    join_contract, leakage_free,
+                   reconciliation_contract,
                    separation_contract)
 
 
@@ -214,3 +216,52 @@ def publish_orders(rows: list):
     referential integrity alone would accept quietly dropping
     orders whose customers do exist."""
     return [dict(row) for row in rows]
+
+
+# The source ledger a load must agree with, stated once. The
+# reconciliation contract snapshots it, so the bound below is
+# against these rows even if this list is reused later.
+LEDGER_ORDERS = [
+    {"order_id": 1, "store": "a", "amount_cents": 100,
+     "note": "first"},
+    {"order_id": 2, "store": "a", "amount_cents": 50,
+     "note": "second"},
+    {"order_id": 3, "store": "b", "amount_cents": 200,
+     "note": "third"},
+    {"order_id": 4, "store": "b", "amount_cents": 25,
+     "note": "fourth"},
+]
+
+_load = reconciliation_contract(
+    LEDGER_ORDERS, "store", "amount_cents",
+    compare_counts=True, name="load_orders")
+
+
+def _load_orders_ensures(rows, result):
+    # Reconciliation alone accepts a load step that copies the
+    # ledger regardless of what it was handed. Conservation is
+    # the other half: exactly the input order ids come out, in
+    # order, so the rows reconciled are the rows that were given.
+    return ([row["order_id"] for row in result]
+            == [row["order_id"] for row in rows]
+            and _load.ensures(rows, result))
+
+
+@contract(requires=_load.requires, ensures=_load_orders_ensures,
+          name="load_orders")
+def load_orders(rows: list):
+    """Load orders into the warehouse shape, dropping the note
+    column. The contract is the reconciliation statement a
+    reviewer actually cares about: per store, the loaded rows
+    carry the same order count and the same amount total as the
+    source ledger, exactly, with no tolerance stated. A load that
+    drops a store, converts cents to dollars, or runs twice and
+    duplicates the batch fails naming the store where the two
+    tables part, instead of surfacing as a wrong total in a
+    dashboard. Grand totals matching would not be enough: two
+    stores with swapped amounts keep the grand total and fail
+    here. Agreement is not correctness, though; a bug shared by
+    the ledger export and the load would agree with itself."""
+    return [{"order_id": row["order_id"], "store": row["store"],
+             "amount_cents": row["amount_cents"]}
+            for row in rows]

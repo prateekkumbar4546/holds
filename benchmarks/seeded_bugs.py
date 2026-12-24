@@ -1,13 +1,14 @@
 """Seeded-bug benchmark: can contract checking catch plausible but
 wrong implementations?
 
-Eighteen buggy variants: twelve of the case-study components, each
-the kind of mistake a fast implementation makes (rounding the
-wrong way, sorting away the median anchor, dropping a chunk
+Twenty-one buggy variants: twelve of the case-study components,
+each the kind of mistake a fast implementation makes (rounding
+the wrong way, sorting away the median anchor, dropping a chunk
 boundary row, and so on), three batch transforms that drift
-away from a reference batch while keeping a perfect schema, and
+away from a reference batch while keeping a perfect schema,
 three order transforms that break referential integrity against
-the customer table. Each
+the customer table, and three load transforms that stop
+reconciling with the source ledger. Each
 variant is checked against the same contract as the correct
 version. Detection means a concrete counterexample was found.
 
@@ -23,18 +24,20 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..",
                                 "examples"))
 
 from holds import (Contract, check, check_drift,
-                   check_foreign_key, ints, lists_of_ints,
-                   prove_bounded)
+                   check_foreign_key, check_reconciliation,
+                   ints, lists_of_ints, prove_bounded)
 from case_studies import cap_value_cents, repair_quantiles, chunk_rows
-from dataframe_contracts import (CUSTOMERS, ORDERS,
-                                 REFERENCE_MINUTES,
-                                 publish_minutes, publish_orders)
+from dataframe_contracts import (CUSTOMERS, LEDGER_ORDERS,
+                                 ORDERS, REFERENCE_MINUTES,
+                                 load_orders, publish_minutes,
+                                 publish_orders)
 
 CAP = cap_value_cents.__contract__
 QUANT = repair_quantiles.__contract__
 CHUNK = chunk_rows.__contract__
 MINUTES = publish_minutes.__contract__
 ORDERS_CONTRACT = publish_orders.__contract__
+LOAD_CONTRACT = load_orders.__contract__
 
 
 def cap_rounds_up(equity, bps):
@@ -152,6 +155,32 @@ def foreign_key_report(transform):
         "customer_id", parent_key="id", allow_null=False)
 
 
+def load_drops_a_store(rows):
+    # A filter in the load quietly removes one store.
+    return [row for row in rows if row["store"] != "b"]
+
+
+def load_converts_cents_to_dollars(rows):
+    # A unit change in the load: cents land as dollars.
+    return [{**row, "amount_cents": row["amount_cents"] // 100}
+            for row in rows]
+
+
+def load_runs_twice(rows):
+    # A retry appends the whole batch a second time.
+    return rows + [dict(row) for row in rows]
+
+
+def reconciliation_report(transform):
+    # Load faults are checked directly against the source
+    # ledger, so the counterexample names the store where the
+    # two tables part instead of a shrunk input batch.
+    return check_reconciliation(
+        transform([dict(row) for row in LEDGER_ORDERS]),
+        LEDGER_ORDERS, "store", "amount_cents",
+        compare_counts=True)
+
+
 VARIANTS = [
     ("cap rounds up", cap_rounds_up, CAP,
      lambda: prove_bounded(cap_rounds_up,
@@ -221,6 +250,15 @@ VARIANTS = [
     ("order customer blanked", orders_customer_blanked,
      ORDERS_CONTRACT,
      lambda: foreign_key_report(orders_customer_blanked)),
+    ("load drops a store", load_drops_a_store, LOAD_CONTRACT,
+     lambda: reconciliation_report(load_drops_a_store)),
+    ("load converts cents to dollars",
+     load_converts_cents_to_dollars, LOAD_CONTRACT,
+     lambda: reconciliation_report(
+         load_converts_cents_to_dollars)),
+    ("load runs twice, batch duplicated", load_runs_twice,
+     LOAD_CONTRACT,
+     lambda: reconciliation_report(load_runs_twice)),
 ]
 
 

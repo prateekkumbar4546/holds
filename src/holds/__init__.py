@@ -22,8 +22,9 @@ train/test separation with no shared id, group, or time overlap,
 schema, target leakage, point-in-time correctness, join
 cardinality with exact output row prediction, deduplication
 and idempotency, aggregation conservation, distribution drift against a
-reference batch, and referential integrity between a child
-table and its parent, over plain dict rows.
+reference batch, referential integrity between a child
+table and its parent, and reconciliation between two
+independently produced tables, over plain dict rows.
 
 Standard library only. Runs on a laptop.
 """
@@ -61,6 +62,10 @@ from .frames import (
     foreign_key_contract,
     foreign_key_ok,
     foreign_key_stats,
+    check_reconciliation,
+    reconciliation_contract,
+    reconciliation_ok,
+    reconciliation_stats,
     idempotency_contract,
     idempotent_ok,
     join_cardinality,
@@ -80,7 +85,7 @@ from .frames import (
     separation_contract,
 )
 
-__version__ = "0.9.0"
+__version__ = "0.10.0"
 __all__ = [
     "Contract",
     "ContractViolation",
@@ -127,6 +132,10 @@ __all__ = [
     "foreign_key_ok",
     "foreign_key_contract",
     "check_foreign_key",
+    "reconciliation_stats",
+    "reconciliation_ok",
+    "reconciliation_contract",
+    "check_reconciliation",
     "join_cardinality",
     "join_contract",
     "check_join",

@@ -1,5 +1,59 @@
 # Changelog
 
+## 0.10.0
+
+- Reconciliation contracts in `holds.frames`:
+  `reconciliation_ok`, `reconciliation_contract`, and
+  `check_reconciliation` verify that two independently produced
+  tables agree per key, so a source ledger against the rows
+  that landed in the warehouse, or order detail against control
+  totals from the finance system, fails naming the key where
+  they part instead of surfacing as a wrong dashboard total.
+  Each side is summed per key over the stated measures, so
+  detail rows reconcile against a control table carrying one
+  row per key and two detail tables reconcile against each
+  other; measures are a column name, a sequence of names
+  present on both sides, or a dict mapping a left column to the
+  right column carrying the same measure, and `right_key` names
+  the right key columns when they differ. The comparison is per
+  key, not grand totals, because grand totals can match while
+  two stores have swapped amounts. A key present on only one
+  side fails however small its total. Row counts per key
+  compare only with `compare_counts=True`, since detail against
+  control totals legitimately has different counts, and a
+  count-only reconciliation states no measures at all.
+  `reconciliation_stats` reports row and key counts per side,
+  matched and one-sided keys, per-measure grand totals with
+  their difference, the largest per-key difference, and the
+  mismatched key count, without a verdict. The tolerance is
+  part of the contract and zero by default: a per-key
+  difference passes when it is at most `abs_tol` plus `rel_tol`
+  times the larger side, boundary included, computed exactly.
+  Arithmetic is exact rational arithmetic, so 0.1 + 0.2 against
+  0.3 fails at zero tolerance and passes under a stated one. A
+  None key is a group like any other and reconciles against a
+  None key on the other side; key values compare by repr, so 1,
+  True, 1.0, and "1" are four different keys, and a NaN key
+  fails on either side. A None, NaN, bool, or string in a
+  measure column fails with the side, row, and column named
+  instead of being skipped. Agreement is not correctness, since
+  both sides can be wrong the same way through a shared
+  upstream bug, and the report note says so.
+  `reconciliation_contract` snapshots the right table when the
+  contract is built, so later mutation cannot rewrite it, and a
+  malformed right table raises ValueError there instead of
+  failing every check later.
+- Worked example: an order load that must reconcile per store
+  against the source ledger in
+  `examples/dataframe_contracts.py`, paired with order-id
+  conservation because reconciliation alone accepts an output
+  that copies the right table regardless of its input.
+- Seeded-bug benchmark: three load faults added (load drops a
+  store, load converts cents to dollars, load runs twice and
+  duplicates the batch), 21 of 21 caught.
+- Tests: 199 total (28 new reconciliation tests), 4 SMT tests
+  skip when z3-solver is absent.
+
 ## 0.9.0
 
 - Referential integrity contracts in `holds.frames`:

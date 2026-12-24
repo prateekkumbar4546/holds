@@ -1,6 +1,6 @@
 {
-  "caught": 18,
-  "total": 18,
+  "caught": 21,
+  "total": 21,
   "variants": [
     {
       "variant": "cap rounds up",
@@ -361,6 +361,74 @@
         "matched_rows": 0,
         "orphan_rows": 0,
         "orphan_fraction": "0.0"
+      }
+    },
+    {
+      "variant": "load drops a store",
+      "detected": true,
+      "verdict": "FAILED",
+      "cases_run": 6,
+      "counterexample": {
+        "reason": "key present on the right with no matching key on the left (rows landed on one side only)",
+        "side": "right",
+        "key": {
+          "store": "'b'"
+        },
+        "row": 2,
+        "rows_in_key": 2,
+        "left_rows": 2,
+        "right_rows": 4,
+        "matched_keys": 1,
+        "keys_only_left": 0,
+        "keys_only_right": 1,
+        "mismatched_keys": 0
+      }
+    },
+    {
+      "variant": "load converts cents to dollars",
+      "detected": true,
+      "verdict": "FAILED",
+      "cases_run": 8,
+      "counterexample": {
+        "reason": "measure sum for the key does not reconcile between the two tables within the stated tolerance",
+        "key": {
+          "store": "'a'"
+        },
+        "column": "amount_cents",
+        "right_column": "amount_cents",
+        "left_total": "1",
+        "right_total": "150",
+        "difference": "-149",
+        "abs_tol": "0",
+        "rel_tol": "0",
+        "left_rows_in_key": 2,
+        "right_rows_in_key": 2,
+        "left_rows": 4,
+        "right_rows": 4,
+        "matched_keys": 2,
+        "keys_only_left": 0,
+        "keys_only_right": 0,
+        "mismatched_keys": 2
+      }
+    },
+    {
+      "variant": "load runs twice, batch duplicated",
+      "detected": true,
+      "verdict": "FAILED",
+      "cases_run": 12,
+      "counterexample": {
+        "reason": "row count for the key does not reconcile between the two tables",
+        "key": {
+          "store": "'a'"
+        },
+        "left_rows_in_key": 4,
+        "right_rows_in_key": 2,
+        "left_rows": 8,
+        "right_rows": 4,
+        "matched_keys": 2,
+        "keys_only_left": 0,
+        "keys_only_right": 0,
+        "mismatched_keys": 2
       }
     }
   ]
