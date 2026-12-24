@@ -1,14 +1,15 @@
 """Seeded-bug benchmark: can contract checking catch plausible but
 wrong implementations?
 
-Twenty-one buggy variants: twelve of the case-study components,
+Twenty-four buggy variants: twelve of the case-study components,
 each the kind of mistake a fast implementation makes (rounding
 the wrong way, sorting away the median anchor, dropping a chunk
 boundary row, and so on), three batch transforms that drift
 away from a reference batch while keeping a perfect schema,
 three order transforms that break referential integrity against
-the customer table, and three load transforms that stop
-reconciling with the source ledger. Each
+the customer table, three load transforms that stop
+reconciling with the source ledger, and three feed transforms
+that stop being fresh as of the stated time. Each
 variant is checked against the same contract as the correct
 version. Detection means a concrete counterexample was found.
 
@@ -24,12 +25,15 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..",
                                 "examples"))
 
 from holds import (Contract, check, check_drift,
-                   check_foreign_key, check_reconciliation,
-                   ints, lists_of_ints, prove_bounded)
+                   check_foreign_key, check_freshness,
+                   check_reconciliation, ints, lists_of_ints,
+                   prove_bounded)
 from case_studies import cap_value_cents, repair_quantiles, chunk_rows
-from dataframe_contracts import (CUSTOMERS, LEDGER_ORDERS,
-                                 ORDERS, REFERENCE_MINUTES,
-                                 load_orders, publish_minutes,
+from dataframe_contracts import (CUSTOMERS, EVENT_AS_OF,
+                                 EVENTS, LEDGER_ORDERS, ORDERS,
+                                 REFERENCE_MINUTES, load_orders,
+                                 publish_events,
+                                 publish_minutes,
                                  publish_orders)
 
 CAP = cap_value_cents.__contract__
@@ -38,6 +42,7 @@ CHUNK = chunk_rows.__contract__
 MINUTES = publish_minutes.__contract__
 ORDERS_CONTRACT = publish_orders.__contract__
 LOAD_CONTRACT = load_orders.__contract__
+EVENTS_CONTRACT = publish_events.__contract__
 
 
 def cap_rounds_up(equity, bps):
@@ -181,6 +186,36 @@ def reconciliation_report(transform):
         compare_counts=True)
 
 
+def feed_drops_a_store(rows):
+    # One store stops reporting; the other stores keep the
+    # latest row young, so the table still looks fresh.
+    return [row for row in rows if row["store"] != "c"]
+
+
+def feed_stalls(rows):
+    # The source stops sending and the publish step keeps
+    # serving the last batch it received.
+    return [{**row, "event_time": row["event_time"] - 120}
+            for row in rows]
+
+
+def feed_clock_runs_ahead(rows):
+    # A clock ahead of the stated time dates rows into the
+    # future, which would cover for a stalled feed.
+    return [{**row, "event_time": row["event_time"] + 30}
+            for row in rows]
+
+
+def freshness_report(transform):
+    # Feed faults are checked directly as of the stated time,
+    # so the counterexample names the missing store, the stale
+    # latest row, or the future-dated row.
+    return check_freshness(
+        transform([dict(row) for row in EVENTS]),
+        "event_time", EVENT_AS_OF, 60, group_cols="store",
+        expected_groups=["a", "b", "c"], max_future_skew=5)
+
+
 VARIANTS = [
     ("cap rounds up", cap_rounds_up, CAP,
      lambda: prove_bounded(cap_rounds_up,
@@ -259,6 +294,15 @@ VARIANTS = [
     ("load runs twice, batch duplicated", load_runs_twice,
      LOAD_CONTRACT,
      lambda: reconciliation_report(load_runs_twice)),
+    ("feed drops a store", feed_drops_a_store,
+     EVENTS_CONTRACT,
+     lambda: freshness_report(feed_drops_a_store)),
+    ("feed stalls, data goes stale", feed_stalls,
+     EVENTS_CONTRACT,
+     lambda: freshness_report(feed_stalls)),
+    ("feed clock runs ahead", feed_clock_runs_ahead,
+     EVENTS_CONTRACT,
+     lambda: freshness_report(feed_clock_runs_ahead)),
 ]
 
 

@@ -89,7 +89,7 @@ It is deliberately honest about limits:
 4. CSV field round trip: quoting then decoding is identity,
    including commas, quotes, and line breaks.
 
-`examples/dataframe_contracts.py` adds nine dataframe shaped
+`examples/dataframe_contracts.py` adds ten dataframe shaped
 components over plain dict rows: group split (no group on both
 sides), time split (train strictly before the cutoff), feature
 selection (no target, no forbidden columns, nothing dropped), a
@@ -97,20 +97,23 @@ many-to-one customer join that fails at the join, not in the
 totals, when the customer table grows a duplicate id, event
 deduplication that keeps the first copy of each event, daily
 store totals whose sums conserve exactly, a minutes column
-published under a drift bound against a reference batch, and
+published under a drift bound against a reference batch,
 orders published only when each one references a known
-customer, and an order load that must reconcile per store
-against the source ledger.
+customer, an order load that must reconcile per store
+against the source ledger, and a store event feed published
+only while every expected store has reported within the
+stated hour.
 
 ## Seeded-bug benchmark
 
-`benchmarks/seeded_bugs.py` runs twenty-one plausible but wrong
+`benchmarks/seeded_bugs.py` runs twenty-four plausible but wrong
 implementations against the same contracts: rounding the wrong
 way, float money math, sorting away the median anchor, dropping a
 chunk boundary, a batch shifted by a unit change, order ids cast
 to strings so no order references a customer, a load that drops
-a store or converts cents to dollars, and similar.
-Current result: 21 of 21 caught, each with a concrete
+a store or converts cents to dollars, a feed that drops a store
+or stalls while still publishing, and similar.
+Current result: 24 of 24 caught, each with a concrete
 counterexample. Results in `benchmarks/results.json`.
 
 One honest note from building it: the first quantile contract
@@ -251,28 +254,63 @@ over plain dict rows, no dataframe library needed:
   accepts an output that copies the right table regardless of
   its input; the worked example pairs it with order-id
   conservation.
+- Freshness: the latest row, overall and per group, is no
+  older than a stated maximum age as of a stated time, so a
+  feed that stopped sending fails instead of quietly serving
+  yesterday's batch under a perfect schema. The as_of time is
+  always stated, never read from a clock, and the maximum age
+  has no default, because the bound is the contract: an hourly
+  feed and a daily feed state different numbers, in the units
+  of the times themselves (numbers, or timedeltas for
+  datetimes), with a value exactly at the bound passing.
+  Older rows do not hurt; freshness judges the latest row.
+  An empty table fails, since no latest row is not fresh.
+  Expected groups state who must report: a group with no rows
+  fails as missing, so one store going quiet cannot hide
+  behind the stores still sending, and a group present but
+  stale fails naming that group while the table looks fresh.
+  Groups beyond the expected list pass by default, since a
+  new store opening is not a freshness failure;
+  allow_extra_groups=False states that only the expected
+  groups may report. No row may be dated further ahead of
+  as_of than a stated clock skew bound, zero by default, so
+  one future-dated row cannot make a stale table look fresh;
+  stating no bound is explicit, and the future rows are still
+  reported. A None group value is a group like any other,
+  group values compare by repr, so 1, True, 1.0, and "1" are
+  four different groups, and a NaN group value fails. A
+  missing, None, bool, NaN, string, or non-finite time fails
+  with the row named; unknown timing is not evidence of
+  freshness. Whether the timestamps tell the truth about the
+  source system is outside what a row check can settle, and
+  the report note says so. Freshness alone also accepts
+  dropping every old row; the worked example pairs it with
+  row conservation.
 
 Each invariant is a predicate (`is_separated`, `schema_holds`,
 `leakage_free`, `unique_keys`, `point_in_time_ok`,
 `join_cardinality`, `dedupe_ok`, `idempotent_ok`,
 `aggregation_ok`, `drift_ok`, `foreign_key_ok`,
-`reconciliation_ok`), a contract
+`reconciliation_ok`, `freshness_ok`), a contract
 factory for `check()`
 (`separation_contract`, `schema_contract`, `leakage_contract`,
 `unique_contract`, `point_in_time_contract`, `join_contract`,
 `dedupe_contract`, `idempotency_contract`,
 `aggregation_contract`, `drift_contract`,
-`foreign_key_contract`, `reconciliation_contract`),
+`foreign_key_contract`, `reconciliation_contract`,
+`freshness_contract`),
 and a direct checker for data you already have
 (`check_separation`, `check_schema`, `check_leakage`,
 `check_unique`, `check_point_in_time`, `check_join`,
 `check_dedupe`, `check_idempotent`, `check_aggregation`,
-`check_drift`, `check_foreign_key`, `check_reconciliation`).
+`check_drift`, `check_foreign_key`, `check_reconciliation`,
+`check_freshness`).
 `drift_stats` gives the
 per-column PSI, bin
 shares, and quantile shifts without a verdict, the way
-`join_stats`, `aggregation_stats`, `foreign_key_stats`, and
-`reconciliation_stats` give their arithmetic.
+`join_stats`, `aggregation_stats`, `foreign_key_stats`,
+`reconciliation_stats`, and `freshness_stats` give their
+arithmetic.
 Direct checks return verdict TESTED with the row count: exact
 over these rows, silent about tomorrow's.
 
@@ -386,6 +424,32 @@ the matched, one-sided, and mismatched key counts, the grand
 totals per side, and the largest per-key difference, without
 a verdict.
 
+The freshness check, on an hourly store feed where store c has
+stopped reporting while stores a and b keep the latest row
+young (real output, with `events` holding a row from store a
+at minute 990 and store b at 975, judged as of minute 1000
+with a 60 minute bound):
+
+```console
+>>> check_freshness(events, "event_time", 1000, 60,
+...                 group_cols="store",
+...                 expected_groups=["a", "b", "c"],
+...                 max_future_skew=5).summary()
+"check_freshness: FAILED cases=2 counterexample={'reason': 'expected group has no rows (the group has stopped reporting, or never started)', 'group': {'store': \"'c\"'}, 'expected_groups': 3, 'rows': 2, 'as_of': '1000', 'latest': '990', 'age': '10', 'groups': 2, 'missing_groups': 1, 'future_rows': 0}"
+>>> check_freshness(events_with_c, "event_time", 1000, 60,
+...                 group_cols="store",
+...                 expected_groups=["a", "b", "c"],
+...                 max_future_skew=5).summary()
+'check_freshness: TESTED cases=3'
+```
+
+The overall age is 10 minutes and the feed is still broken,
+because store c sent nothing. `freshness_stats` gives the
+latest row and its age overall and per group, the missing and
+unexpected groups, and the future-row count, without a
+verdict, so a group approaching its bound is visible before
+it crosses.
+
 And the transformed-target check, on a feature that is the
 target doubled under a new name (real output):
 
@@ -467,7 +531,7 @@ If you use this software, please cite it:
 @software{holds2026,
   author = {Kumbar, Prateek Kumar},
   title = {holds: contracts for Python data code},
-  version = {0.10.0},
+  version = {0.11.0},
   year = {2026},
   url = {https://github.com/prateekkumbar4546/holds}
 }

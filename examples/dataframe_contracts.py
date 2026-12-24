@@ -1,7 +1,7 @@
 """Dataframe contracts in use: splits, feature selection, joins,
 deduplication, aggregation, distribution drift, referential
-integrity, and reconciliation over plain dict rows, checked with
-holds.frames.
+integrity, reconciliation, and freshness over plain dict rows,
+checked with holds.frames.
 
 The split functions are ordinary code. The contract next to each
 one is the part a reviewer reads: no id, group, or time leakage
@@ -11,7 +11,8 @@ import zlib
 
 from holds import (aggregation_contract, contract,
                    dedupe_contract, drift_contract,
-                   foreign_key_contract, is_separated,
+                   foreign_key_contract, freshness_contract,
+                   is_separated,
                    join_contract, leakage_free,
                    reconciliation_contract,
                    separation_contract)
@@ -265,3 +266,56 @@ def load_orders(rows: list):
     return [{"order_id": row["order_id"], "store": row["store"],
              "amount_cents": row["amount_cents"]}
             for row in rows]
+
+
+# An hourly store event feed, judged as of minute 1000. The
+# freshness contract states the bound once: a row from each of
+# stores a, b, and c within the last 60 minutes, and no row
+# dated more than 5 minutes ahead, so honest clock skew passes
+# and a future-dated row cannot make a stalled feed look fresh.
+EVENT_AS_OF = 1000
+EVENTS = [
+    {"store": "a", "event_time": 800},
+    {"store": "a", "event_time": 990},
+    {"store": "b", "event_time": 960},
+    {"store": "b", "event_time": 975},
+    {"store": "c", "event_time": 1000},
+]
+
+_events = freshness_contract(
+    "event_time", as_of=EVENT_AS_OF, max_age=60,
+    group_cols="store", expected_groups=["a", "b", "c"],
+    max_future_skew=5, name="publish_events")
+
+
+def _publish_events_ensures(rows, result):
+    # Freshness alone accepts a publish step that drops every
+    # old row, or keeps only the latest row per store, since
+    # the survivors are still fresh. Conservation is the other
+    # half: exactly the input rows come out.
+    return result == rows and _events.ensures(rows, result)
+
+
+@contract(requires=_events.requires,
+          ensures=_publish_events_ensures,
+          name="publish_events")
+def publish_events(rows: list):
+    """Publish the store event feed only while it is fresh.
+    The table as a whole can look current while one store has
+    stopped reporting, because the other stores keep the
+    latest row young; the contract states a latest row within
+    60 minutes for each expected store, so a store that goes
+    quiet fails naming that store instead of leaving its
+    numbers silently incomplete downstream. An expected store
+    with no rows at all fails as missing, and a row dated
+    more than 5 minutes ahead of the stated time fails as
+    clock skew, so one future-dated row cannot cover for a
+    stalled feed. The as_of time is part of the contract: a
+    recurring job builds the contract with each run's time,
+    and the same rows judged an hour later are stale, which
+    is the point. Freshness says nothing about whether the
+    timestamps are truthful, or whether individual events
+    went missing inside the hour; the contract also requires
+    the input rows back exactly, because freshness alone
+    would accept quietly dropping the old ones."""
+    return [dict(row) for row in rows]

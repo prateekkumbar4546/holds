@@ -1,5 +1,62 @@
 # Changelog
 
+## 0.11.0
+
+- Freshness contracts in `holds.frames`: `freshness_ok`,
+  `freshness_contract`, and `check_freshness` verify that the
+  latest row, overall and per group, is no older than a
+  stated maximum age as of a stated time, so a feed that
+  stopped sending fails instead of quietly serving an old
+  batch under a perfect schema, and one busy store cannot
+  keep the table looking fresh while another store has not
+  reported. The `as_of` time is always stated, never read
+  from a clock, so a check is reproducible and a backfill is
+  judged as of its own time, and `max_age` has no default,
+  because the bound is the contract: an hourly feed and a
+  daily feed state different numbers, in the units of the
+  times themselves (numbers, or timedeltas for datetimes),
+  with a value exactly at the bound passing. Older rows do
+  not hurt, since freshness judges the latest row, and an
+  empty table fails, since no latest row is not fresh.
+  `expected_groups` states who must report, as scalars for a
+  single group column or tuples and dicts for composite
+  columns: a group with no rows fails as missing, and a
+  group present but stale fails naming that group.
+  Groups beyond the expected list pass by default, since a
+  new store opening is not a freshness failure;
+  `allow_extra_groups=False` states that only the expected
+  groups may report. No row may be dated more than
+  `max_future_skew` ahead of `as_of`, zero by default with
+  the boundary included, so one future-dated row cannot
+  make a stale table look fresh; stating no bound with None
+  is explicit, and `freshness_stats` reports the future
+  rows either way, with the earliest and latest times, the
+  overall and per-group ages, the missing and unexpected
+  groups, and the stalest group, without a verdict. A None
+  group value is a group like any other, group values
+  compare by repr, so 1, True, 1.0, and "1" are four
+  different groups, and a NaN group value fails. A missing,
+  None, bool, NaN, string, or non-finite time, or a time
+  that cannot be compared with `as_of`, fails with the row
+  named. Whether the timestamps tell the truth about the
+  source system is not checked, and the report note says
+  so. `freshness_contract` snapshots `as_of` and the
+  expected groups when the contract is built, so later
+  mutation cannot rewrite it, and bad arguments raise
+  ValueError there instead of failing every check later; a
+  recurring job builds a new contract per run with that
+  run's `as_of`.
+- Worked example: a store event feed published only while
+  every expected store has reported within the stated hour
+  in `examples/dataframe_contracts.py`, paired with row
+  conservation because freshness alone accepts dropping
+  every old row.
+- Seeded-bug benchmark: three feed faults added (feed drops
+  a store, feed stalls and the data goes stale, feed clock
+  runs ahead), 24 of 24 caught.
+- Tests: 227 total (28 new freshness tests), 4 SMT tests
+  skip when z3-solver is absent.
+
 ## 0.10.0
 
 - Reconciliation contracts in `holds.frames`:

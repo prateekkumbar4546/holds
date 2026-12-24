@@ -23,8 +23,10 @@ schema, target leakage, point-in-time correctness, join
 cardinality with exact output row prediction, deduplication
 and idempotency, aggregation conservation, distribution drift against a
 reference batch, referential integrity between a child
-table and its parent, and reconciliation between two
-independently produced tables, over plain dict rows.
+table and its parent, reconciliation between two
+independently produced tables, and freshness of the latest
+row overall and per expected group as of a stated time,
+over plain dict rows.
 
 Standard library only. Runs on a laptop.
 """
@@ -66,6 +68,10 @@ from .frames import (
     reconciliation_contract,
     reconciliation_ok,
     reconciliation_stats,
+    check_freshness,
+    freshness_contract,
+    freshness_ok,
+    freshness_stats,
     idempotency_contract,
     idempotent_ok,
     join_cardinality,
@@ -85,7 +91,7 @@ from .frames import (
     separation_contract,
 )
 
-__version__ = "0.10.0"
+__version__ = "0.11.0"
 __all__ = [
     "Contract",
     "ContractViolation",
@@ -136,6 +142,10 @@ __all__ = [
     "reconciliation_ok",
     "reconciliation_contract",
     "check_reconciliation",
+    "freshness_stats",
+    "freshness_ok",
+    "freshness_contract",
+    "check_freshness",
     "join_cardinality",
     "join_contract",
     "check_join",

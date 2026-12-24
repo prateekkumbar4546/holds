@@ -44,6 +44,12 @@ when they slip:
   a stated tolerance that is zero by default. Grand totals can
   match while two keys have swapped amounts; the per-key
   comparison is the one that names the key where they part.
+- freshness: the latest row, overall and per group, is no
+  older than a stated maximum age as of a stated time, every
+  expected group has reported, and no row is dated further
+  into the future than a stated clock skew bound. A table can
+  look fresh overall while one store stopped reporting hours
+  ago; the per-group age is the check that names that store.
 - deduplication and idempotency: a dedupe keeps exactly the
   stated occurrence of each key, in order, with its payload
   untouched, and no distinct row dropped or invented. A pipeline
@@ -2812,4 +2818,606 @@ def check_reconciliation(left, right, key, measures,
             f"keys_only_right={len(stats['keys_only_right'])} "
             f"mismatched_keys={stats['mismatched_keys']} "
             f"totals(left, right)={totals}")
+    return report
+
+
+# --- freshness --------------------------------------------------------
+# The failure that looks like success: the job ran, the schema is
+# perfect, the row count is plausible, and the newest row is from
+# yesterday, because the source stopped sending and nothing
+# downstream can tell old data from quiet data. The overall
+# latest row is not enough either. One busy store keeps the table
+# looking fresh while another store has not reported since
+# morning, and every per-store number after that is quietly
+# incomplete. So the contract states three things: a maximum age
+# for the latest row overall and per group, the groups that are
+# expected to report (a group with no rows at all has no latest
+# row to age, and must fail as missing rather than vanish), and
+# a bound on how far ahead of the stated time a row may be dated,
+# because one future-dated row would otherwise make a stale
+# table look fresh. The as_of time is always stated by the
+# caller, never read from a clock here, so a check is
+# reproducible and a backfill can be judged as of its own time.
+# Whether the timestamps tell the truth about the source system
+# is a claim no row check can settle, and the report note says
+# so.
+
+_UNSET = object()
+
+
+def _validate_duration(name, bound, allow_none=False):
+    if bound is None:
+        if allow_none:
+            return
+        raise ValueError(
+            f"{name} must be stated as a duration, got None")
+    if isinstance(bound, bool) or isinstance(bound, str):
+        raise ValueError(
+            f"{name} must be a duration, got {bound!r}")
+    if isinstance(bound, float) and not math.isfinite(bound):
+        raise ValueError(
+            f"{name} must be a finite duration, got {bound!r}")
+    if isinstance(bound, Decimal) and not bound.is_finite():
+        raise ValueError(
+            f"{name} must be a finite duration, got {bound!r}")
+    try:
+        negative = bound < bound * 0
+    except TypeError:
+        raise ValueError(
+            f"{name} must be a duration (a number for numeric "
+            f"times, a timedelta for datetimes), got {bound!r}")
+    if negative:
+        raise ValueError(f"{name} must not be negative")
+
+
+def _validate_as_of(as_of):
+    problem = _time_problem(as_of)
+    if problem is None and isinstance(as_of, str):
+        problem = "time is a string"
+    if problem is None and isinstance(as_of, float) \
+            and not math.isfinite(as_of):
+        problem = "time is not finite"
+    if problem is None and isinstance(as_of, Decimal) \
+            and not as_of.is_finite():
+        problem = "time is not finite"
+    if problem is not None:
+        raise ValueError(
+            "as_of must be an explicit time (a number or a "
+            f"datetime), got {as_of!r}")
+
+
+def _normalize_expected_groups(expected_groups, cols):
+    if isinstance(expected_groups, (str, dict)):
+        raise ValueError(
+            "expected_groups must be a sequence of groups, "
+            "one entry per expected group")
+    expected = []
+    seen = set()
+    for entry in expected_groups:
+        if isinstance(entry, dict):
+            if set(entry) != set(cols):
+                raise ValueError(
+                    "expected group dicts must name exactly "
+                    f"the group columns {cols}, got "
+                    f"{sorted(entry)}")
+            values = tuple(entry[col] for col in cols)
+        elif isinstance(entry, (tuple, list)):
+            if len(entry) != len(cols):
+                raise ValueError(
+                    "expected group tuples must carry one "
+                    f"value per group column {cols}, got "
+                    f"{entry!r}")
+            values = tuple(entry)
+        elif len(cols) == 1:
+            values = (entry,)
+        else:
+            raise ValueError(
+                "expected groups for composite group columns "
+                f"{cols} must be tuples or dicts, got "
+                f"{entry!r}")
+        for value in values:
+            if isinstance(value, float) and math.isnan(value):
+                raise ValueError(
+                    "an expected group value is NaN, which no "
+                    "row can match")
+        key = tuple(repr(value) for value in values)
+        if key in seen:
+            raise ValueError(
+                f"expected group {entry!r} is stated twice")
+        seen.add(key)
+        expected.append(values)
+    if not expected:
+        raise ValueError(
+            "expected_groups must name at least one group, "
+            "or be None when no coverage is stated")
+    return expected
+
+
+def _validate_freshness_shape(time_col, as_of, group_cols,
+                              expected_groups):
+    if not isinstance(time_col, str) or not time_col:
+        raise ValueError("time_col must be a column name")
+    _validate_as_of(as_of)
+    cols = None
+    if group_cols is not None:
+        if isinstance(group_cols, str):
+            cols = [group_cols]
+        else:
+            cols = list(group_cols)
+        if not cols or not all(
+                isinstance(col, str) and col for col in cols):
+            raise ValueError(
+                "group_cols must be a column name or a "
+                "non-empty sequence of column names")
+        if len(set(cols)) != len(cols):
+            raise ValueError("group columns must not repeat")
+        if time_col in cols:
+            raise ValueError(
+                f"group column {time_col!r} is also the time "
+                "column")
+    expected = None
+    if expected_groups is not None:
+        if cols is None:
+            raise ValueError(
+                "expected_groups requires group_cols: state "
+                "which columns name a group")
+        expected = _normalize_expected_groups(expected_groups,
+                                              cols)
+    return cols, expected
+
+
+def _validate_freshness_args(time_col, as_of, max_age,
+                             group_cols, expected_groups,
+                             max_future_skew,
+                             allow_extra_groups):
+    cols, expected = _validate_freshness_shape(
+        time_col, as_of, group_cols, expected_groups)
+    _validate_duration("max_age", max_age)
+    _validate_duration("max_future_skew", max_future_skew,
+                       allow_none=True)
+    if not isinstance(allow_extra_groups, bool):
+        raise ValueError(
+            "allow_extra_groups must be True or False, got "
+            f"{allow_extra_groups!r}")
+    if not allow_extra_groups and expected is None:
+        raise ValueError(
+            "allow_extra_groups=False requires "
+            "expected_groups: state which groups may report")
+    return cols, expected
+
+
+def _exceeds(amount, bound):
+    """True when amount is past bound, False when within it
+    (boundary included), None when the two cannot be compared.
+    A zero bound of the wrong kind still means zero, so the
+    default max_future_skew=0 works for datetime ages."""
+    try:
+        return amount > bound
+    except TypeError:
+        if bound == 0 and not isinstance(bound, bool):
+            return amount > amount * 0
+        return None
+
+
+def _freshness_scan(rows, time_col, as_of, cols,
+                    max_future_skew=_UNSET):
+    """(scan, counterexample). The scan carries the overall and
+    per-group latest rows, future-row counts, and, when a skew
+    bound is passed, the first row dated past it. Malformed
+    rows are reported wherever they sit, so a verdict checks
+    malformed rows before any freshness failure."""
+    groups = {}
+    scan = {
+        "latest": None, "latest_row": None, "earliest": None,
+        "future_rows": 0, "max_future": None,
+        "skew_violation": None, "skew_incomparable": None,
+        "groups": groups,
+    }
+    for i, row in enumerate(rows):
+        if not isinstance(row, dict):
+            return None, {"reason": "row is not a dict",
+                          "row": i}
+        if time_col not in row:
+            return None, {"reason": "missing time column",
+                          "row": i, "column": time_col}
+        value = row[time_col]
+        problem = _time_problem(value)
+        if problem is None and isinstance(value, str):
+            problem = ("time is a string (state times as "
+                       "numbers or datetimes, not text)")
+        if problem is None and isinstance(value, float) \
+                and not math.isfinite(value):
+            problem = "time is not finite"
+        if problem is None and isinstance(value, Decimal) \
+                and not value.is_finite():
+            problem = "time is not finite"
+        if problem is not None:
+            return None, {"reason": problem, "row": i,
+                          "column": time_col,
+                          "value": repr(value)}
+        group = None
+        if cols is not None:
+            missing = [col for col in cols if col not in row]
+            if missing:
+                return None, {"reason": "missing group column",
+                              "row": i, "column": missing[0]}
+            for col in cols:
+                if isinstance(row[col], float) \
+                        and math.isnan(row[col]):
+                    return None, {
+                        "reason": "NaN in group column (NaN "
+                                  "is not a group identity a "
+                                  "coverage statement can "
+                                  "name)",
+                        "row": i, "column": col}
+            group = {col: repr(row[col]) for col in cols}
+        try:
+            ahead = value - as_of
+            is_future = ahead > ahead * 0
+            is_latest = scan["latest"] is None \
+                or value > scan["latest"]
+            is_earliest = scan["earliest"] is None \
+                or value < scan["earliest"]
+        except TypeError:
+            return None, {
+                "reason": "time is not comparable with as_of",
+                "row": i, "column": time_col,
+                "value": repr(value), "as_of": repr(as_of)}
+        if is_latest:
+            scan["latest"] = value
+            scan["latest_row"] = i
+        if is_earliest:
+            scan["earliest"] = value
+        if is_future:
+            scan["future_rows"] += 1
+            if scan["max_future"] is None \
+                    or ahead > scan["max_future"]:
+                scan["max_future"] = ahead
+            if max_future_skew is not _UNSET \
+                    and max_future_skew is not None \
+                    and scan["skew_violation"] is None \
+                    and scan["skew_incomparable"] is None:
+                past = _exceeds(ahead, max_future_skew)
+                if past is None:
+                    scan["skew_incomparable"] = {
+                        "row": i, "value": value,
+                        "ahead": ahead, "group": group}
+                elif past:
+                    scan["skew_violation"] = {
+                        "row": i, "value": value,
+                        "ahead": ahead, "group": group}
+        if cols is not None:
+            key = tuple(group[col] for col in cols)
+            entry = groups.setdefault(key, {
+                "group": group, "rows": 0, "latest": value,
+                "latest_row": i, "future_rows": 0})
+            entry["rows"] += 1
+            if value > entry["latest"]:
+                entry["latest"] = value
+                entry["latest_row"] = i
+            if is_future:
+                entry["future_rows"] += 1
+    return scan, None
+
+
+def _freshness_stats(rows, time_col, as_of, cols, expected,
+                     scan):
+    groups = scan["groups"]
+    group_list = [{
+        "group": entry["group"],
+        "rows": entry["rows"],
+        "latest": entry["latest"],
+        "age": as_of - entry["latest"],
+        "future_rows": entry["future_rows"],
+    } for entry in groups.values()]
+    missing = []
+    unexpected = []
+    if expected is not None:
+        expected_keys = {tuple(repr(value) for value in values)
+                         for values in expected}
+        missing = [{col: repr(value)
+                    for col, value in zip(cols, values)}
+                   for values in expected
+                   if tuple(repr(value) for value in values)
+                   not in groups]
+        unexpected = [entry["group"]
+                      for key, entry in groups.items()
+                      if key not in expected_keys]
+    stalest = None
+    for entry in group_list:
+        if stalest is None or entry["age"] > stalest["age"]:
+            stalest = entry
+    return {
+        "time_col": time_col,
+        "as_of": as_of,
+        "rows": len(rows),
+        "latest": scan["latest"],
+        "earliest": scan["earliest"],
+        "age": (None if scan["latest"] is None
+                else as_of - scan["latest"]),
+        "future_rows": scan["future_rows"],
+        "max_future": scan["max_future"],
+        "group_cols": cols,
+        "groups": group_list,
+        "expected_groups": (None if expected is None
+                            else len(expected)),
+        "missing_groups": missing,
+        "unexpected_groups": unexpected,
+        "stalest_group": (None if stalest is None
+                          else stalest["group"]),
+        "stalest_age": (None if stalest is None
+                        else stalest["age"]),
+    }
+
+
+def freshness_stats(rows, time_col, as_of, group_cols=None,
+                    expected_groups=None):
+    """Exact freshness arithmetic over rows of dicts, computed
+    without a verdict: row count, earliest and latest times,
+    the age of the latest row as of ``as_of``, how many rows
+    are dated after ``as_of`` and by how much at most, and per
+    group (in first-seen order) the row count, latest time,
+    its age, and future-row count, plus the expected groups
+    with no rows, the groups present but not expected, and the
+    stalest group. Times and ages come back as the values
+    themselves (numbers or datetimes and timedeltas), not
+    reprs. Raises ValueError for bad arguments or malformed
+    rows; use ``freshness_ok`` when malformed rows should be a
+    FAILED verdict instead."""
+    cols, expected = _validate_freshness_shape(
+        time_col, as_of, group_cols, expected_groups)
+    rows = list(rows)
+    scan, bad = _freshness_scan(rows, time_col, as_of, cols)
+    if bad:
+        raise ValueError(f"{bad['reason']} at row {bad['row']}")
+    return _freshness_stats(rows, time_col, as_of, cols,
+                            expected, scan)
+
+
+def _freshness_verdict(rows, time_col, as_of, max_age,
+                       group_cols, expected_groups,
+                       max_future_skew, allow_extra_groups):
+    """(ok, counterexample, stats). Shared by the predicate,
+    the direct checker, and the contract factory so all three
+    mean exactly the same thing by fresh."""
+    cols, expected = _validate_freshness_args(
+        time_col, as_of, max_age, group_cols, expected_groups,
+        max_future_skew, allow_extra_groups)
+    rows = list(rows)
+    scan, bad = _freshness_scan(rows, time_col, as_of, cols,
+                                max_future_skew)
+    if bad:
+        return False, bad, None
+    stats = _freshness_stats(rows, time_col, as_of, cols,
+                             expected, scan)
+    evidence = {
+        "rows": len(rows),
+        "as_of": repr(as_of),
+        "latest": repr(scan["latest"]),
+        "age": repr(stats["age"]),
+        "groups": len(scan["groups"]),
+        "missing_groups": len(stats["missing_groups"]),
+        "future_rows": scan["future_rows"],
+    }
+    if not rows:
+        return False, {
+            "reason": "no rows: a table with no latest row "
+                      "is not fresh, however quiet the source "
+                      "was supposed to be",
+            **evidence}, stats
+    if scan["skew_incomparable"] is not None:
+        entry = scan["skew_incomparable"]
+        return False, {
+            "reason": "max_future_skew is not comparable "
+                      "with the row times (state a number "
+                      "for numeric times, a timedelta for "
+                      "datetimes)",
+            "row": entry["row"], "column": time_col,
+            "value": repr(entry["value"]),
+            "ahead": repr(entry["ahead"]),
+            "max_future_skew": repr(max_future_skew),
+            **evidence}, stats
+    if scan["skew_violation"] is not None:
+        entry = scan["skew_violation"]
+        counterexample = {
+            "reason": "row timestamp is ahead of as_of by "
+                      "more than max_future_skew (clock skew, "
+                      "or a future-dated row making a stale "
+                      "table look fresh)",
+            "row": entry["row"], "column": time_col,
+            "value": repr(entry["value"]),
+            "ahead": repr(entry["ahead"]),
+            "max_future_skew": repr(max_future_skew),
+            **evidence}
+        if entry["group"] is not None:
+            counterexample["group"] = entry["group"]
+        return False, counterexample, stats
+    if stats["missing_groups"]:
+        return False, {
+            "reason": "expected group has no rows (the "
+                      "group has stopped reporting, or never "
+                      "started)",
+            "group": stats["missing_groups"][0],
+            "expected_groups": len(expected),
+            **evidence}, stats
+    if not allow_extra_groups and stats["unexpected_groups"]:
+        return False, {
+            "reason": "group is present but not in "
+                      "expected_groups",
+            "group": stats["unexpected_groups"][0],
+            "expected_groups": len(expected),
+            **evidence}, stats
+    past = _exceeds(stats["age"], max_age)
+    if past is None:
+        return False, {
+            "reason": "max_age is not comparable with the "
+                      "row times (state a number for numeric "
+                      "times, a timedelta for datetimes)",
+            "column": time_col,
+            "max_age": repr(max_age),
+            **evidence}, stats
+    if past:
+        return False, {
+            "reason": "latest row is older than max_age as "
+                      "of as_of (the table is stale)",
+            "column": time_col,
+            "latest_row": scan["latest_row"],
+            "max_age": repr(max_age),
+            **evidence}, stats
+    stale = [entry for entry in stats["groups"]
+             if _exceeds(entry["age"], max_age)]
+    if stale:
+        entry = stale[0]
+        return False, {
+            "reason": "latest row for the group is older "
+                      "than max_age as of as_of (the group "
+                      "is stale while the table looks fresh)",
+            "group": entry["group"],
+            "rows_in_group": entry["rows"],
+            "group_latest": repr(entry["latest"]),
+            "group_age": repr(entry["age"]),
+            "max_age": repr(max_age),
+            "stale_groups": len(stale),
+            **evidence}, stats
+    return True, None, stats
+
+
+def freshness_ok(rows, time_col, as_of, max_age, group_cols=None,
+                 expected_groups=None, max_future_skew=0,
+                 allow_extra_groups=True):
+    """Predicate form: (True, None) when the rows are fresh as
+    of the stated time, else (False, counterexample) naming
+    the stale table, the stale or missing group, or the
+    future-dated row.
+
+    The latest row overall, and the latest row of each group
+    when ``group_cols`` is stated, must be no older than
+    ``max_age`` as of ``as_of``; a value exactly ``max_age``
+    old passes. ``as_of`` is always stated, never read from a
+    clock, and ``max_age`` has no default, because the right
+    bound is the contract: an hourly feed and a daily feed
+    state different numbers, in the units of the times
+    themselves (numbers, or timedeltas for datetimes). Older
+    rows do not hurt; freshness is a statement about the
+    latest row, not about every row. An empty table fails:
+    no latest row is not fresh.
+
+    ``expected_groups`` states the groups that must report: a
+    column name in ``group_cols`` plus one entry per expected
+    group, a scalar for a single group column, a tuple or a
+    dict of column to value for composite columns. An
+    expected group with no rows fails as missing, so a group
+    that silently stops reporting cannot hide behind the
+    groups still sending. Groups beyond the expected list
+    pass by default, since a new store opening is not a
+    freshness failure; ``allow_extra_groups=False`` states
+    that only the expected groups may report. A None group
+    value is a group like any other; group values compare by
+    repr, so 1, True, 1.0, and "1" are four different groups,
+    and a NaN group value fails.
+
+    No row may be dated more than ``max_future_skew`` ahead
+    of ``as_of`` (zero by default, boundary included), so one
+    future-dated row cannot make a stale table look fresh.
+    State a small bound for honest clock skew, or None when
+    future-dated rows are legitimate and only the age bound
+    should judge; ``freshness_stats`` reports them either
+    way. A missing column, a None, bool, NaN, string, or
+    non-finite time, or a time that cannot be compared with
+    ``as_of`` all fail with the row named: unknown timing is
+    not evidence of freshness. Bad arguments (a negative
+    bound, expected groups without group columns) raise
+    ValueError instead."""
+    ok, counterexample, _ = _freshness_verdict(
+        rows, time_col, as_of, max_age, group_cols,
+        expected_groups, max_future_skew, allow_extra_groups)
+    return ok, counterexample
+
+
+def freshness_contract(time_col, as_of, max_age, group_cols=None,
+                       expected_groups=None, max_future_skew=0,
+                       allow_extra_groups=True,
+                       name="freshness"):
+    """Contract for fn(rows, ...) -> rows, where the output
+    rows must be fresh as of the stated time: a publish step
+    whose output must carry a recent row overall and per
+    expected group, with no row dated past the stated skew.
+    ``as_of`` and the expected groups are snapshotted when
+    the contract is built, so later mutation cannot rewrite
+    it, and bad arguments raise ValueError there instead of
+    failing every check later. A recurring job builds a new
+    contract per run with that run's ``as_of``; the time is
+    part of the contract, not read from a clock at check
+    time. The input batch must be dict rows carrying the
+    time and group columns with comparable times; that
+    precondition is what lets check() shrink a
+    counterexample without shrinking it into a malformed
+    batch that fails for the wrong reason. Freshness alone
+    accepts an output that drops every old row, or keeps
+    only the latest row per group, so pair it with a
+    conservation statement about the input when the function
+    is supposed to pass rows through; the worked example
+    does exactly that."""
+    cols, expected = _validate_freshness_args(
+        time_col, as_of, max_age, group_cols, expected_groups,
+        max_future_skew, allow_extra_groups)
+    as_of_snapshot = copy.deepcopy(as_of)
+    expected_snapshot = copy.deepcopy(expected)
+
+    def requires(rows, *rest):
+        if not isinstance(rows, list):
+            return False
+        _, bad = _freshness_scan(rows, time_col,
+                                 as_of_snapshot, cols)
+        return bad is None
+
+    def ensures(*args):
+        result = args[-1]
+        if not isinstance(result, list):
+            return False
+        ok, _, _ = _freshness_verdict(
+            result, time_col, as_of_snapshot, max_age, cols,
+            expected_snapshot, max_future_skew,
+            allow_extra_groups)
+        return ok
+
+    return Contract(requires=requires, ensures=ensures,
+                    name=name)
+
+
+def check_freshness(rows, time_col, as_of, max_age,
+                    group_cols=None, expected_groups=None,
+                    max_future_skew=0,
+                    allow_extra_groups=True) -> Report:
+    """Exact freshness check over rows you already have, as
+    of the stated time. The notes carry the latest row and
+    its age, the group and missing-group counts, the
+    future-row count, and the stalest group, so a group
+    approaching its bound is visible before it crosses.
+    Verdict TESTED is exact over these rows as of ``as_of``
+    and silent about the next batch, same as the other
+    direct checkers."""
+    rows = list(rows)
+    ok, counterexample, stats = _freshness_verdict(
+        rows, time_col, as_of, max_age, group_cols,
+        expected_groups, max_future_skew, allow_extra_groups)
+    report = _direct_report(
+        "check_freshness", ok, counterexample, len(rows),
+        f"exact over the rows given as of {as_of!r} with "
+        f"max_age={max_age!r} and "
+        f"max_future_skew={max_future_skew!r}; whether the "
+        "timestamps tell the truth about the source system, "
+        "and whether rows are missing for reasons other "
+        "than a stopped group, is not checked")
+    if stats is not None:
+        report.notes.append(
+            f"freshness on {time_col!r}: "
+            f"rows={stats['rows']} "
+            f"latest={stats['latest']!r} "
+            f"age={stats['age']!r} "
+            f"groups={len(stats['groups'])} "
+            f"missing_groups={len(stats['missing_groups'])} "
+            f"future_rows={stats['future_rows']} "
+            f"stalest_group={stats['stalest_group']} "
+            f"stalest_age={stats['stalest_age']!r}")
     return report

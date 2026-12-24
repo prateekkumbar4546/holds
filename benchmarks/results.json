@@ -1,6 +1,6 @@
 {
-  "caught": 21,
-  "total": 21,
+  "caught": 24,
+  "total": 24,
   "variants": [
     {
       "variant": "cap rounds up",
@@ -429,6 +429,69 @@
         "keys_only_left": 0,
         "keys_only_right": 0,
         "mismatched_keys": 2
+      }
+    },
+    {
+      "variant": "feed drops a store",
+      "detected": true,
+      "verdict": "FAILED",
+      "cases_run": 4,
+      "counterexample": {
+        "reason": "expected group has no rows (the group has stopped reporting, or never started)",
+        "group": {
+          "store": "'c'"
+        },
+        "expected_groups": 3,
+        "rows": 4,
+        "as_of": "1000",
+        "latest": "990",
+        "age": "10",
+        "groups": 2,
+        "missing_groups": 1,
+        "future_rows": 0
+      }
+    },
+    {
+      "variant": "feed stalls, data goes stale",
+      "detected": true,
+      "verdict": "FAILED",
+      "cases_run": 5,
+      "counterexample": {
+        "reason": "latest row is older than max_age as of as_of (the table is stale)",
+        "column": "event_time",
+        "latest_row": 4,
+        "max_age": "60",
+        "rows": 5,
+        "as_of": "1000",
+        "latest": "880",
+        "age": "120",
+        "groups": 3,
+        "missing_groups": 0,
+        "future_rows": 0
+      }
+    },
+    {
+      "variant": "feed clock runs ahead",
+      "detected": true,
+      "verdict": "FAILED",
+      "cases_run": 5,
+      "counterexample": {
+        "reason": "row timestamp is ahead of as_of by more than max_future_skew (clock skew, or a future-dated row making a stale table look fresh)",
+        "row": 1,
+        "column": "event_time",
+        "value": "1020",
+        "ahead": "20",
+        "max_future_skew": "5",
+        "rows": 5,
+        "as_of": "1000",
+        "latest": "1030",
+        "age": "-30",
+        "groups": 3,
+        "missing_groups": 0,
+        "future_rows": 3,
+        "group": {
+          "store": "'a'"
+        }
       }
     }
   ]
