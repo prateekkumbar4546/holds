@@ -1,5 +1,61 @@
 # Changelog
 
+## 0.14.0
+
+- Cross-field implication contracts in `holds.frames`:
+  `implication_ok`, `implication_contract`, and
+  `check_implication` verify that when stated columns look
+  one way, stated other columns look another, delivered
+  implies a delivery time, a positive refund implies a
+  refunded status and a refund no larger than the amount
+  paid, a discount implies a coupon, cancelled implies
+  never shipped, so a row that contradicts itself fails
+  naming the row and the rule while every value stays
+  plausible on its own. A rule states `when` and `then`
+  conditions per column and an optional `name`; one rule
+  may be stated directly. A condition states any of
+  `equals`, `in`, and `not_in` value sets compared by repr,
+  so 1, True, 1.0, and "1" are four different values,
+  `is_null`, `min` and `max` numeric bounds in exact
+  rational arithmetic, included unless stated exclusive,
+  a whole-string `pattern`, and comparisons against
+  another column in the same row (`equals_column`,
+  `not_equals_column`, `gt_column`, `gte_column`,
+  `lt_column`, `lte_column`), so a refund no larger than
+  the amount paid is one stated condition. A bool, string,
+  NaN, infinity, or null does not hold a numeric bound or
+  an ordered column comparison. The converse is not
+  implied and is not checked, since a delivery time
+  present does not by itself make a row delivered; the
+  report note says so. A rule that never triggers on a
+  batch passes, because a batch may legitimately hold no
+  such rows, but `implication_stats` reports triggered,
+  satisfied, and violation counts with the exact trigger
+  fraction per rule, and the check report names untriggered
+  rules as carrying no evidence instead of letting them
+  pass quietly. A rule that contradicts itself, such as an
+  equals outside its own range or in set, is_null beside a
+  pattern or range, a pattern beside a numeric range, a
+  repeated rule or name, or a then side that only restates
+  the when side, raises ValueError instead of failing or
+  passing every batch vacuously. A missing referenced
+  column fails however the values look, and an empty batch
+  fails as no evidence unless `allow_empty=True` states
+  otherwise. `implication_contract` snapshots the rule
+  statement when the contract is built, so later mutation
+  cannot rewrite it.
+- Worked example: checkouts published only while their
+  fields agree with each other in
+  `examples/dataframe_contracts.py`, paired with row
+  conservation because implication alone accepts dropping
+  the violating rows, or rewriting a status so a rule stops
+  triggering.
+- Seeded-bug benchmark: three checkout faults added
+  (delivered without a delivery time, refund above the
+  amount paid, discount without a coupon), 33 of 33 caught.
+- Tests: 304 total (25 new implication tests), 4 SMT tests
+  skip when z3-solver is absent.
+
 ## 0.13.0
 
 - Ordering contracts in `holds.frames`: `ordering_ok`,

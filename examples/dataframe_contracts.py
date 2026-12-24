@@ -1,8 +1,7 @@
 """Dataframe contracts in use: splits, feature selection, joins,
 deduplication, aggregation, distribution drift, referential
-integrity, reconciliation, freshness, value domains, and
-ordering
-over plain dict rows,
+integrity, reconciliation, freshness, value domains,
+ordering, and cross-field implication over plain dict rows,
 checked with holds.frames.
 
 The split functions are ordinary code. The contract next to each
@@ -15,7 +14,7 @@ from holds import (aggregation_contract, contract,
                    dedupe_contract, domain_contract,
                    drift_contract,
                    foreign_key_contract, freshness_contract,
-                   is_separated,
+                   implication_contract, is_separated,
                    join_contract, leakage_free,
                    ordering_contract,
                    reconciliation_contract,
@@ -434,4 +433,82 @@ def publish_shipments(rows: list):
     together and stay ordered, and the contract also requires
     the input rows back exactly, because ordering alone
     would accept quietly dropping the impossible rows."""
+    return [dict(row) for row in rows]
+
+
+# Checkout rows with their cross-field rules stated once. The
+# implication contract snapshots them, so the rules below are
+# the contract even if the list is reused later. Every value
+# here sits in a plausible domain on its own; what the rules
+# state is which combinations may appear together.
+CHECKOUT_RULES = [
+    {"name": "delivered-has-times",
+     "when": {"status": {"equals": "delivered"}},
+     "then": {"shipped_at": {"is_null": False},
+              "delivered_at": {"is_null": False}}},
+    {"name": "refund-is-a-refund",
+     "when": {"refund_cents": {"min": 1}},
+     "then": {"status": {"in": ["refunded",
+                                "partially_refunded"]},
+              "refund_cents": {"lte_column": "paid_cents"}}},
+    {"name": "discount-names-coupon",
+     "when": {"discount_pct": {"min": 1}},
+     "then": {"coupon_code": {"is_null": False}}},
+    {"name": "cancelled-never-shipped",
+     "when": {"status": {"equals": "cancelled"}},
+     "then": {"shipped_at": {"is_null": True},
+              "delivered_at": {"is_null": True}}},
+]
+CHECKOUTS = [
+    {"order_id": 1, "status": "delivered", "paid_cents": 5_000,
+     "refund_cents": 0, "discount_pct": 10,
+     "coupon_code": "SAVE10", "shipped_at": 200,
+     "delivered_at": 1_500},
+    {"order_id": 2, "status": "partially_refunded",
+     "paid_cents": 8_000, "refund_cents": 2_000,
+     "discount_pct": 0, "coupon_code": None,
+     "shipped_at": 300, "delivered_at": 1_800},
+    {"order_id": 3, "status": "paid", "paid_cents": 3_000,
+     "refund_cents": 0, "discount_pct": 0,
+     "coupon_code": None, "shipped_at": None,
+     "delivered_at": None},
+    {"order_id": 4, "status": "cancelled", "paid_cents": 4_000,
+     "refund_cents": 0, "discount_pct": 0,
+     "coupon_code": None, "shipped_at": None,
+     "delivered_at": None},
+]
+
+_checkouts = implication_contract(CHECKOUT_RULES,
+                                  name="publish_checkouts")
+
+
+def _publish_checkouts_ensures(rows, result):
+    # Implication alone accepts a publish step that drops the
+    # rows breaking a rule, or rewrites a status so the rule
+    # stops triggering, since the survivors imply cleanly
+    # either way. Conservation is the other half: exactly the
+    # input rows come out.
+    return result == rows and _checkouts.ensures(rows, result)
+
+
+@contract(requires=_checkouts.requires,
+          ensures=_publish_checkouts_ensures,
+          name="publish_checkouts")
+def publish_checkouts(rows: list):
+    """Publish checkout rows whose fields agree with each
+    other. Every column can sit in its own domain while the
+    row contradicts itself: delivered with no delivery time
+    after an enrichment blanked it, a refund larger than the
+    amount paid after a currency conversion ran twice, a
+    discount with no coupon after a join dropped the code.
+    The contract states the combinations, delivered implies
+    its times, a positive refund implies a refunded status
+    and a refund no larger than the amount paid, a discount
+    implies a coupon, cancelled implies never shipped, and
+    fails naming the first row and the rule it breaks. The
+    converse is not stated, so a delivery time present does
+    not by itself make a row delivered, and the contract
+    also requires the input rows back exactly, because
+    implication alone would accept quietly dropping the
+    impossible rows."""
     return [dict(row) for row in rows]

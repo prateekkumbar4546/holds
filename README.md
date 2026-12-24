@@ -89,7 +89,7 @@ It is deliberately honest about limits:
 4. CSV field round trip: quoting then decoding is identity,
    including commas, quotes, and line breaks.
 
-`examples/dataframe_contracts.py` adds twelve dataframe shaped
+`examples/dataframe_contracts.py` adds thirteen dataframe shaped
 components over plain dict rows: group split (no group on both
 sides), time split (train strictly before the cutoff), feature
 selection (no target, no forbidden columns, nothing dropped), a
@@ -103,12 +103,14 @@ customer, an order load that must reconcile per store
 against the source ledger, a store event feed published
 only while every expected store has reported within the
 stated hour, sensor readings published only while every
-value sits in its stated domain, and shipments published
-only while their lifecycle stages run in order.
+value sits in its stated domain, shipments published
+only while their lifecycle stages run in order, and
+checkouts published only while their fields agree with
+each other.
 
 ## Seeded-bug benchmark
 
-`benchmarks/seeded_bugs.py` runs thirty plausible but wrong
+`benchmarks/seeded_bugs.py` runs thirty-three plausible but wrong
 implementations against the same contracts: rounding the wrong
 way, float money math, sorting away the median anchor, dropping a
 chunk boundary, a batch shifted by a unit change, order ids cast
@@ -117,8 +119,9 @@ a store or converts cents to dollars, a feed that drops a store
 or stalls while still publishing, readings whose temperature
 switched units or whose status was renamed, shipments
 delivered before they shipped or paid before they were
-created, and similar.
-Current result: 30 of 30 caught, each with a concrete
+created, checkouts delivered with no delivery time or
+refunded more than was paid, and similar.
+Current result: 33 of 33 caught, each with a concrete
 counterexample. Results in `benchmarks/results.json`.
 
 One honest note from building it: the first quantile contract
@@ -347,12 +350,38 @@ over plain dict rows, no dataframe library needed:
   row's stages into order; the worked example pairs it with
   row conservation.
 
+- Cross-field implication: when stated columns look one way,
+  stated other columns must look another, delivered implies a
+  delivery time, a positive refund implies a refunded status
+  and a refund no larger than the amount paid, a discount
+  implies a coupon, cancelled implies never shipped. A rule
+  states `when` and `then` conditions per column: `equals`,
+  `in`, and `not_in` value sets compared by repr, `is_null`,
+  exact numeric `min` and `max` bounds, a whole-string
+  `pattern`, and comparisons against another column in the
+  same row (`lte_column` and friends), so each column can
+  pass its own domain while the impossible combination
+  fails naming the row and the rule. The converse is not
+  implied and is not checked, since a delivery time present
+  does not by itself make a row delivered. A rule that never
+  triggers on a batch passes, because a batch may hold no
+  such rows, but the stats and the report name it as
+  carrying no evidence instead of letting it hide. A rule
+  that contradicts itself, such as an equals outside its own
+  range or a then side that only restates the when side,
+  raises instead of passing every batch vacuously. An empty
+  batch fails as no evidence unless allow_empty states
+  otherwise. Implication alone also accepts dropping the
+  violating rows, or rewriting a status so the rule stops
+  triggering; the worked example pairs it with row
+  conservation.
+
 Each invariant is a predicate (`is_separated`, `schema_holds`,
 `leakage_free`, `unique_keys`, `point_in_time_ok`,
 `join_cardinality`, `dedupe_ok`, `idempotent_ok`,
 `aggregation_ok`, `drift_ok`, `foreign_key_ok`,
 `reconciliation_ok`, `freshness_ok`, `domain_ok`,
-`ordering_ok`), a contract
+`ordering_ok`, `implication_ok`), a contract
 factory for `check()`
 (`separation_contract`, `schema_contract`, `leakage_contract`,
 `unique_contract`, `point_in_time_contract`, `join_contract`,
@@ -360,19 +389,21 @@ factory for `check()`
 `aggregation_contract`, `drift_contract`,
 `foreign_key_contract`, `reconciliation_contract`,
 `freshness_contract`, `domain_contract`,
-`ordering_contract`),
+`ordering_contract`, `implication_contract`),
 and a direct checker for data you already have
 (`check_separation`, `check_schema`, `check_leakage`,
 `check_unique`, `check_point_in_time`, `check_join`,
 `check_dedupe`, `check_idempotent`, `check_aggregation`,
 `check_drift`, `check_foreign_key`, `check_reconciliation`,
-`check_freshness`, `check_domain`, `check_ordering`).
+`check_freshness`, `check_domain`, `check_ordering`,
+`check_implication`).
 `drift_stats` gives the
 per-column PSI, bin
 shares, and quantile shifts without a verdict, the way
 `join_stats`, `aggregation_stats`, `foreign_key_stats`,
 `reconciliation_stats`, `freshness_stats`, `domain_stats`,
-and `ordering_stats` give their arithmetic.
+`ordering_stats`, and `implication_stats` give their
+arithmetic.
 Direct checks return verdict TESTED with the row count: exact
 over these rows, silent about tomorrow's.
 
@@ -549,6 +580,29 @@ gives the comparisons, nulls, and smallest and largest
 stage gaps per chain without a verdict, so a gap
 approaching its stated bound is visible before it crosses.
 
+The implication check, on checkouts whose refund doubled
+past the amount paid (real output, with `CHECKOUTS` holding
+four checkouts and `CHECKOUT_RULES` stating delivered
+implies its times, a positive refund implies a refunded
+status and a refund no larger than the amount paid, a
+discount implies a coupon, and cancelled implies never
+shipped):
+
+```console
+>>> check_implication(checkouts_refund_doubled,
+...                   CHECKOUT_RULES).summary()
+"check_implication: FAILED cases=4 counterexample={'reason': 'row triggers the rule but breaks its then side (the row contradicts itself)', 'row': 1, 'rule': 'refund-is-a-refund', 'rule_index': 1, 'when': {'refund_cents': '16000'}, 'failed': [{'column': 'refund_cents', 'value': '16000', 'stated': {'lte_column': 'paid_cents'}, 'other_column': 'paid_cents', 'other_value': '8000'}], 'rule_violations': 1, 'rows': 4, 'rules': 4, 'violations': 1}"
+>>> check_implication(CHECKOUTS, CHECKOUT_RULES).summary()
+'check_implication: TESTED cases=4'
+```
+
+Every value in the first batch is a plausible cent amount,
+and the row still contradicts itself. `implication_stats`
+gives the triggered, satisfied, and violation counts per
+rule without a verdict, so a rule that never triggered on a
+batch, and therefore carries no evidence, is visible
+instead of passing quietly.
+
 And the transformed-target check, on a feature that is the
 target doubled under a new name (real output):
 
@@ -630,7 +684,7 @@ If you use this software, please cite it:
 @software{holds2026,
   author = {Kumbar, Prateek Kumar},
   title = {holds: contracts for Python data code},
-  version = {0.13.0},
+  version = {0.14.0},
   year = {2026},
   url = {https://github.com/prateekkumbar4546/holds}
 }

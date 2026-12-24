@@ -1,7 +1,7 @@
 """Seeded-bug benchmark: can contract checking catch plausible but
 wrong implementations?
 
-Thirty buggy variants: twelve of the case-study components,
+Thirty-three buggy variants: twelve of the case-study components,
 each the kind of mistake a fast implementation makes (rounding
 the wrong way, sorting away the median anchor, dropping a chunk
 boundary row, and so on), three batch transforms that drift
@@ -13,7 +13,9 @@ that stop being fresh as of the stated time, three reading
 transforms that push values out of their stated domains while
 keeping a perfect schema, and three shipment transforms whose
 lifecycle stages run out of order while every timestamp stays
-plausible on its own. Each
+plausible on its own, and three checkout transforms whose
+fields contradict each other while every value stays plausible
+on its own. Each
 variant is checked against the same contract as the correct
 version. Detection means a concrete counterexample was found.
 
@@ -31,11 +33,12 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..",
 from holds import (Contract, check, check_domain,
                    check_drift,
                    check_foreign_key, check_freshness,
-                   check_ordering,
+                   check_implication, check_ordering,
                    check_reconciliation, ints, lists_of_ints,
                    prove_bounded)
 from case_studies import cap_value_cents, repair_quantiles, chunk_rows
-from dataframe_contracts import (CUSTOMERS, EVENT_AS_OF,
+from dataframe_contracts import (CHECKOUT_RULES, CHECKOUTS,
+                                 CUSTOMERS, EVENT_AS_OF,
                                  EVENTS, LEDGER_ORDERS, ORDERS,
                                  READING_SPEC, READINGS,
                                  REFERENCE_MINUTES,
@@ -44,6 +47,7 @@ from dataframe_contracts import (CUSTOMERS, EVENT_AS_OF,
                                  publish_events,
                                  publish_minutes,
                                  publish_orders,
+                                 publish_checkouts,
                                  publish_readings,
                                  publish_shipments)
 
@@ -56,6 +60,7 @@ LOAD_CONTRACT = load_orders.__contract__
 EVENTS_CONTRACT = publish_events.__contract__
 READINGS_CONTRACT = publish_readings.__contract__
 SHIPMENTS_CONTRACT = publish_shipments.__contract__
+CHECKOUTS_CONTRACT = publish_checkouts.__contract__
 
 
 def cap_rounds_up(equity, bps):
@@ -295,6 +300,38 @@ def ordering_report(transform):
         SHIPMENT_CHAIN)
 
 
+def checkout_delivered_without_time(rows):
+    # An enrichment blanks the delivery time; the status still
+    # says delivered.
+    return [{**row, "delivered_at": None}
+            if row["status"] == "delivered" else row
+            for row in rows]
+
+
+def checkout_refund_above_paid(rows):
+    # A currency conversion runs twice on the refund; the
+    # refund now exceeds what was paid.
+    return [{**row, "refund_cents": row["paid_cents"] * 2}
+            if row["refund_cents"] else row
+            for row in rows]
+
+
+def checkout_discount_without_coupon(rows):
+    # A join drops the coupon code; the discount stays.
+    return [{**row, "coupon_code": None}
+            if row["discount_pct"] else row
+            for row in rows]
+
+
+def implication_report(transform):
+    # Implication faults are checked directly against the
+    # stated rules, so the counterexample names the rule and
+    # the row instead of a shrunk input batch.
+    return check_implication(
+        transform([dict(row) for row in CHECKOUTS]),
+        CHECKOUT_RULES)
+
+
 VARIANTS = [
     ("cap rounds up", cap_rounds_up, CAP,
      lambda: prove_bounded(cap_rounds_up,
@@ -402,6 +439,17 @@ VARIANTS = [
      shipments_delivered_a_month_late, SHIPMENTS_CONTRACT,
      lambda: ordering_report(
          shipments_delivered_a_month_late)),
+    ("checkout delivered without a delivery time",
+     checkout_delivered_without_time, CHECKOUTS_CONTRACT,
+     lambda: implication_report(
+         checkout_delivered_without_time)),
+    ("checkout refund above amount paid",
+     checkout_refund_above_paid, CHECKOUTS_CONTRACT,
+     lambda: implication_report(checkout_refund_above_paid)),
+    ("checkout discount without a coupon",
+     checkout_discount_without_coupon, CHECKOUTS_CONTRACT,
+     lambda: implication_report(
+         checkout_discount_without_coupon)),
 ]
 
 

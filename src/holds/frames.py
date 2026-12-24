@@ -66,6 +66,15 @@ when they slip:
   domain while the row as a whole describes an impossible
   sequence, and that row is the one downstream durations and
   labels are computed from.
+- cross-field implication: when stated columns look one
+  way, stated other columns must look another, delivered
+  implies a delivery time, a positive refund implies a
+  refunded status and a refund no larger than the amount
+  paid, a discount implies a coupon. Each column can pass
+  its own domain while the combination is impossible, and
+  downstream code trusting the status is wrong without a
+  word. The converse is not implied, and a rule that never
+  triggers on a batch is named as carrying no evidence.
 - deduplication and idempotency: a dedupe keeps exactly the
   stated occurrence of each key, in order, with its payload
   untouched, and no distinct row dropped or invented. A pipeline
@@ -4390,4 +4399,645 @@ def check_ordering(rows, chains, allow_empty=False) -> Report:
             for entry in summary["chains"])
         report.notes.append(
             f"ordering: rows={summary['rows']} {per_chain}")
+    return report
+
+
+# --- cross-field implication ------------------------------------------
+# The failure per-column checks cannot see and ordering does not
+# state: every value sits in its own domain, every timestamp is
+# in order, and the row still contradicts itself. Status says
+# delivered and delivered_at is null. A refund larger than the
+# amount paid. A discount with no coupon behind it. A cancelled
+# order that shipped anyway. Each column passes alone; the
+# combination is impossible, and downstream code that trusts
+# the status, or sums the refund, is wrong without a word. So
+# the contract states the implication itself: when these
+# columns look like this, those columns must look like that.
+# The converse is not implied and is not checked: delivered_at
+# present does not make a row delivered unless a rule says so.
+# A rule that never triggers on a batch passes with triggered=0
+# in the stats, because a batch with no delivered orders is
+# legitimate, but it carries no evidence the rule holds, and
+# the report note names it instead of letting it hide.
+
+_IMPLICATION_RULE_KEYS = frozenset({"name", "when", "then"})
+_IMPLICATION_CONDITION_KEYS = frozenset({
+    "equals", "in", "not_in", "is_null", "min", "max",
+    "min_exclusive", "max_exclusive", "pattern",
+    "equals_column", "not_equals_column", "gt_column",
+    "gte_column", "lt_column", "lte_column",
+})
+_IMPLICATION_COLUMN_KEYS = (
+    "equals_column", "not_equals_column", "gt_column",
+    "gte_column", "lt_column", "lte_column",
+)
+
+
+def _implication_bound(column, cond, key):
+    bound = _as_fraction(cond[key])
+    if bound is None:
+        raise ValueError(
+            f"{key} for column {column!r} must be a finite "
+            f"number, got {cond[key]!r}")
+    return bound
+
+
+def _validate_implication_condition(column, cond, side):
+    """Normalized condition, or ValueError. A condition that can
+    never hold (an equals outside its own range, is_null beside
+    a pattern) is a mistake in the contract, and it raises here
+    instead of making a when side that never triggers or a then
+    side that always fails."""
+    where = f"{side} condition for column {column!r}"
+    if not isinstance(cond, dict) or not cond:
+        raise ValueError(
+            f"{where} must be a non-empty dict stating what "
+            f"the column must look like, got {cond!r}")
+    unknown = sorted(set(cond) - _IMPLICATION_CONDITION_KEYS)
+    if unknown:
+        raise ValueError(
+            f"{where} states unknown keys {unknown}; stated "
+            f"keys are {sorted(_IMPLICATION_CONDITION_KEYS)}")
+    normalized = dict(cond)
+    for flag, bound_key in (("min_exclusive", "min"),
+                            ("max_exclusive", "max")):
+        if flag in cond:
+            if not isinstance(cond[flag], bool):
+                raise ValueError(
+                    f"{flag} in {where} must be True or False, "
+                    f"got {cond[flag]!r}")
+            if bound_key not in cond:
+                raise ValueError(
+                    f"{flag} in {where} states no {bound_key} "
+                    "to make exclusive")
+    if "is_null" in cond and not isinstance(cond["is_null"], bool):
+        raise ValueError(
+            f"is_null in {where} must be True or False, "
+            f"got {cond['is_null']!r}")
+    for key in _IMPLICATION_COLUMN_KEYS:
+        if key in cond:
+            other = cond[key]
+            if not isinstance(other, str) or not other:
+                raise ValueError(
+                    f"{key} in {where} must name another "
+                    f"column, got {other!r}")
+            if other == column:
+                raise ValueError(
+                    f"{key} in {where} names the column "
+                    "itself; a column always equals itself and "
+                    "never exceeds itself, so the condition "
+                    "states nothing")
+    for key in ("in", "not_in"):
+        if key in cond:
+            values = cond[key]
+            if isinstance(values, (str, bytes, dict)) \
+                    or not hasattr(values, "__iter__"):
+                raise ValueError(
+                    f"{key} in {where} must be a sequence of "
+                    f"values, got {values!r}")
+            values = list(values)
+            if not values:
+                raise ValueError(
+                    f"{key} in {where} is empty; an empty set "
+                    "states nothing")
+            if len({repr(v) for v in values}) != len(values):
+                raise ValueError(
+                    f"{key} in {where} repeats a value: "
+                    f"{values!r}")
+            normalized[key] = values
+    if "in" in normalized and "not_in" in normalized:
+        overlap = {repr(v) for v in normalized["in"]} & {
+            repr(v) for v in normalized["not_in"]}
+        if overlap:
+            raise ValueError(
+                f"{where} both allows and forbids "
+                f"{sorted(overlap)}")
+    if "min" in cond:
+        normalized["min"] = _implication_bound(column, cond, "min")
+    if "max" in cond:
+        normalized["max"] = _implication_bound(column, cond, "max")
+    if "min" in normalized and "max" in normalized:
+        if normalized["min"] > normalized["max"]:
+            raise ValueError(
+                f"{where} states min above max; no value can "
+                "hold it")
+        if normalized["min"] == normalized["max"] and (
+                cond.get("min_exclusive")
+                or cond.get("max_exclusive")):
+            raise ValueError(
+                f"{where} states one value and then excludes "
+                "it; no value can hold it")
+    if "pattern" in cond:
+        if not isinstance(cond["pattern"], str) \
+                or not cond["pattern"]:
+            raise ValueError(
+                f"pattern in {where} must be a non-empty "
+                f"regular expression, got {cond['pattern']!r}")
+        try:
+            re.compile(cond["pattern"])
+        except re.error as error:
+            raise ValueError(
+                f"pattern in {where} does not compile: "
+                f"{error}") from error
+        if "min" in cond or "max" in cond:
+            raise ValueError(
+                f"{where} states a pattern beside a numeric "
+                "range; a value cannot be both text matching "
+                "a pattern and a number in a range here")
+
+    def value_can_hold(value):
+        if cond.get("is_null") is True and value is not None:
+            return False
+        if cond.get("is_null") is False and value is None:
+            return False
+        if "min" in normalized or "max" in normalized:
+            number = _as_fraction(value)
+            if number is None:
+                return False
+            if "min" in normalized and (
+                    number < normalized["min"] or (
+                        cond.get("min_exclusive")
+                        and number == normalized["min"])):
+                return False
+            if "max" in normalized and (
+                    number > normalized["max"] or (
+                        cond.get("max_exclusive")
+                        and number == normalized["max"])):
+                return False
+        if "pattern" in cond and not (
+                isinstance(value, str)
+                and re.fullmatch(cond["pattern"], value)):
+            return False
+        return True
+
+    if cond.get("is_null") is True:
+        beside = [key for key in cond if key not in (
+            "is_null", "equals", "in", "not_in")]
+        if beside:
+            raise ValueError(
+                f"{where} states is_null beside {beside}; a "
+                "null has no range, pattern, or comparison "
+                "to hold")
+    if "equals" in cond:
+        value = cond["equals"]
+        if not value_can_hold(value):
+            raise ValueError(
+                f"{where} states equals {value!r} beside "
+                "conditions that value cannot hold")
+        if "in" in normalized and repr(value) not in {
+                repr(v) for v in normalized["in"]}:
+            raise ValueError(
+                f"{where} states equals {value!r} outside "
+                "its own in set")
+        if "not_in" in normalized and repr(value) in {
+                repr(v) for v in normalized["not_in"]}:
+            raise ValueError(
+                f"{where} states equals {value!r} inside "
+                "its own not_in set")
+    if "in" in normalized:
+        impossible = [v for v in normalized["in"]
+                      if not value_can_hold(v)]
+        if impossible:
+            raise ValueError(
+                f"{where} allows values its other conditions "
+                f"exclude: {impossible!r}")
+    return normalized
+
+
+def _validate_implication_rules(rules, allow_empty):
+    """Normalized rules, or ValueError."""
+    if not isinstance(allow_empty, bool):
+        raise ValueError(
+            f"allow_empty must be True or False, "
+            f"got {allow_empty!r}")
+    if isinstance(rules, dict):
+        rules = [rules]
+    if isinstance(rules, (str, bytes)) \
+            or not hasattr(rules, "__iter__"):
+        raise ValueError(
+            "rules must be a sequence of rule dicts, each "
+            "stating when and then conditions")
+    raw_rules = list(rules)
+    if not raw_rules:
+        raise ValueError(
+            "rules must state at least one rule; an empty "
+            "statement implies nothing")
+    normalized = []
+    seen_names = set()
+    seen_rules = set()
+    for index, raw in enumerate(raw_rules):
+        if not isinstance(raw, dict):
+            raise ValueError(
+                f"rule {index} must be a dict stating when "
+                f"and then, got {raw!r}")
+        unknown = sorted(set(raw) - _IMPLICATION_RULE_KEYS)
+        if unknown:
+            raise ValueError(
+                f"rule {index} states unknown keys {unknown}; "
+                f"stated keys are "
+                f"{sorted(_IMPLICATION_RULE_KEYS)}")
+        for side in ("when", "then"):
+            if side not in raw:
+                raise ValueError(
+                    f"rule {index} states no {side} side")
+            if not isinstance(raw[side], dict) or not raw[side]:
+                raise ValueError(
+                    f"rule {index} {side} side must be a "
+                    "non-empty dict of column to condition")
+        name = raw.get("name")
+        if name is not None:
+            if not isinstance(name, str) or not name:
+                raise ValueError(
+                    f"rule {index} name must be a non-empty "
+                    f"string, got {name!r}")
+            if name in seen_names:
+                raise ValueError(
+                    f"rule name {name!r} is stated twice")
+            seen_names.add(name)
+        sides = {}
+        for side in ("when", "then"):
+            conditions = {}
+            for column, cond in raw[side].items():
+                if not isinstance(column, str) or not column:
+                    raise ValueError(
+                        f"rule {index} {side} column names "
+                        f"must be non-empty strings, "
+                        f"got {column!r}")
+                conditions[column] = \
+                    _validate_implication_condition(
+                        column, cond, side)
+            sides[side] = conditions
+        if all(column in sides["when"]
+               and repr(sides["when"][column]) == repr(cond)
+               for column, cond in sides["then"].items()):
+            raise ValueError(
+                f"rule {index} then side only restates its "
+                "when side; it implies nothing and would pass "
+                "on every batch")
+        fingerprint = repr((sides["when"], sides["then"]))
+        if fingerprint in seen_rules:
+            raise ValueError(f"rule {index} is stated twice")
+        seen_rules.add(fingerprint)
+        normalized.append({"name": name, "when": sides["when"],
+                           "then": sides["then"]})
+    return normalized
+
+
+def _implication_columns(rules):
+    columns = set()
+    for rule in rules:
+        for side in ("when", "then"):
+            for column, cond in rule[side].items():
+                columns.add(column)
+                for key in _IMPLICATION_COLUMN_KEYS:
+                    if key in cond:
+                        columns.add(cond[key])
+    return sorted(columns)
+
+
+def _implication_condition_holds(row, column, cond):
+    value = row[column]
+    if "equals" in cond and repr(value) != repr(cond["equals"]):
+        return False
+    if "in" in cond and repr(value) not in {
+            repr(v) for v in cond["in"]}:
+        return False
+    if "not_in" in cond and repr(value) in {
+            repr(v) for v in cond["not_in"]}:
+        return False
+    if "is_null" in cond and (value is None) != cond["is_null"]:
+        return False
+    if "min" in cond or "max" in cond:
+        number = _as_fraction(value)
+        if number is None:
+            return False
+        if "min" in cond and (number < cond["min"] or (
+                cond.get("min_exclusive")
+                and number == cond["min"])):
+            return False
+        if "max" in cond and (number > cond["max"] or (
+                cond.get("max_exclusive")
+                and number == cond["max"])):
+            return False
+    if "pattern" in cond and not (
+            isinstance(value, str)
+            and re.fullmatch(cond["pattern"], value)):
+        return False
+    for key in _IMPLICATION_COLUMN_KEYS:
+        if key not in cond:
+            continue
+        other = row[cond[key]]
+        if key == "equals_column":
+            if repr(value) != repr(other):
+                return False
+            continue
+        if key == "not_equals_column":
+            if repr(value) == repr(other):
+                return False
+            continue
+        if value is None or other is None:
+            return False
+        left, left_problem = _ordering_value(value)
+        right, right_problem = _ordering_value(other)
+        if left_problem is not None or right_problem is not None:
+            return False
+        try:
+            holds = {
+                "gt_column": left > right,
+                "gte_column": left >= right,
+                "lt_column": left < right,
+                "lte_column": left <= right,
+            }[key]
+        except TypeError:
+            return False
+        if not holds:
+            return False
+    return True
+
+
+def _implication_stated(cond):
+    stated = {}
+    for key, value in cond.items():
+        if key in ("in", "not_in"):
+            stated[key] = [repr(v) for v in value]
+        elif key in ("min", "max"):
+            stated[key] = str(value)
+        elif key in _IMPLICATION_COLUMN_KEYS \
+                or key in ("is_null", "min_exclusive",
+                           "max_exclusive", "pattern"):
+            stated[key] = value
+        else:
+            stated[key] = repr(value)
+    return stated
+
+
+def _implication_scan(rows, rules):
+    """(per-rule stats, first malformed counterexample). Every
+    row is scanned even after a violation, so the counts in a
+    counterexample describe the whole batch, and a malformed
+    row anywhere is reported before any violation, matching
+    the other checkers: shape first, then values."""
+    columns = _implication_columns(rules)
+    stats = [{
+        "name": rule["name"],
+        "index": index,
+        "triggered": 0,
+        "satisfied": 0,
+        "violations": 0,
+        "first_violation": None,
+    } for index, rule in enumerate(rules)]
+    malformed = None
+    for i, row in enumerate(rows):
+        if not isinstance(row, dict):
+            if malformed is None:
+                malformed = {"reason": "row is not a dict",
+                             "row": i}
+            continue
+        missing = [col for col in columns if col not in row]
+        if missing:
+            if malformed is None:
+                malformed = {"reason": "missing column",
+                             "row": i, "column": missing[0]}
+            continue
+        for rule, entry in zip(rules, stats):
+            if not all(_implication_condition_holds(
+                    row, column, cond)
+                    for column, cond in rule["when"].items()):
+                continue
+            entry["triggered"] += 1
+            failed = []
+            for column, cond in rule["then"].items():
+                if _implication_condition_holds(row, column, cond):
+                    continue
+                failure = {
+                    "column": column,
+                    "value": repr(row[column]),
+                    "stated": _implication_stated(cond),
+                }
+                for key in _IMPLICATION_COLUMN_KEYS:
+                    if key in cond:
+                        failure["other_column"] = cond[key]
+                        failure["other_value"] = repr(
+                            row[cond[key]])
+                failed.append(failure)
+            if failed:
+                entry["violations"] += 1
+                if entry["first_violation"] is None:
+                    entry["first_violation"] = {
+                        "reason": "row triggers the rule but "
+                                  "breaks its then side (the "
+                                  "row contradicts itself)",
+                        "row": i,
+                        "rule": rule["name"],
+                        "rule_index": entry["index"],
+                        "when": {column: repr(row[column])
+                                 for column in rule["when"]},
+                        "failed": failed,
+                    }
+            else:
+                entry["satisfied"] += 1
+    return stats, malformed
+
+
+def _implication_stats(rows, stats):
+    return {
+        "rows": len(rows),
+        "rules": [{
+            "name": entry["name"],
+            "index": entry["index"],
+            "triggered": entry["triggered"],
+            "satisfied": entry["satisfied"],
+            "violations": entry["violations"],
+            "first_violation_row": (
+                None if entry["first_violation"] is None
+                else entry["first_violation"]["row"]),
+            "trigger_fraction": (
+                None if not rows else
+                Fraction(entry["triggered"], len(rows))),
+        } for entry in stats],
+    }
+
+
+def implication_stats(rows, rules):
+    """Exact implication arithmetic over rows of dicts, computed
+    without a verdict: per stated rule how many rows triggered
+    it, how many of those satisfied the then side, how many
+    violated it with the first violating row, and the exact
+    fraction of rows that triggered it, so a rule collecting
+    no triggers, and therefore carrying no evidence, is
+    visible before it is trusted. Raises ValueError for a bad
+    rule statement or malformed rows; use ``implication_ok``
+    when malformed rows should be a FAILED verdict instead."""
+    normalized = _validate_implication_rules(rules, False)
+    rows = list(rows)
+    stats, malformed = _implication_scan(rows, normalized)
+    if malformed is not None:
+        raise ValueError(
+            f"{malformed['reason']} at row {malformed['row']}")
+    return _implication_stats(rows, stats)
+
+
+def _implication_verdict(rows, rules, allow_empty):
+    """(ok, counterexample, stats). Shared by the predicate,
+    the direct checker, and the contract factory so all three
+    mean exactly the same thing by implied."""
+    rows = list(rows)
+    stats, malformed = _implication_scan(rows, rules)
+    if malformed is not None:
+        return False, malformed, None
+    summary = _implication_stats(rows, stats)
+    violations = sum(entry["violations"] for entry in stats)
+    evidence = {"rows": len(rows), "rules": len(rules),
+                "violations": violations}
+    if not rows and not allow_empty:
+        return False, {
+            "reason": "no rows: an empty batch carries no "
+                      "evidence that the implications hold "
+                      "(state allow_empty=True when an empty "
+                      "batch is legitimate)",
+            **evidence}, summary
+    first = None
+    for entry in stats:
+        candidate = entry["first_violation"]
+        if candidate is not None and (
+                first is None or candidate["row"] < first["row"]):
+            first = candidate
+    if first is not None:
+        rule_violations = stats[first["rule_index"]]["violations"]
+        return False, {**first,
+                       "rule_violations": rule_violations,
+                       **evidence}, summary
+    return True, None, summary
+
+
+def implication_ok(rows, rules, allow_empty=False):
+    """Predicate form: (True, None) when every row that
+    triggers a stated rule satisfies its then side, else
+    (False, counterexample) naming the first violating row,
+    the rule, the when values that triggered it, and each
+    then condition that failed, with the whole batch violation
+    count.
+
+    ``rules`` is a sequence of rule dicts, or one rule dict
+    stated directly. A rule states ``when`` and ``then``, each
+    a dict of column name to condition, and an optional
+    ``name``. Every when condition must hold for the rule to
+    trigger, and then every then condition must hold. A
+    condition states any of: ``equals`` (compared by repr, so
+    1, True, 1.0, and "1" are four different values), ``in``
+    and ``not_in`` value sets, ``is_null``, ``min`` and
+    ``max`` numeric bounds in exact rational arithmetic
+    (included unless ``min_exclusive`` or ``max_exclusive``
+    is stated; a bool, string, NaN, infinity, or null is not
+    a number and does not hold a bound), ``pattern`` (a
+    regular expression the whole string must match), and
+    column comparisons ``equals_column``,
+    ``not_equals_column``, ``gt_column``, ``gte_column``,
+    ``lt_column``, and ``lte_column`` naming another column
+    in the same row, so a refund no larger than the amount
+    paid is one stated condition. Ordered column comparisons
+    compare numbers exactly or dates and datetimes; a null,
+    bool, string, NaN, or mixed kinds do not hold them.
+
+    Delivered implies delivered_at present, a positive refund
+    implies a refunded status and a refund no larger than the
+    amount paid, a discount implies a coupon: combinations no
+    per-column domain can state. The converse is not checked,
+    since delivered_at present does not by itself make a row
+    delivered. A rule that never triggers passes, because a
+    batch may legitimately hold no such rows, but
+    ``implication_stats`` and the check report show
+    triggered=0 for it, since it carries no evidence. A rule
+    that contradicts itself, such as an equals outside its
+    own range, is_null beside a pattern, a repeated rule or
+    name, or a then side that only restates the when side,
+    raises ValueError instead of failing or passing every
+    batch vacuously. A missing referenced column fails
+    however the values look, and an empty batch fails as no
+    evidence unless ``allow_empty=True`` states otherwise."""
+    normalized = _validate_implication_rules(rules, allow_empty)
+    ok, counterexample, _ = _implication_verdict(
+        rows, normalized, allow_empty)
+    return ok, counterexample
+
+
+def implication_contract(rules, allow_empty=False,
+                         name="implication"):
+    """Contract for fn(rows, ...) -> rows, where every output
+    row must satisfy the stated cross-field implications: a
+    publish step whose delivered rows carry a delivery time,
+    whose refunds never exceed what was paid, whose discounts
+    name their coupon. The rule statement is snapshotted when
+    the contract is built, so later mutation cannot rewrite
+    it, and a self-contradicting statement raises ValueError
+    there instead of failing every check later. The input
+    batch must be dict rows carrying the referenced columns;
+    that precondition is what lets check() shrink a
+    counterexample without shrinking it into a malformed batch
+    that fails for the wrong reason. Implication alone
+    accepts an output that drops the violating rows, or
+    rewrites a status so the rule stops triggering, so pair
+    it with a conservation statement about the input when the
+    function is supposed to pass rows through; the worked
+    example does exactly that."""
+    normalized = _validate_implication_rules(rules, allow_empty)
+    rules_snapshot = copy.deepcopy(rules)
+    cols = _implication_columns(normalized)
+
+    def requires(rows, *rest):
+        if not isinstance(rows, list):
+            return False
+        return all(isinstance(row, dict)
+                   and all(col in row for col in cols)
+                   for row in rows)
+
+    def ensures(*args):
+        result = args[-1]
+        if not isinstance(result, list):
+            return False
+        ok, _, _ = _implication_verdict(
+            result,
+            _validate_implication_rules(rules_snapshot,
+                                        allow_empty),
+            allow_empty)
+        return ok
+
+    return Contract(requires=requires, ensures=ensures, name=name)
+
+
+def check_implication(rows, rules, allow_empty=False) -> Report:
+    """Exact implication check over rows you already have. The
+    notes carry the per-rule triggered, satisfied, and
+    violation counts, and name any rule that never triggered,
+    so a rule carrying no evidence on this batch is visible
+    instead of passing quietly. Verdict TESTED is exact over
+    these rows and silent about the next batch, same as the
+    other direct checkers."""
+    normalized = _validate_implication_rules(rules, allow_empty)
+    rows = list(rows)
+    ok, counterexample, summary = _implication_verdict(
+        rows, normalized, allow_empty)
+    report = _direct_report(
+        "check_implication", ok, counterexample, len(rows),
+        "exact over the rows given; only the stated direction "
+        "is checked (the converse is not implied), and future "
+        "rows are not covered")
+    if summary is not None:
+        per_rule = ", ".join(
+            f"{entry['name'] or entry['index']}: "
+            f"triggered={entry['triggered']} "
+            f"satisfied={entry['satisfied']} "
+            f"violations={entry['violations']}"
+            for entry in summary["rules"])
+        report.notes.append(
+            f"implication: rows={summary['rows']} {per_rule}")
+        untriggered = [
+            str(entry["name"] or entry["index"])
+            for entry in summary["rules"]
+            if entry["triggered"] == 0]
+        if untriggered and rows:
+            report.notes.append(
+                "rule(s) never triggered on this batch, so "
+                "they carry no evidence here: "
+                + ", ".join(untriggered))
     return report
