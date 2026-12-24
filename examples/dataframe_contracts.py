@@ -1,6 +1,7 @@
 """Dataframe contracts in use: splits, feature selection, joins,
 deduplication, aggregation, distribution drift, referential
-integrity, reconciliation, freshness, and value domains
+integrity, reconciliation, freshness, value domains, and
+ordering
 over plain dict rows,
 checked with holds.frames.
 
@@ -16,6 +17,7 @@ from holds import (aggregation_contract, contract,
                    foreign_key_contract, freshness_contract,
                    is_separated,
                    join_contract, leakage_free,
+                   ordering_contract,
                    reconciliation_contract,
                    separation_contract)
 
@@ -372,4 +374,64 @@ def publish_readings(rows: list):
     swapped pair of in-range columns passes, and the contract
     also requires the input rows back exactly, because domain
     alone would accept quietly dropping the bad rows."""
+    return [dict(row) for row in rows]
+
+
+# Shipment lifecycle times in minutes, with the chain stated
+# once. The ordering contract snapshots it, so the bound below
+# is against this statement even if the list is reused later.
+# A stage may be missing yet (one shipment is still in
+# transit), and no two neighbouring stages may sit more than
+# a week of minutes apart.
+SHIPMENT_CHAIN = [{
+    "columns": ["created_at", "paid_at", "shipped_at",
+                "delivered_at"],
+    "allow_null": True,
+    "max_gap": 10_080,
+}]
+SHIPMENTS = [
+    {"order_id": 1, "created_at": 0, "paid_at": 10,
+     "shipped_at": 200, "delivered_at": 1_500},
+    {"order_id": 2, "created_at": 30, "paid_at": 45,
+     "shipped_at": 300, "delivered_at": 1_800},
+    {"order_id": 3, "created_at": 60, "paid_at": 60,
+     "shipped_at": 400, "delivered_at": None},
+    {"order_id": 4, "created_at": 90, "paid_at": 120,
+     "shipped_at": 500, "delivered_at": 2_100},
+]
+
+_shipments = ordering_contract(SHIPMENT_CHAIN,
+                               name="publish_shipments")
+
+
+def _publish_shipments_ensures(rows, result):
+    # Ordering alone accepts a publish step that drops the
+    # rows whose stages run backwards, or sorts each row's
+    # stage times into order and destroys which stage was
+    # which, since the survivors are ordered either way.
+    # Conservation is the other half: exactly the input rows
+    # come out.
+    return result == rows and _shipments.ensures(rows, result)
+
+
+@contract(requires=_shipments.requires,
+          ensures=_publish_shipments_ensures,
+          name="publish_shipments")
+def publish_shipments(rows: list):
+    """Publish shipments whose lifecycle runs in order. Every
+    timestamp can sit inside its own domain while the row
+    still describes an impossible sequence: delivered before
+    shipped after a join picked up the wrong scan, paid
+    before created because one source wrote local time and
+    another wrote UTC, delivered a month after shipped
+    because a stale scan landed late. Durations computed
+    from such a row come out negative or absurd, and nothing
+    downstream says why. The contract states the chain, that
+    a stage may not have happened yet, and that neighbouring
+    stages sit at most a week apart, and fails naming the
+    first row and the two stages that part. Ordered is not
+    thereby right, since every timestamp can be shifted
+    together and stay ordered, and the contract also requires
+    the input rows back exactly, because ordering alone
+    would accept quietly dropping the impossible rows."""
     return [dict(row) for row in rows]

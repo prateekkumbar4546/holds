@@ -89,7 +89,7 @@ It is deliberately honest about limits:
 4. CSV field round trip: quoting then decoding is identity,
    including commas, quotes, and line breaks.
 
-`examples/dataframe_contracts.py` adds eleven dataframe shaped
+`examples/dataframe_contracts.py` adds twelve dataframe shaped
 components over plain dict rows: group split (no group on both
 sides), time split (train strictly before the cutoff), feature
 selection (no target, no forbidden columns, nothing dropped), a
@@ -102,20 +102,23 @@ orders published only when each one references a known
 customer, an order load that must reconcile per store
 against the source ledger, a store event feed published
 only while every expected store has reported within the
-stated hour, and sensor readings published only while every
-value sits in its stated domain.
+stated hour, sensor readings published only while every
+value sits in its stated domain, and shipments published
+only while their lifecycle stages run in order.
 
 ## Seeded-bug benchmark
 
-`benchmarks/seeded_bugs.py` runs twenty-seven plausible but wrong
+`benchmarks/seeded_bugs.py` runs thirty plausible but wrong
 implementations against the same contracts: rounding the wrong
 way, float money math, sorting away the median anchor, dropping a
 chunk boundary, a batch shifted by a unit change, order ids cast
 to strings so no order references a customer, a load that drops
 a store or converts cents to dollars, a feed that drops a store
 or stalls while still publishing, readings whose temperature
-switched units or whose status was renamed, and similar.
-Current result: 27 of 27 caught, each with a concrete
+switched units or whose status was renamed, shipments
+delivered before they shipped or paid before they were
+created, and similar.
+Current result: 30 of 30 caught, each with a concrete
 counterexample. Results in `benchmarks/results.json`.
 
 One honest note from building it: the first quantile contract
@@ -311,31 +314,65 @@ over plain dict rows, no dataframe library needed:
   can be swapped, and the report note says so. Domain alone
   also accepts dropping or clamping the violating rows; the
   worked example pairs it with row conservation.
+- Ordering: the columns of a stated chain come out in order
+  on every row, created before paid before shipped before
+  delivered, p10 before p50 before p90, start before end, so
+  a row describing an impossible sequence fails naming the
+  two stages that part while every timestamp stays plausible
+  on its own and every duration computed from the row would
+  come out negative or absurd. A chain is a sequence of
+  column names, or a dict stating strict (equal neighbours
+  fail), allow_null (a stage may not have happened yet, and
+  the stages around a null still compare, so delivered
+  before created fails even with shipped missing), and
+  max_gap (the largest gap allowed between neighbouring
+  stages, boundary included, in the units of the values: a
+  number for numeric columns, a timedelta for datetimes),
+  because an order lifecycle, a quantile triple, and a
+  booking interval do not mean the same thing by in order.
+  One chain may be stated directly. Values are numbers,
+  compared in exact rational arithmetic, or dates and
+  datetimes; a bool, string, NaN, or infinity fails with
+  the row named instead of being sorted as text, values of
+  mixed kinds fail as incomparable, and an empty batch
+  fails as no evidence unless allow_empty states otherwise.
+  A chain that contradicts itself, such as a repeated
+  column or strict beside a zero max_gap, raises instead of
+  failing every batch. Ordered is not thereby correct,
+  since every timestamp in a chain can be shifted together,
+  by a timezone error say, and stay ordered, and a null
+  stage passing says nothing about whether it should have
+  happened by now; the report note says so. Ordering alone
+  also accepts dropping the violating rows, or sorting each
+  row's stages into order; the worked example pairs it with
+  row conservation.
 
 Each invariant is a predicate (`is_separated`, `schema_holds`,
 `leakage_free`, `unique_keys`, `point_in_time_ok`,
 `join_cardinality`, `dedupe_ok`, `idempotent_ok`,
 `aggregation_ok`, `drift_ok`, `foreign_key_ok`,
-`reconciliation_ok`, `freshness_ok`, `domain_ok`), a contract
+`reconciliation_ok`, `freshness_ok`, `domain_ok`,
+`ordering_ok`), a contract
 factory for `check()`
 (`separation_contract`, `schema_contract`, `leakage_contract`,
 `unique_contract`, `point_in_time_contract`, `join_contract`,
 `dedupe_contract`, `idempotency_contract`,
 `aggregation_contract`, `drift_contract`,
 `foreign_key_contract`, `reconciliation_contract`,
-`freshness_contract`, `domain_contract`),
+`freshness_contract`, `domain_contract`,
+`ordering_contract`),
 and a direct checker for data you already have
 (`check_separation`, `check_schema`, `check_leakage`,
 `check_unique`, `check_point_in_time`, `check_join`,
 `check_dedupe`, `check_idempotent`, `check_aggregation`,
 `check_drift`, `check_foreign_key`, `check_reconciliation`,
-`check_freshness`, `check_domain`).
+`check_freshness`, `check_domain`, `check_ordering`).
 `drift_stats` gives the
 per-column PSI, bin
 shares, and quantile shifts without a verdict, the way
 `join_stats`, `aggregation_stats`, `foreign_key_stats`,
-`reconciliation_stats`, `freshness_stats`, and `domain_stats`
-give their arithmetic.
+`reconciliation_stats`, `freshness_stats`, `domain_stats`,
+and `ordering_stats` give their arithmetic.
 Direct checks return verdict TESTED with the row count: exact
 over these rows, silent about tomorrow's.
 
@@ -492,6 +529,26 @@ whole batch. `domain_stats` gives the per-column null counts
 and exact fractions, distinct counts, observed numeric extremes,
 and violation counts without a verdict.
 
+The ordering check, on shipments whose first delivery scan
+landed before the shipment left (real output, with
+`SHIPMENTS` holding four shipments in minutes and
+`SHIPMENT_CHAIN` stating created, paid, shipped, delivered
+with a week at most between neighbouring stages):
+
+```console
+>>> check_ordering(shipments_delivered_early,
+...                SHIPMENT_CHAIN).summary()
+"check_ordering: FAILED cases=4 counterexample={'reason': 'later column is before the earlier column (the row describes an impossible sequence)', 'row': 0, 'chain': ['created_at', 'paid_at', 'shipped_at', 'delivered_at'], 'earlier_column': 'shipped_at', 'later_column': 'delivered_at', 'earlier_value': '200', 'later_value': '100', 'gap': '-100', 'stated': {'strict': False, 'max_gap': '10080'}, 'chain_violations': 1, 'rows': 4, 'chains': 1, 'violations': 1}"
+>>> check_ordering(SHIPMENTS, SHIPMENT_CHAIN).summary()
+'check_ordering: TESTED cases=4'
+```
+
+Every timestamp in the first batch is a plausible minute
+count, and the row is still impossible. `ordering_stats`
+gives the comparisons, nulls, and smallest and largest
+stage gaps per chain without a verdict, so a gap
+approaching its stated bound is visible before it crosses.
+
 And the transformed-target check, on a feature that is the
 target doubled under a new name (real output):
 
@@ -573,7 +630,7 @@ If you use this software, please cite it:
 @software{holds2026,
   author = {Kumbar, Prateek Kumar},
   title = {holds: contracts for Python data code},
-  version = {0.12.0},
+  version = {0.13.0},
   year = {2026},
   url = {https://github.com/prateekkumbar4546/holds}
 }

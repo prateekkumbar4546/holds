@@ -58,6 +58,14 @@ when they slip:
   values: a percentage of 140, a status nobody defined, a
   temperature in the wrong unit. The schema passes and every
   number after it is wrong.
+- ordering: the columns of a stated chain come out in order
+  on every row, created before paid before shipped before
+  delivered, p10 before p50 before p90, start before end,
+  with strictness, null policy, and a largest allowed gap
+  stated per chain. Every column can sit inside its own
+  domain while the row as a whole describes an impossible
+  sequence, and that row is the one downstream durations and
+  labels are computed from.
 - deduplication and idempotency: a dedupe keeps exactly the
   stated occurrence of each key, in order, with its payload
   untouched, and no distinct row dropped or invented. A pipeline
@@ -80,6 +88,7 @@ import bisect
 import copy
 import math
 import re
+from datetime import date
 from decimal import Decimal
 from fractions import Fraction
 from typing import Optional, Sequence
@@ -3891,4 +3900,494 @@ def check_domain(rows, spec, allow_empty=False) -> Report:
             for col, entry in stats["columns"].items())
         report.notes.append(
             f"domain: rows={stats['rows']} {per_column}")
+    return report
+
+
+# --- ordering ---------------------------------------------------------
+# The failure a per-column check cannot see: every value sits in
+# its own domain, the schema is perfect, and the row still
+# describes an impossible sequence. Delivered before shipped, a
+# payment recorded before the order was created because one
+# source wrote local time and another wrote UTC, p90 below p50
+# after a repair step sorted the wrong pair, an interval whose
+# end precedes its start. Durations computed from such a row
+# come out negative, labels built on stage order come out
+# wrong, and nothing downstream says why. So the contract
+# states the chain itself: these columns, in this order, on
+# every row. Strictness, whether a stage may be missing yet,
+# and the largest gap allowed between neighbouring stages are
+# part of the statement, because an order lifecycle, a
+# quantile triple, and a booking interval do not mean the same
+# thing by in order. Ordered is not thereby correct, since
+# every timestamp in a chain can be shifted together and stay
+# ordered, and the report note says so.
+
+_ORDERING_CHAIN_KEYS = frozenset({
+    "columns", "strict", "allow_null", "max_gap",
+})
+
+
+def _validate_ordering_chains(chains, allow_empty):
+    """Normalized chains, or ValueError. A chain that
+    contradicts itself (one column, a repeated column, strict
+    beside a zero largest gap) is a mistake in the contract,
+    and it raises here instead of failing every batch."""
+    if not isinstance(allow_empty, bool):
+        raise ValueError(
+            f"allow_empty must be True or False, "
+            f"got {allow_empty!r}")
+    # Shorthands: one chain stated directly, as a sequence of
+    # column names or as one chain dict.
+    if isinstance(chains, dict):
+        chains = [chains]
+    elif isinstance(chains, (list, tuple)) and chains and all(
+            isinstance(col, str) for col in chains):
+        chains = [list(chains)]
+    if isinstance(chains, (str, bytes)) \
+            or not hasattr(chains, "__iter__"):
+        raise ValueError(
+            "chains must be a sequence of chains, each a "
+            "sequence of column names or a dict stating "
+            "columns and options")
+    raw_chains = list(chains)
+    if not raw_chains:
+        raise ValueError(
+            "chains must state at least one chain; an empty "
+            "statement orders nothing")
+    normalized = []
+    seen = set()
+    for raw in raw_chains:
+        options = {}
+        if isinstance(raw, dict):
+            unknown = sorted(set(raw) - _ORDERING_CHAIN_KEYS)
+            if unknown:
+                raise ValueError(
+                    f"ordering chain states unknown keys "
+                    f"{unknown}; stated keys are "
+                    f"{sorted(_ORDERING_CHAIN_KEYS)}")
+            if "columns" not in raw:
+                raise ValueError(
+                    "ordering chain dict must state its "
+                    "columns")
+            columns = raw["columns"]
+            options = {key: raw[key] for key in raw
+                       if key != "columns"}
+        else:
+            columns = raw
+        if isinstance(columns, (str, bytes, dict)) \
+                or not hasattr(columns, "__iter__"):
+            raise ValueError(
+                "chain columns must be a sequence of column "
+                f"names, got {columns!r}")
+        columns = list(columns)
+        if len(columns) < 2:
+            raise ValueError(
+                "an ordering chain needs at least two "
+                f"columns, got {columns!r}")
+        for col in columns:
+            if not isinstance(col, str) or not col:
+                raise ValueError(
+                    "chain column names must be non-empty "
+                    f"strings, got {col!r}")
+        if len(set(columns)) != len(columns):
+            raise ValueError(
+                f"chain columns must not repeat, got {columns!r}")
+        if tuple(columns) in seen:
+            raise ValueError(
+                f"chain {columns!r} is stated twice")
+        seen.add(tuple(columns))
+        for flag in ("strict", "allow_null"):
+            if flag in options and not isinstance(
+                    options[flag], bool):
+                raise ValueError(
+                    f"{flag} for chain {columns!r} must be "
+                    f"True or False, got {options[flag]!r}")
+        max_gap = options.get("max_gap")
+        if "max_gap" in options:
+            _validate_duration(
+                f"max_gap for chain {columns!r}", max_gap)
+            if options.get("strict"):
+                try:
+                    zero = max_gap == max_gap * 0
+                except TypeError:
+                    zero = False
+                if zero:
+                    raise ValueError(
+                        f"chain {columns!r} is strict beside a "
+                        "zero max_gap; no gap can be both "
+                        "positive and at most zero")
+        normalized.append({
+            "columns": columns,
+            "strict": bool(options.get("strict")),
+            "allow_null": bool(options.get("allow_null")),
+            "max_gap": max_gap,
+        })
+    return normalized
+
+
+def _ordering_value(value):
+    """(normalized value, problem). Numbers normalize to exact
+    Fractions and dates and datetimes stay as they are, so a
+    gap is exact arithmetic in the units of the values. A
+    bool, a string, NaN, and infinity are not orderable here:
+    a timestamp cast to text upstream is a bug to name, not a
+    value to sort lexicographically and bless."""
+    if isinstance(value, date):
+        return value, None
+    number = _as_fraction(value)
+    if number is not None:
+        return number, None
+    return None, ("value is not orderable here (a bool, string, "
+                  "NaN, or infinity in an ordered column is a "
+                  "bug, not a value to skip; parse text "
+                  "timestamps before stating the chain)")
+
+
+def _ordering_scan(rows, chains):
+    """(per-chain stats, first malformed counterexample).
+    Every row is scanned even after a violation, so the
+    counts in a counterexample describe the whole batch, and
+    a malformed row anywhere is reported before any ordering
+    violation, matching the other checkers: shape first, then
+    values."""
+    stats = [{
+        "columns": chain["columns"],
+        "comparisons": 0,
+        "nulls": 0,
+        "violations": 0,
+        "first_violation": None,
+        "smallest_gap": None,
+        "largest_gap": None,
+        "gaps_comparable": True,
+    } for chain in chains]
+    malformed = None
+    for i, row in enumerate(rows):
+        if not isinstance(row, dict):
+            if malformed is None:
+                malformed = {"reason": "row is not a dict",
+                             "row": i}
+            continue
+        for chain, entry in zip(chains, stats):
+            columns = chain["columns"]
+            missing = [col for col in columns if col not in row]
+            if missing:
+                if malformed is None:
+                    malformed = {"reason": "missing column",
+                                 "row": i,
+                                 "column": missing[0]}
+                continue
+
+            def violate(counterexample, entry=entry):
+                entry["violations"] += 1
+                if entry["first_violation"] is None:
+                    entry["first_violation"] = counterexample
+
+            previous = None  # (column, raw value, normalized)
+            for col in columns:
+                value = row[col]
+                if value is None:
+                    entry["nulls"] += 1
+                    if chain["allow_null"]:
+                        # A stage not reached yet. The stages
+                        # around it still compare, so delivered
+                        # before created fails even with shipped
+                        # missing; whether the missing stage
+                        # itself is a problem is a completeness
+                        # statement, not an ordering one.
+                        continue
+                    violate({
+                        "reason": "null value in an ordered "
+                                  "chain that allows none "
+                                  "(state allow_null=True for "
+                                  "a stage that may not have "
+                                  "happened yet)",
+                        "row": i, "chain": list(columns),
+                        "column": col, "value": repr(value)})
+                    previous = None
+                    continue
+                normalized, problem = _ordering_value(value)
+                if problem is not None:
+                    violate({
+                        "reason": problem,
+                        "row": i, "chain": list(columns),
+                        "column": col, "value": repr(value)})
+                    previous = None
+                    continue
+                if previous is not None:
+                    prev_col, prev_value, prev_normalized = previous
+                    entry["comparisons"] += 1
+                    try:
+                        gap = normalized - prev_normalized
+                    except TypeError:
+                        violate({
+                            "reason": "values in the chain "
+                                      "cannot be compared "
+                                      "(mixed kinds, such as a "
+                                      "number beside a "
+                                      "datetime, or aware beside "
+                                      "naive datetimes)",
+                            "row": i, "chain": list(columns),
+                            "earlier_column": prev_col,
+                            "later_column": col,
+                            "earlier_value": repr(prev_value),
+                            "later_value": repr(value)})
+                        previous = (col, value, normalized)
+                        continue
+                    if entry["gaps_comparable"]:
+                        try:
+                            if entry["smallest_gap"] is None or \
+                                    gap < entry["smallest_gap"]:
+                                entry["smallest_gap"] = gap
+                            if entry["largest_gap"] is None or \
+                                    gap > entry["largest_gap"]:
+                                entry["largest_gap"] = gap
+                        except TypeError:
+                            # Gaps of different kinds across rows
+                            # have no smallest or largest; say
+                            # so instead of picking one kind.
+                            entry["smallest_gap"] = None
+                            entry["largest_gap"] = None
+                            entry["gaps_comparable"] = False
+                    zero = gap == gap * 0
+                    stated = {"strict": chain["strict"]}
+                    if chain["max_gap"] is not None:
+                        stated["max_gap"] = repr(chain["max_gap"])
+                    base = {
+                        "row": i, "chain": list(columns),
+                        "earlier_column": prev_col,
+                        "later_column": col,
+                        "earlier_value": repr(prev_value),
+                        "later_value": repr(value),
+                        "gap": (str(gap)
+                                if isinstance(gap, Fraction)
+                                else repr(gap)),
+                        "stated": stated,
+                    }
+                    if gap < gap * 0:
+                        violate({
+                            "reason": "later column is before "
+                                      "the earlier column (the "
+                                      "row describes an "
+                                      "impossible sequence)",
+                            **base})
+                    elif chain["strict"] and zero:
+                        violate({
+                            "reason": "later column equals the "
+                                      "earlier column in a "
+                                      "strict chain",
+                            **base})
+                    elif chain["max_gap"] is not None:
+                        exceeds = _exceeds(gap, chain["max_gap"])
+                        if exceeds is None:
+                            violate({
+                                "reason": "gap cannot be "
+                                          "compared with the "
+                                          "stated max_gap "
+                                          "(state max_gap in "
+                                          "the units of the "
+                                          "values: a number for "
+                                          "numeric columns, a "
+                                          "timedelta for "
+                                          "datetimes)",
+                                **base})
+                        elif exceeds:
+                            violate({
+                                "reason": "gap is above the "
+                                          "stated max_gap (the "
+                                          "stages are further "
+                                          "apart than the "
+                                          "contract allows)",
+                                **base})
+                previous = (col, value, normalized)
+    return stats, malformed
+
+
+def _ordering_stats(rows, stats):
+    return {
+        "rows": len(rows),
+        "chains": [{
+            "columns": list(entry["columns"]),
+            "comparisons": entry["comparisons"],
+            "nulls": entry["nulls"],
+            "violations": entry["violations"],
+            "first_violation_row": (
+                None if entry["first_violation"] is None
+                else entry["first_violation"]["row"]),
+            "smallest_gap": entry["smallest_gap"],
+            "largest_gap": entry["largest_gap"],
+            "gaps_comparable": entry["gaps_comparable"],
+        } for entry in stats],
+    }
+
+
+def ordering_stats(rows, chains):
+    """Exact ordering arithmetic over rows of dicts, computed
+    without a verdict: per stated chain the comparisons made,
+    the nulls seen, the violation count with the first
+    violating row, and the smallest and largest gaps between
+    neighbouring stages (exact Fractions for numeric columns,
+    timedeltas for datetimes), so a gap approaching its stated
+    bound is visible before it crosses. When gaps of different
+    kinds appear across rows they have no smallest or largest,
+    both read None, and ``gaps_comparable`` is False. Raises
+    ValueError for a bad chain statement or malformed rows;
+    use ``ordering_ok`` when malformed rows should be a
+    FAILED verdict instead."""
+    normalized = _validate_ordering_chains(chains, False)
+    rows = list(rows)
+    stats, malformed = _ordering_scan(rows, normalized)
+    if malformed is not None:
+        raise ValueError(
+            f"{malformed['reason']} at row {malformed['row']}")
+    return _ordering_stats(rows, stats)
+
+
+def _ordering_verdict(rows, chains, allow_empty):
+    """(ok, counterexample, stats). Shared by the predicate,
+    the direct checker, and the contract factory so all three
+    mean exactly the same thing by ordered."""
+    rows = list(rows)
+    stats, malformed = _ordering_scan(rows, chains)
+    if malformed is not None:
+        return False, malformed, None
+    summary = _ordering_stats(rows, stats)
+    violations = sum(entry["violations"] for entry in stats)
+    evidence = {"rows": len(rows), "chains": len(chains),
+                "violations": violations}
+    if not rows and not allow_empty:
+        return False, {
+            "reason": "no rows: an empty batch carries no "
+                      "evidence that rows come out in order "
+                      "(state allow_empty=True when an empty "
+                      "batch is legitimate)",
+            **evidence}, summary
+    first = None
+    for entry in stats:
+        candidate = entry["first_violation"]
+        if candidate is not None and (
+                first is None or candidate["row"] < first["row"]):
+            first = candidate
+    if first is not None:
+        chain_violations = next(
+            entry["violations"] for entry in stats
+            if entry["columns"] == first["chain"])
+        return False, {**first,
+                       "chain_violations": chain_violations,
+                       **evidence}, summary
+    return True, None, summary
+
+
+def ordering_ok(rows, chains, allow_empty=False):
+    """Predicate form: (True, None) when every stated chain
+    comes out in order on every row, else (False,
+    counterexample) naming the first violating row, the chain,
+    and the two columns that part, with the whole batch
+    violation count.
+
+    ``chains`` is a sequence of chains. A chain is a sequence
+    of column names that must be nondecreasing on every row,
+    or a dict stating ``columns`` plus any of: ``strict``
+    (each stage strictly after the one before, so equal
+    neighbours fail), ``allow_null`` (a stage may be missing
+    yet; the stages around a null still compare, so delivered
+    before created fails even with shipped missing), and
+    ``max_gap`` (the largest gap allowed between neighbouring
+    stages, boundary included, in the units of the values: a
+    number for numeric columns, a timedelta for datetimes).
+    One chain may be stated directly, as a sequence of column
+    names or one dict. A chain that contradicts itself, such
+    as a repeated column or strict beside a zero max_gap,
+    raises ValueError instead of failing every batch.
+
+    Values are numbers (compared in exact rational
+    arithmetic, so a gap stated as 0.3 means the exact binary
+    value of 0.3) or dates and datetimes. A bool, string,
+    NaN, or infinity fails with the row named instead of
+    being skipped or sorted as text, values of mixed kinds
+    fail as incomparable, and a missing column fails however
+    the values look. An empty batch fails as no evidence
+    unless ``allow_empty=True`` states that empty is
+    legitimate here. Ordered is not thereby correct: every
+    timestamp in a chain can be shifted together, by a
+    timezone error say, and stay ordered, and a null stage
+    passing says nothing about whether that stage should
+    have happened by now."""
+    normalized = _validate_ordering_chains(chains, allow_empty)
+    ok, counterexample, _ = _ordering_verdict(
+        rows, normalized, allow_empty)
+    return ok, counterexample
+
+
+def ordering_contract(chains, allow_empty=False, name="ordering"):
+    """Contract for fn(rows, ...) -> rows, where every output
+    row must carry its stated chains in order: a publish step
+    whose lifecycle timestamps run created, paid, shipped,
+    delivered, whose quantile columns come out p10, p50, p90,
+    whose intervals end after they start. The chain statement
+    is snapshotted when the contract is built, so later
+    mutation cannot rewrite it, and a self-contradicting
+    statement raises ValueError there instead of failing
+    every check later. The input batch must be dict rows
+    carrying the stated columns; that precondition is what
+    lets check() shrink a counterexample without shrinking it
+    into a malformed batch that fails for the wrong reason.
+    Ordering alone accepts an output that drops the violating
+    rows, or sorts each row's stages into order and destroys
+    which stage was which, so pair it with a conservation
+    statement about the input when the function is supposed
+    to pass rows through; the worked example does exactly
+    that."""
+    normalized = _validate_ordering_chains(chains, allow_empty)
+    chains_snapshot = copy.deepcopy(chains)
+    cols = sorted({col for chain in normalized
+                   for col in chain["columns"]})
+
+    def requires(rows, *rest):
+        if not isinstance(rows, list):
+            return False
+        return all(isinstance(row, dict)
+                   and all(col in row for col in cols)
+                   for row in rows)
+
+    def ensures(*args):
+        result = args[-1]
+        if not isinstance(result, list):
+            return False
+        ok, _, _ = _ordering_verdict(
+            result,
+            _validate_ordering_chains(chains_snapshot,
+                                      allow_empty),
+            allow_empty)
+        return ok
+
+    return Contract(requires=requires, ensures=ensures, name=name)
+
+
+def check_ordering(rows, chains, allow_empty=False) -> Report:
+    """Exact ordering check over rows you already have. The
+    notes carry the per-chain comparison, null, and violation
+    counts, so a chain collecting null stages is visible
+    before it breaks. Verdict TESTED is exact over these rows
+    and silent about the next batch, same as the other direct
+    checkers."""
+    normalized = _validate_ordering_chains(chains, allow_empty)
+    rows = list(rows)
+    ok, counterexample, summary = _ordering_verdict(
+        rows, normalized, allow_empty)
+    report = _direct_report(
+        "check_ordering", ok, counterexample, len(rows),
+        "exact over the rows given; ordered is not thereby "
+        "correct (every timestamp in a chain can be shifted "
+        "together and stay ordered, and a null stage passing "
+        "says nothing about whether it should have happened "
+        "by now), and future rows are not covered")
+    if summary is not None:
+        per_chain = ", ".join(
+            f"{' <= '.join(entry['columns'])}: "
+            f"comparisons={entry['comparisons']} "
+            f"nulls={entry['nulls']} "
+            f"violations={entry['violations']}"
+            for entry in summary["chains"])
+        report.notes.append(
+            f"ordering: rows={summary['rows']} {per_chain}")
     return report

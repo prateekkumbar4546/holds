@@ -1,6 +1,6 @@
 {
-  "caught": 27,
-  "total": 27,
+  "caught": 30,
+  "total": 30,
   "variants": [
     {
       "variant": "cap rounds up",
@@ -553,6 +553,93 @@
         "rows": 4,
         "columns": 4,
         "violations": 0
+      }
+    },
+    {
+      "variant": "shipments delivered before shipped",
+      "detected": true,
+      "verdict": "FAILED",
+      "cases_run": 4,
+      "counterexample": {
+        "reason": "later column is before the earlier column (the row describes an impossible sequence)",
+        "row": 0,
+        "chain": [
+          "created_at",
+          "paid_at",
+          "shipped_at",
+          "delivered_at"
+        ],
+        "earlier_column": "shipped_at",
+        "later_column": "delivered_at",
+        "earlier_value": "1500",
+        "later_value": "200",
+        "gap": "-1300",
+        "stated": {
+          "strict": false,
+          "max_gap": "10080"
+        },
+        "chain_violations": 3,
+        "rows": 4,
+        "chains": 1,
+        "violations": 3
+      }
+    },
+    {
+      "variant": "shipments paid before created",
+      "detected": true,
+      "verdict": "FAILED",
+      "cases_run": 4,
+      "counterexample": {
+        "reason": "later column is before the earlier column (the row describes an impossible sequence)",
+        "row": 0,
+        "chain": [
+          "created_at",
+          "paid_at",
+          "shipped_at",
+          "delivered_at"
+        ],
+        "earlier_column": "created_at",
+        "later_column": "paid_at",
+        "earlier_value": "0",
+        "later_value": "-990",
+        "gap": "-990",
+        "stated": {
+          "strict": false,
+          "max_gap": "10080"
+        },
+        "chain_violations": 4,
+        "rows": 4,
+        "chains": 1,
+        "violations": 4
+      }
+    },
+    {
+      "variant": "shipments delivered a month late",
+      "detected": true,
+      "verdict": "FAILED",
+      "cases_run": 4,
+      "counterexample": {
+        "reason": "gap is above the stated max_gap (the stages are further apart than the contract allows)",
+        "row": 0,
+        "chain": [
+          "created_at",
+          "paid_at",
+          "shipped_at",
+          "delivered_at"
+        ],
+        "earlier_column": "shipped_at",
+        "later_column": "delivered_at",
+        "earlier_value": "200",
+        "later_value": "51500",
+        "gap": "51300",
+        "stated": {
+          "strict": false,
+          "max_gap": "10080"
+        },
+        "chain_violations": 3,
+        "rows": 4,
+        "chains": 1,
+        "violations": 3
       }
     }
   ]

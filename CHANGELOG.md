@@ -1,5 +1,60 @@
 # Changelog
 
+## 0.13.0
+
+- Ordering contracts in `holds.frames`: `ordering_ok`,
+  `ordering_contract`, and `check_ordering` verify that the
+  columns of a stated chain come out in order on every row,
+  created before paid before shipped before delivered, p10
+  before p50 before p90, start before end, so a row
+  describing an impossible sequence fails naming the two
+  stages that part while every timestamp stays plausible on
+  its own and every duration computed from the row would
+  come out negative or absurd. A chain is a sequence of
+  column names, or a dict stating `columns` plus any of
+  `strict` (equal neighbours fail), `allow_null` (a stage
+  may not have happened yet; the stages around a null still
+  compare, so delivered before created fails even with
+  shipped missing), and `max_gap` (the largest gap allowed
+  between neighbouring stages, boundary included, in the
+  units of the values: a number for numeric columns, a
+  timedelta for datetimes). One chain may be stated
+  directly, as a sequence of column names or one dict.
+  Values are numbers, compared in exact rational arithmetic
+  so a gap stated as 0.3 means the exact binary value of
+  0.3, or dates and datetimes. A bool, string, NaN, or
+  infinity fails with the row named instead of being sorted
+  as text, values of mixed kinds, such as aware beside
+  naive datetimes, fail as incomparable, a max_gap stated
+  in the wrong units fails naming the gap, and an empty
+  batch fails as no evidence unless `allow_empty=True`
+  states otherwise. A chain that contradicts itself, such
+  as a repeated column, a chain stated twice, or strict
+  beside a zero max_gap, raises ValueError instead of
+  failing every batch. `ordering_stats` reports per chain
+  the comparisons made, the nulls seen, the violation count
+  with the first violating row, and the smallest and
+  largest stage gaps (exact Fractions for numeric columns,
+  timedeltas for datetimes), without a verdict; gaps of
+  different kinds across rows have no smallest or largest
+  and say so. Ordered is not thereby correct, since every
+  timestamp in a chain can be shifted together and stay
+  ordered, and a null stage passing says nothing about
+  whether it should have happened by now; the report note
+  says so. `ordering_contract` snapshots the chain
+  statement when the contract is built, so later mutation
+  cannot rewrite it.
+- Worked example: shipments published only while their
+  lifecycle stages run in order in
+  `examples/dataframe_contracts.py`, paired with row
+  conservation because ordering alone accepts dropping the
+  violating rows, or sorting each row's stages into order.
+- Seeded-bug benchmark: three shipment faults added
+  (delivered before shipped, paid before created, delivered
+  a month late), 30 of 30 caught.
+- Tests: 279 total (26 new ordering tests), 4 SMT tests
+  skip when z3-solver is absent.
+
 ## 0.12.0
 
 - Value domain contracts in `holds.frames`: `domain_ok`,

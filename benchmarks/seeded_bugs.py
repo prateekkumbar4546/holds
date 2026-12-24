@@ -1,17 +1,19 @@
 """Seeded-bug benchmark: can contract checking catch plausible but
 wrong implementations?
 
-Twenty-seven buggy variants: twelve of the case-study components,
+Thirty buggy variants: twelve of the case-study components,
 each the kind of mistake a fast implementation makes (rounding
 the wrong way, sorting away the median anchor, dropping a chunk
 boundary row, and so on), three batch transforms that drift
 away from a reference batch while keeping a perfect schema,
 three order transforms that break referential integrity against
 the customer table, three load transforms that stop
-reconciling with the source ledger, and three feed transforms
-that stop being fresh as of the stated time, and three reading
+reconciling with the source ledger, three feed transforms
+that stop being fresh as of the stated time, three reading
 transforms that push values out of their stated domains while
-keeping a perfect schema. Each
+keeping a perfect schema, and three shipment transforms whose
+lifecycle stages run out of order while every timestamp stays
+plausible on its own. Each
 variant is checked against the same contract as the correct
 version. Detection means a concrete counterexample was found.
 
@@ -29,17 +31,21 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..",
 from holds import (Contract, check, check_domain,
                    check_drift,
                    check_foreign_key, check_freshness,
+                   check_ordering,
                    check_reconciliation, ints, lists_of_ints,
                    prove_bounded)
 from case_studies import cap_value_cents, repair_quantiles, chunk_rows
 from dataframe_contracts import (CUSTOMERS, EVENT_AS_OF,
                                  EVENTS, LEDGER_ORDERS, ORDERS,
                                  READING_SPEC, READINGS,
-                                 REFERENCE_MINUTES, load_orders,
+                                 REFERENCE_MINUTES,
+                                 SHIPMENT_CHAIN, SHIPMENTS,
+                                 load_orders,
                                  publish_events,
                                  publish_minutes,
                                  publish_orders,
-                                 publish_readings)
+                                 publish_readings,
+                                 publish_shipments)
 
 CAP = cap_value_cents.__contract__
 QUANT = repair_quantiles.__contract__
@@ -49,6 +55,7 @@ ORDERS_CONTRACT = publish_orders.__contract__
 LOAD_CONTRACT = load_orders.__contract__
 EVENTS_CONTRACT = publish_events.__contract__
 READINGS_CONTRACT = publish_readings.__contract__
+SHIPMENTS_CONTRACT = publish_shipments.__contract__
 
 
 def cap_rounds_up(equity, bps):
@@ -250,6 +257,44 @@ def domain_report(transform):
         transform([dict(row) for row in READINGS]), READING_SPEC)
 
 
+def shipments_delivered_before_shipped(rows):
+    # A join picks up the wrong scan: delivery lands before
+    # the shipment it belongs to left.
+    out = []
+    for row in rows:
+        row = dict(row)
+        if row["delivered_at"] is not None:
+            row["shipped_at"], row["delivered_at"] = (
+                row["delivered_at"], row["shipped_at"])
+        out.append(row)
+    return out
+
+
+def shipments_paid_before_created(rows):
+    # One source writes local time and another writes UTC, so
+    # payment lands hours before the order was created.
+    return [{**row, "paid_at": row["paid_at"] - 1_000}
+            for row in rows]
+
+
+def shipments_delivered_a_month_late(rows):
+    # A stale delivery scan lands late, a month after the
+    # shipment left, far past the stated week between stages.
+    return [{**row,
+             "delivered_at": (None if row["delivered_at"] is None
+                              else row["delivered_at"] + 50_000)}
+            for row in rows]
+
+
+def ordering_report(transform):
+    # Shipment faults are checked directly against the stated
+    # chain, so the counterexample names the row and the two
+    # stages that part instead of a shrunk input batch.
+    return check_ordering(
+        transform([dict(row) for row in SHIPMENTS]),
+        SHIPMENT_CHAIN)
+
+
 VARIANTS = [
     ("cap rounds up", cap_rounds_up, CAP,
      lambda: prove_bounded(cap_rounds_up,
@@ -346,6 +391,17 @@ VARIANTS = [
     ("readings battery blanked", readings_battery_blanked,
      READINGS_CONTRACT,
      lambda: domain_report(readings_battery_blanked)),
+    ("shipments delivered before shipped",
+     shipments_delivered_before_shipped, SHIPMENTS_CONTRACT,
+     lambda: ordering_report(
+         shipments_delivered_before_shipped)),
+    ("shipments paid before created",
+     shipments_paid_before_created, SHIPMENTS_CONTRACT,
+     lambda: ordering_report(shipments_paid_before_created)),
+    ("shipments delivered a month late",
+     shipments_delivered_a_month_late, SHIPMENTS_CONTRACT,
+     lambda: ordering_report(
+         shipments_delivered_a_month_late)),
 ]
 
 

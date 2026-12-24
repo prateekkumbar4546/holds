@@ -27,8 +27,9 @@ table and its parent, reconciliation between two
 independently produced tables, freshness of the latest
 row overall and per expected group as of a stated time, and
 value domains (allowed values, numeric ranges, string
-patterns, and null policy) per column,
-over plain dict rows.
+patterns, and null policy) per column, and ordering of
+stated column chains within each row (created, paid,
+shipped, delivered; p10, p50, p90), over plain dict rows.
 
 Standard library only. Runs on a laptop.
 """
@@ -75,11 +76,15 @@ from .frames import (
     domain_ok,
     domain_stats,
     check_freshness,
+    check_ordering,
     freshness_contract,
     freshness_ok,
     freshness_stats,
     idempotency_contract,
     idempotent_ok,
+    ordering_contract,
+    ordering_ok,
+    ordering_stats,
     join_cardinality,
     join_contract,
     join_stats,
@@ -97,7 +102,7 @@ from .frames import (
     separation_contract,
 )
 
-__version__ = "0.12.0"
+__version__ = "0.13.0"
 __all__ = [
     "Contract",
     "ContractViolation",
@@ -156,6 +161,10 @@ __all__ = [
     "domain_ok",
     "domain_contract",
     "check_domain",
+    "ordering_stats",
+    "ordering_ok",
+    "ordering_contract",
+    "check_ordering",
     "join_cardinality",
     "join_contract",
     "check_join",
