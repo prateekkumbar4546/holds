@@ -1,6 +1,6 @@
 {
-  "caught": 12,
-  "total": 12,
+  "caught": 15,
+  "total": 15,
   "variants": [
     {
       "variant": "cap rounds up",
@@ -125,6 +125,180 @@
         "args": "([[], [0]], 2)",
         "result": "[[[], [0]], [[0]]]",
         "original_args": "([[1], [9], [0], [7], [4], [8], [3], [3], [7]], 4)"
+      }
+    },
+    {
+      "variant": "minutes shifted by a unit change",
+      "detected": true,
+      "verdict": "FAILED",
+      "cases_run": 200,
+      "counterexample": {
+        "reason": "distribution drift: population stability index above the stated maximum",
+        "column": "minutes",
+        "reference_rows": 100,
+        "current_rows": 100,
+        "reference_median": "49.5",
+        "current_median": "79.5",
+        "quantile_shifts": {
+          "p10": "30.0",
+          "p25": "30.0",
+          "p50": "30.0",
+          "p75": "30.0",
+          "p90": "30.0"
+        },
+        "psi": "2.486142565446914",
+        "max_psi": "0.25",
+        "bin_edges": [
+          "9.9",
+          "19.8",
+          "29.7",
+          "39.6",
+          "49.5",
+          "59.4",
+          "69.3",
+          "79.2",
+          "89.1"
+        ],
+        "reference_bin_shares": [
+          "0.1",
+          "0.1",
+          "0.1",
+          "0.1",
+          "0.1",
+          "0.1",
+          "0.1",
+          "0.1",
+          "0.1",
+          "0.1"
+        ],
+        "current_bin_shares": [
+          "0.0",
+          "0.0",
+          "0.0",
+          "0.1",
+          "0.1",
+          "0.1",
+          "0.1",
+          "0.1",
+          "0.1",
+          "0.4"
+        ]
+      }
+    },
+    {
+      "variant": "minutes drops the slow half",
+      "detected": true,
+      "verdict": "FAILED",
+      "cases_run": 150,
+      "counterexample": {
+        "reason": "distribution drift: population stability index above the stated maximum",
+        "column": "minutes",
+        "reference_rows": 100,
+        "current_rows": 50,
+        "reference_median": "49.5",
+        "current_median": "24.5",
+        "quantile_shifts": {
+          "p10": "-5.0",
+          "p25": "-12.5",
+          "p50": "-25.0",
+          "p75": "-37.5",
+          "p90": "-45.0"
+        },
+        "psi": "3.7969973521315503",
+        "max_psi": "0.25",
+        "bin_edges": [
+          "9.9",
+          "19.8",
+          "29.7",
+          "39.6",
+          "49.5",
+          "59.4",
+          "69.3",
+          "79.2",
+          "89.1"
+        ],
+        "reference_bin_shares": [
+          "0.1",
+          "0.1",
+          "0.1",
+          "0.1",
+          "0.1",
+          "0.1",
+          "0.1",
+          "0.1",
+          "0.1",
+          "0.1"
+        ],
+        "current_bin_shares": [
+          "0.2",
+          "0.2",
+          "0.2",
+          "0.2",
+          "0.2",
+          "0.0",
+          "0.0",
+          "0.0",
+          "0.0",
+          "0.0"
+        ]
+      }
+    },
+    {
+      "variant": "minutes replaced by the median",
+      "detected": true,
+      "verdict": "FAILED",
+      "cases_run": 200,
+      "counterexample": {
+        "reason": "distribution drift: population stability index above the stated maximum",
+        "column": "minutes",
+        "reference_rows": 100,
+        "current_rows": 100,
+        "reference_median": "49.5",
+        "current_median": "50.0",
+        "quantile_shifts": {
+          "p10": "40.1",
+          "p25": "25.25",
+          "p50": "0.5",
+          "p75": "-24.25",
+          "p90": "-39.1"
+        },
+        "psi": "8.283089355027483",
+        "max_psi": "0.25",
+        "bin_edges": [
+          "9.9",
+          "19.8",
+          "29.7",
+          "39.6",
+          "49.5",
+          "59.4",
+          "69.3",
+          "79.2",
+          "89.1"
+        ],
+        "reference_bin_shares": [
+          "0.1",
+          "0.1",
+          "0.1",
+          "0.1",
+          "0.1",
+          "0.1",
+          "0.1",
+          "0.1",
+          "0.1",
+          "0.1"
+        ],
+        "current_bin_shares": [
+          "0.0",
+          "0.0",
+          "0.0",
+          "0.0",
+          "0.0",
+          "1.0",
+          "0.0",
+          "0.0",
+          "0.0",
+          "0.0"
+        ]
       }
     }
   ]

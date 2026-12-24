@@ -1,10 +1,12 @@
 """Seeded-bug benchmark: can contract checking catch plausible but
 wrong implementations?
 
-Twelve buggy variants of the case-study components, each the kind of
-mistake a fast implementation makes: rounding the wrong way, sorting
-away the median anchor, dropping a chunk boundary row, and so on.
-Each variant is checked against the same contract as the correct
+Fifteen buggy variants: twelve of the case-study components, each
+the kind of mistake a fast implementation makes (rounding the
+wrong way, sorting away the median anchor, dropping a chunk
+boundary row, and so on), plus three batch transforms that drift
+away from a reference batch while keeping a perfect schema. Each
+variant is checked against the same contract as the correct
 version. Detection means a concrete counterexample was found.
 
 Run: PYTHONPATH=src:examples python3 benchmarks/seeded_bugs.py
@@ -18,12 +20,15 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..",
                                 "examples"))
 
-from holds import Contract, check, ints, lists_of_ints, prove_bounded
+from holds import (Contract, check, check_drift, ints,
+                   lists_of_ints, prove_bounded)
 from case_studies import cap_value_cents, repair_quantiles, chunk_rows
+from dataframe_contracts import REFERENCE_MINUTES, publish_minutes
 
 CAP = cap_value_cents.__contract__
 QUANT = repair_quantiles.__contract__
 CHUNK = chunk_rows.__contract__
+MINUTES = publish_minutes.__contract__
 
 
 def cap_rounds_up(equity, bps):
@@ -86,6 +91,33 @@ def chunk_duplicates_boundary(rows, chunk):
     return parts
 
 
+
+def minutes_shifted(rows):
+    # A unit change upstream: every value moves, schema intact.
+    return [{"minutes": row["minutes"] + 30} for row in rows]
+
+
+def minutes_drops_slow_half(rows):
+    # A filter quietly removes the slow tail of the batch.
+    return sorted(rows, key=lambda row: row["minutes"])[:len(rows) // 2]
+
+
+def minutes_replaced_by_median(rows):
+    # A broken imputation fills the column with one value.
+    return [{"minutes": 50} for _ in rows]
+
+
+def drift_report(transform):
+    # Drift faults are checked directly against the reference
+    # batch, so the counterexample names the column and the PSI
+    # instead of a shrunk input batch.
+    return check_drift(REFERENCE_MINUTES,
+                       transform([dict(row)
+                                  for row in REFERENCE_MINUTES]),
+                       "minutes", max_psi=0.25,
+                       max_normalized_quantile_shift=1.0)
+
+
 VARIANTS = [
     ("cap rounds up", cap_rounds_up, CAP,
      lambda: prove_bounded(cap_rounds_up,
@@ -139,6 +171,13 @@ VARIANTS = [
                                  for _ in range(rng.randint(0, 9))],
                     ints(1, 4)],
                    cases=500, seed=3, contract=CHUNK)),
+    ("minutes shifted by a unit change", minutes_shifted, MINUTES,
+     lambda: drift_report(minutes_shifted)),
+    ("minutes drops the slow half", minutes_drops_slow_half,
+     MINUTES, lambda: drift_report(minutes_drops_slow_half)),
+    ("minutes replaced by the median",
+     minutes_replaced_by_median, MINUTES,
+     lambda: drift_report(minutes_replaced_by_median)),
 ]
 
 

@@ -1,6 +1,6 @@
 """Dataframe contracts in use: splits, feature selection, joins,
-deduplication, and aggregation over plain dict rows, checked
-with holds.frames.
+deduplication, aggregation, and distribution drift over plain
+dict rows, checked with holds.frames.
 
 The split functions are ordinary code. The contract next to each
 one is the part a reviewer reads: no id, group, or time leakage
@@ -9,8 +9,9 @@ across the split, and no target among the features.
 import zlib
 
 from holds import (aggregation_contract, contract,
-                   dedupe_contract, is_separated, join_contract,
-                   leakage_free, separation_contract)
+                   dedupe_contract, drift_contract, is_separated,
+                   join_contract, leakage_free,
+                   separation_contract)
 
 
 def _group_bucket(group) -> int:
@@ -148,3 +149,26 @@ def aggregate_store_day(rows: list):
         entry["total_cents"] += row["amount_cents"]
         entry["orders"] += 1
     return list(grouped.values())
+
+
+# A reference batch of delivery minutes, stated once. The drift
+# contract snapshots it, so the bound below is against these
+# rows even if this list is reused later.
+REFERENCE_MINUTES = [{"minutes": value} for value in range(100)]
+
+_minutes = drift_contract(
+    REFERENCE_MINUTES, "minutes", max_psi=0.25,
+    max_normalized_quantile_shift=1.0, name="publish_minutes")
+
+
+@contract(requires=_minutes.requires, ensures=_minutes.ensures,
+          name="publish_minutes")
+def publish_minutes(rows: list):
+    """Publish the minutes column of a scored batch. The schema
+    can stay perfect while the distribution walks away: a unit
+    change upstream, a filter dropping the slow tail. The
+    contract states how far this batch may sit from the
+    reference batch, in PSI and in quantile shift, and fails
+    with the column and the evidence when it moves further.
+    The thresholds are the contract, not a significance test."""
+    return [{"minutes": row["minutes"]} for row in rows]

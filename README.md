@@ -89,23 +89,24 @@ It is deliberately honest about limits:
 4. CSV field round trip: quoting then decoding is identity,
    including commas, quotes, and line breaks.
 
-`examples/dataframe_contracts.py` adds six dataframe shaped
+`examples/dataframe_contracts.py` adds seven dataframe shaped
 components over plain dict rows: group split (no group on both
 sides), time split (train strictly before the cutoff), feature
 selection (no target, no forbidden columns, nothing dropped), a
 many-to-one customer join that fails at the join, not in the
 totals, when the customer table grows a duplicate id, event
-deduplication that keeps the first copy of each event, and daily
-store totals whose sums conserve exactly.
+deduplication that keeps the first copy of each event, daily
+store totals whose sums conserve exactly, and a minutes column
+published under a drift bound against a reference batch.
 
 ## Seeded-bug benchmark
 
-`benchmarks/seeded_bugs.py` runs twelve plausible but wrong
+`benchmarks/seeded_bugs.py` runs fifteen plausible but wrong
 implementations against the same contracts: rounding the wrong
 way, float money math, sorting away the median anchor, dropping a
-chunk boundary, and similar. Current result: 12 of 12 caught, each
-with a concrete counterexample. Results in
-`benchmarks/results.json`.
+chunk boundary, a batch shifted by a unit change, and similar.
+Current result: 15 of 15 caught, each with a concrete
+counterexample. Results in `benchmarks/results.json`.
 
 One honest note from building it: the first quantile contract
 (ordered, nonnegative, median anchored) missed a tail-swapping
@@ -171,19 +172,39 @@ over plain dict rows, no dataframe library needed:
   is how a total stops conserving. Float outputs get a stated
   relative tolerance (default 1e-9) because a mean like 5/3 has
   no exact float form; int outputs must be exact.
+- Distribution drift: a current batch stays within a stated
+  distance of a reference batch, column by column. Population
+  stability index over reference quantile bins catches mass
+  moving between bins; an optional bound on the largest p10 to
+  p90 quantile shift, normalized by the reference spread,
+  catches movement inside a bin that PSI cannot see, such as
+  the top decile moving far away while its bin share stays
+  put. The threshold is part of the contract, stated by
+  whoever writes it: PSI above the stated maximum is a failed
+  contract, not a significance test, and no p-value is
+  computed or implied. Batches below 20 rows by default fail
+  as insufficient evidence instead of passing quietly. A
+  constant reference column has no bins and no PSI; if the
+  current batch moves off that constant, the failure names
+  the constant and the fraction of rows that moved. The check
+  is univariate, so joint drift across columns is not seen,
+  and the report note says so.
 
 Each invariant is a predicate (`is_separated`, `schema_holds`,
 `leakage_free`, `unique_keys`, `point_in_time_ok`,
 `join_cardinality`, `dedupe_ok`, `idempotent_ok`,
-`aggregation_ok`), a contract factory for `check()`
+`aggregation_ok`, `drift_ok`), a contract factory for `check()`
 (`separation_contract`, `schema_contract`, `leakage_contract`,
 `unique_contract`, `point_in_time_contract`, `join_contract`,
 `dedupe_contract`, `idempotency_contract`,
-`aggregation_contract`),
+`aggregation_contract`, `drift_contract`),
 and a direct checker for data you already have
 (`check_separation`, `check_schema`, `check_leakage`,
 `check_unique`, `check_point_in_time`, `check_join`,
-`check_dedupe`, `check_idempotent`, `check_aggregation`).
+`check_dedupe`, `check_idempotent`, `check_aggregation`,
+`check_drift`). `drift_stats` gives the per-column PSI, bin
+shares, and quantile shifts without a verdict, the way
+`join_stats` and `aggregation_stats` give their arithmetic.
 Direct checks return verdict TESTED with the row count: exact
 over these rows, silent about tomorrow's.
 
@@ -233,6 +254,27 @@ filtered out before grouping (real output):
 ...                    "orders": (None, "count")}).summary()
 "check_aggregation: FAILED cases=3 counterexample={'reason': 'group dropped by aggregation', 'group': {'store': \"'b\"'}, 'input_rows_in_group': 1}"
 ```
+
+The drift check, on a minutes column shifted by a unit change
+upstream while the schema stayed perfect (real output, with
+`reference` holding minutes 0 to 99 and `current` the same
+batch shifted by 30):
+
+```console
+>>> check_drift(reference, current, "minutes").counterexample["psi"]
+'2.486142565446914'
+>>> check_drift(reference, reference, "minutes").summary()
+'check_drift: TESTED cases=200'
+```
+
+The stated maximum PSI is 0.25 by default, so the shifted
+batch fails with the column, both medians, the quantile
+shifts, and the bin shares named. A batch whose top decile
+moved to 1000 instead passes PSI at exactly 0.0, because the
+top bin share never changed; stating
+`max_normalized_quantile_shift=1.0` catches it at a normalized
+p90 shift of 1.84. Both behaviors are pinned by tests, because
+a drift check should state what it cannot see.
 
 And the transformed-target check, on a feature that is the
 target doubled under a new name (real output):
@@ -315,7 +357,7 @@ If you use this software, please cite it:
 @software{holds2026,
   author = {Kumbar, Prateek Kumar},
   title = {holds: contracts for Python data code},
-  version = {0.7.0},
+  version = {0.8.0},
   year = {2026},
   url = {https://github.com/prateekkumbar4546/holds}
 }

@@ -1,5 +1,41 @@
 # Changelog
 
+## 0.8.0
+
+- Distribution drift contracts in `holds.frames`: `drift_ok`,
+  `drift_contract`, and `check_drift` verify that a current
+  batch stays within a stated distance of a reference batch,
+  column by column, so a unit change upstream or a filter
+  dropping the slow tail fails with the column and the
+  evidence named while the schema still passes. Distance is
+  population stability index over reference quantile bins
+  (10 by default, fewer effective bins when reference values
+  repeat), with an optional bound on the largest p10 to p90
+  quantile shift normalized by the reference spread, which
+  catches movement inside a bin that PSI cannot see.
+  `drift_stats` reports the per-column PSI, bin edges and
+  shares, and quantile shifts without a verdict. The
+  threshold is part of the contract, stated by whoever writes
+  it: PSI above the stated maximum (0.25 by default) is a
+  failed contract, not a significance test, and no p-value is
+  computed. Batches below `min_rows` (20 by default) fail as
+  insufficient evidence instead of passing quietly. A
+  constant reference column has no PSI; if the current batch
+  moves off that constant, the failure names the constant
+  and the fraction of rows that moved. A None, NaN, bool, or
+  string value fails with the side, row, and column named
+  instead of being skipped. The check is univariate; joint
+  drift across columns is not seen, and the report note says
+  so. `drift_contract` snapshots the reference batch when
+  the contract is built, so later mutation cannot rewrite it.
+- Worked example: a minutes column published under a drift
+  bound in `examples/dataframe_contracts.py`.
+- Seeded-bug benchmark: three drift faults added (batch
+  shifted by a unit change, slow half dropped, column
+  replaced by its median), 15 of 15 caught.
+- Tests: 146 total (25 new drift tests), 4 SMT tests skip
+  when z3-solver is absent.
+
 ## 0.7.0
 
 - Aggregation conservation contracts in `holds.frames`:

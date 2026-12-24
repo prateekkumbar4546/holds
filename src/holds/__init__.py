@@ -20,9 +20,9 @@ says which one you got, every time.
 Dataframe shaped data gets its own contracts in holds.frames:
 train/test separation with no shared id, group, or time overlap,
 schema, target leakage, point-in-time correctness, join
-cardinality with exact output row prediction, and deduplication
-and idempotency, and aggregation conservation, over plain
-dict rows.
+cardinality with exact output row prediction, deduplication
+and idempotency, aggregation conservation, and distribution
+drift against a reference batch, over plain dict rows.
 
 Standard library only. Runs on a laptop.
 """
@@ -43,6 +43,7 @@ from .frames import (
     aggregation_ok,
     aggregation_stats,
     check_aggregation,
+    check_drift,
     check_dedupe,
     check_idempotent,
     check_join,
@@ -52,6 +53,9 @@ from .frames import (
     dedupe_contract,
     dedupe_ok,
     dedupe_stats,
+    drift_contract,
+    drift_ok,
+    drift_stats,
     idempotency_contract,
     idempotent_ok,
     join_cardinality,
@@ -71,7 +75,7 @@ from .frames import (
     separation_contract,
 )
 
-__version__ = "0.7.0"
+__version__ = "0.8.0"
 __all__ = [
     "Contract",
     "ContractViolation",
@@ -110,6 +114,10 @@ __all__ = [
     "aggregation_ok",
     "aggregation_contract",
     "check_aggregation",
+    "drift_stats",
+    "drift_ok",
+    "drift_contract",
+    "check_drift",
     "join_cardinality",
     "join_contract",
     "check_join",

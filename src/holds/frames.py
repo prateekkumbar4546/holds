@@ -20,6 +20,12 @@ when they slip:
   recomputes exactly from the input rows. A dropped group, an
   invented group, or a total that does not conserve fails with
   the group named.
+- distribution drift: a current batch stays within a stated
+  distance of a reference batch, column by column, measured by
+  population stability index over reference quantile bins and by
+  quantile shifts. The threshold is part of the contract, stated
+  by whoever writes it; the arithmetic over the two batches
+  given is exact, and no significance claim is made.
 - point in time: every feature was observed no later than the
   row's event time, less any stated lag, and no earlier than a
   stated maximum age. A feature built from tomorrow's data
@@ -47,6 +53,7 @@ these rows says nothing about rows that arrive tomorrow.
 """
 from __future__ import annotations
 
+import bisect
 import copy
 import math
 from decimal import Decimal
@@ -1509,4 +1516,433 @@ def check_aggregation(rows, grouped, group_cols, measures,
         f"predicted_output_rows="
         f"{stats['predicted_output_rows']} "
         f"totals={stats['totals']}")
+    return report
+
+
+# --- distribution drift ----------------------------------------------
+# A model does not break only when code changes. The batch it
+# scores drifts: a unit changes upstream, a filter starts dropping
+# the slow tail, a new store mix shifts every feature, and the
+# schema still passes because the columns and types are fine.
+# These checks compare a current batch against a reference batch,
+# column by column, with two stated measures. Population stability
+# index (PSI) over bins cut at the reference quantiles catches
+# mass moving between bins. Quantile shifts (p10 to p90) catch
+# movement inside a bin that PSI cannot see, such as the top
+# decile moving far away while its bin share stays put.
+#
+# Honesty rules, stated plainly: the threshold is part of the
+# contract and belongs to whoever writes it. PSI above a stated
+# maximum is a failed contract, not a significance test, and no
+# p-value is computed or implied. The check is univariate: two
+# columns can keep their own distributions while their joint
+# distribution changes, and this check will not see it. Batches
+# below min_rows fail as insufficient evidence instead of passing
+# quietly, because PSI over a handful of rows is noise wearing a
+# number. A constant reference column has no bins and no PSI; if
+# the current batch moves off that constant, the failure names
+# the constant and the fraction of rows that moved.
+#
+# Values must be finite numbers, as in aggregation: a None, NaN,
+# bool, or string fails with the side, row, and column named
+# rather than being skipped, because a silently skipped value
+# changes the distribution being measured. Quantiles and bin
+# shares are exact rational arithmetic; only the logarithm in
+# PSI is floating point. An empty bin share is replaced by
+# 0.0001 in the PSI sum so the logarithm is defined; the shares
+# reported in drift_stats are the true shares, unsmoothed.
+
+_PSI_EPSILON = 0.0001
+_DRIFT_QUANTILES = (("p10", Fraction(1, 10)),
+                    ("p25", Fraction(1, 4)),
+                    ("p50", Fraction(1, 2)),
+                    ("p75", Fraction(3, 4)),
+                    ("p90", Fraction(9, 10)))
+
+
+def _validate_drift_args(columns, max_psi,
+                         max_normalized_quantile_shift, bins,
+                         min_rows):
+    if isinstance(columns, str):
+        cols = [columns]
+    else:
+        cols = list(columns)
+    if not cols or not all(isinstance(c, str) and c for c in cols):
+        raise ValueError("columns must be a column name or a "
+                         "non-empty sequence of column names")
+    if len(set(cols)) != len(cols):
+        raise ValueError("columns must not repeat a column")
+    for name, bound in (("max_psi", max_psi),
+                        ("max_normalized_quantile_shift",
+                         max_normalized_quantile_shift)):
+        if bound is None and name != "max_psi":
+            continue
+        if isinstance(bound, bool) \
+                or _as_fraction(bound) is None or bound < 0:
+            raise ValueError(f"{name} must be a finite number "
+                             ">= 0")
+    if isinstance(bins, bool) or not isinstance(bins, int) \
+            or not 2 <= bins <= 100:
+        raise ValueError("bins must be an int between 2 and 100")
+    if isinstance(min_rows, bool) or not isinstance(min_rows, int) \
+            or min_rows < 1:
+        raise ValueError("min_rows must be an int >= 1")
+    return cols
+
+
+def _drift_values(rows, cols, side):
+    """(values, counterexample): values maps each column to its
+    list of exact Fractions, in row order."""
+    values = {col: [] for col in cols}
+    for i, row in enumerate(rows):
+        if not isinstance(row, dict):
+            return None, {"reason": f"{side} row is not a dict",
+                          "row": i}
+        for col in cols:
+            if col not in row:
+                return None, {"reason": f"{side} row missing "
+                                        "column",
+                              "row": i, "column": col}
+            value = _as_fraction(row[col])
+            if value is None:
+                return None, {
+                    "reason": f"{side} value is not a finite "
+                              "number (None, NaN, bool, and "
+                              "strings are not skipped)",
+                    "row": i, "column": col,
+                    "value": repr(row[col])}
+            values[col].append(value)
+    return values, None
+
+
+def _quantile(sorted_values, q):
+    """Exact linear-interpolation quantile of sorted Fractions."""
+    if len(sorted_values) == 1:
+        return sorted_values[0]
+    position = q * (len(sorted_values) - 1)
+    lower = position.numerator // position.denominator
+    fraction = position - lower
+    if fraction == 0:
+        return sorted_values[lower]
+    return (sorted_values[lower]
+            + fraction * (sorted_values[lower + 1]
+                          - sorted_values[lower]))
+
+
+def _column_drift(reference_values, current_values, bins):
+    reference = sorted(reference_values)
+    current = sorted(current_values)
+    reference_quantiles = {
+        name: _quantile(reference, q)
+        for name, q in _DRIFT_QUANTILES}
+    current_quantiles = {
+        name: _quantile(current, q) for name, q in _DRIFT_QUANTILES}
+    shifts = {name: current_quantiles[name]
+              - reference_quantiles[name]
+              for name, _ in _DRIFT_QUANTILES}
+    worst = max(shifts, key=lambda name: abs(shifts[name]))
+    scale = (reference_quantiles["p75"]
+             - reference_quantiles["p25"])
+    if scale == 0:
+        scale = (reference_quantiles["p90"]
+                 - reference_quantiles["p10"])
+    if scale == 0:
+        scale = reference[-1] - reference[0]
+    normalized = (None if scale == 0
+                  else abs(shifts[worst]) / scale)
+
+    constant = reference[0] == reference[-1]
+    different = sum(1 for value in current
+                    if value != reference[0])
+    edges = []
+    for i in range(1, bins):
+        edge = _quantile(reference, Fraction(i, bins))
+        if not edges or edge > edges[-1]:
+            edges.append(edge)
+    if constant:
+        edges = []
+
+    def shares(values):
+        counts = [0] * (len(edges) + 1)
+        for value in values:
+            counts[bisect.bisect_right(edges, value)] += 1
+        return [Fraction(count, len(values)) for count in counts]
+
+    reference_shares = shares(reference)
+    current_shares = shares(current)
+    if constant and different:
+        psi = None
+    else:
+        psi = 0.0
+        for reference_share, current_share in zip(
+                reference_shares, current_shares):
+            expected = max(float(reference_share), _PSI_EPSILON)
+            actual = max(float(current_share), _PSI_EPSILON)
+            psi += (actual - expected) * math.log(actual / expected)
+    return {
+        "reference_rows": len(reference),
+        "current_rows": len(current),
+        "psi": psi,
+        "effective_bins": len(edges) + 1,
+        "bin_edges": [float(edge) for edge in edges],
+        "reference_bin_shares": [float(share)
+                                 for share in reference_shares],
+        "current_bin_shares": [float(share)
+                               for share in current_shares],
+        "reference_quantiles": {
+            name: float(value)
+            for name, value in reference_quantiles.items()},
+        "current_quantiles": {
+            name: float(value)
+            for name, value in current_quantiles.items()},
+        "quantile_shifts": {name: float(value)
+                            for name, value in shifts.items()},
+        "max_abs_quantile_shift": float(abs(shifts[worst])),
+        "max_quantile_shift_at": worst,
+        "max_normalized_quantile_shift": (
+            None if normalized is None else float(normalized)),
+        "constant_reference": constant,
+        "reference_constant": (
+            float(reference[0]) if constant else None),
+        "current_different_fraction": (
+            float(Fraction(different, len(current)))
+            if constant else None),
+        "_normalized_exact": normalized,
+    }
+
+
+def drift_stats(reference, current, columns, bins=10):
+    """Exact drift arithmetic over two batches of dict rows,
+    computed without a verdict: per stated column, the population
+    stability index over ``bins`` reference-quantile bins (fewer
+    effective bins when reference values repeat), the bin edges
+    and true bin shares on both sides, p10 to p90 quantiles and
+    their shifts, and the largest quantile shift normalized by
+    the reference interquartile range (falling back to the p90
+    to p10 range, then the full range, when the interquartile
+    range is zero). PSI is None for a constant reference column
+    that the current batch moved off, because a single value has
+    no bins; the constant and the fraction of current rows that
+    differ are reported instead. Raises ValueError for bad
+    arguments or malformed rows; use ``drift_ok`` when malformed
+    rows should be a FAILED verdict instead of an exception."""
+    cols = _validate_drift_args(columns, 0.0, None, bins, 1)
+    reference, current = list(reference), list(current)
+    if not reference or not current:
+        raise ValueError("reference and current must both be "
+                         "non-empty")
+    stats = {}
+    extracted = {}
+    for rows, side in ((reference, "reference"),
+                       (current, "current")):
+        values, bad = _drift_values(rows, cols, side)
+        if bad:
+            raise ValueError(f"{bad['reason']} at row {bad['row']}")
+        extracted[side] = values
+    for col in cols:
+        column = _column_drift(extracted["reference"][col],
+                               extracted["current"][col], bins)
+        del column["_normalized_exact"]
+        stats[col] = column
+    return {
+        "columns": cols,
+        "reference_rows": len(reference),
+        "current_rows": len(current),
+        "bins": bins,
+        "per_column": stats,
+    }
+
+
+def _drift_verdict(reference, current, columns, max_psi,
+                   max_normalized_quantile_shift, bins, min_rows):
+    """(ok, counterexample, stats). Shared by the predicate, the
+    direct checker, and the contract factory so all three mean
+    exactly the same thing by drift within bounds."""
+    cols = _validate_drift_args(columns, max_psi,
+                                max_normalized_quantile_shift,
+                                bins, min_rows)
+    reference, current = list(reference), list(current)
+    extracted = {}
+    for rows, side in ((reference, "reference"),
+                       (current, "current")):
+        values, bad = _drift_values(rows, cols, side)
+        if bad:
+            return False, bad, None
+        extracted[side] = values
+    if len(reference) < min_rows or len(current) < min_rows:
+        return False, {
+            "reason": "insufficient rows to measure drift "
+                      "(below min_rows); a small batch passing "
+                      "would be noise, not evidence",
+            "reference_rows": len(reference),
+            "current_rows": len(current),
+            "min_rows": min_rows}, None
+    stats = drift_stats(reference, current, cols, bins)
+    for col in cols:
+        column = _column_drift(extracted["reference"][col],
+                               extracted["current"][col], bins)
+        evidence = {
+            "column": col,
+            "reference_rows": len(reference),
+            "current_rows": len(current),
+            "reference_median":
+                repr(column["reference_quantiles"]["p50"]),
+            "current_median":
+                repr(column["current_quantiles"]["p50"]),
+            "quantile_shifts": {
+                name: repr(value)
+                for name, value in column["quantile_shifts"].items()},
+        }
+        if column["constant_reference"] \
+                and column["current_different_fraction"]:
+            return False, {
+                "reason": "constant reference column shifted in "
+                          "the current batch (PSI is undefined "
+                          "for a single reference value)",
+                **evidence,
+                "reference_constant":
+                    repr(column["reference_constant"]),
+                "current_different_fraction":
+                    repr(column["current_different_fraction"]),
+            }, stats
+        if column["psi"] > max_psi:
+            return False, {
+                "reason": "distribution drift: population "
+                          "stability index above the stated "
+                          "maximum",
+                **evidence,
+                "psi": repr(column["psi"]),
+                "max_psi": repr(max_psi),
+                "bin_edges": [repr(edge)
+                              for edge in column["bin_edges"]],
+                "reference_bin_shares": [
+                    repr(share) for share
+                    in column["reference_bin_shares"]],
+                "current_bin_shares": [
+                    repr(share) for share
+                    in column["current_bin_shares"]],
+            }, stats
+        if max_normalized_quantile_shift is not None:
+            normalized = column["_normalized_exact"]
+            if normalized is None:
+                over = column["max_abs_quantile_shift"] > 0
+            else:
+                over = normalized > _as_fraction(
+                    max_normalized_quantile_shift)
+            if over:
+                return False, {
+                    "reason": "distribution drift: quantile "
+                              "shift above the stated maximum "
+                              "(normalized by the reference "
+                              "spread)",
+                    **evidence,
+                    "psi": repr(column["psi"]),
+                    "max_quantile_shift_at":
+                        column["max_quantile_shift_at"],
+                    "max_abs_quantile_shift":
+                        repr(column["max_abs_quantile_shift"]),
+                    "max_normalized_quantile_shift": repr(
+                        column["max_normalized_quantile_shift"]),
+                    "stated_max_normalized_quantile_shift":
+                        repr(max_normalized_quantile_shift),
+                }, stats
+    return True, None, stats
+
+
+def drift_ok(reference, current, columns, max_psi=0.25,
+             max_normalized_quantile_shift=None, bins=10,
+             min_rows=20):
+    """Predicate form: (True, None) when every stated column of
+    ``current`` stays within the stated distance of ``reference``,
+    else (False, counterexample) naming the first column that
+    moved and the evidence. Distance is population stability
+    index over ``bins`` reference-quantile bins, at most
+    ``max_psi``; a value exactly at the maximum passes. With
+    ``max_normalized_quantile_shift`` stated, the largest p10 to
+    p90 quantile shift, divided by the reference interquartile
+    range, must also stay within it, which catches movement
+    inside a bin that PSI cannot see. Both batches need at least
+    ``min_rows`` rows or the verdict is insufficient evidence,
+    never a quiet pass. The thresholds are the contract: whoever
+    writes them owns what counts as too much drift for their
+    data, and no significance claim is made either way."""
+    ok, counterexample, _ = _drift_verdict(
+        reference, current, columns, max_psi,
+        max_normalized_quantile_shift, bins, min_rows)
+    return ok, counterexample
+
+
+def drift_contract(reference, columns, max_psi=0.25,
+                   max_normalized_quantile_shift=None, bins=10,
+                   min_rows=20, name="drift"):
+    """Contract for fn(rows, ...) -> current rows, where the
+    output batch must stay within the stated drift bounds of the
+    captured ``reference`` batch. The reference is snapshotted
+    when the contract is built, so later mutation of the
+    caller's rows cannot rewrite the contract, and a malformed
+    or too-small reference raises ValueError here instead of
+    failing every check later. The input batch must carry the
+    stated columns with finite numeric values and at least
+    ``min_rows`` rows; that precondition is what lets check()
+    shrink a counterexample without shrinking it into an empty
+    batch that fails for the wrong reason."""
+    cols = _validate_drift_args(columns, max_psi,
+                                max_normalized_quantile_shift,
+                                bins, min_rows)
+    snapshot = copy.deepcopy(list(reference))
+    _, bad = _drift_values(snapshot, cols, "reference")
+    if bad:
+        raise ValueError(f"reference: {bad['reason']} at row "
+                         f"{bad['row']}")
+    if len(snapshot) < min_rows:
+        raise ValueError(f"reference has {len(snapshot)} rows, "
+                         f"below min_rows={min_rows}")
+
+    def requires(rows, *rest):
+        if not isinstance(rows, list) or len(rows) < min_rows:
+            return False
+        _, bad = _drift_values(rows, cols, "current")
+        return bad is None
+
+    def ensures(*args):
+        result = args[-1]
+        if not isinstance(result, list):
+            return False
+        ok, _, _ = _drift_verdict(
+            snapshot, result, cols, max_psi,
+            max_normalized_quantile_shift, bins, min_rows)
+        return ok
+
+    return Contract(requires=requires, ensures=ensures, name=name)
+
+
+def check_drift(reference, current, columns, max_psi=0.25,
+                max_normalized_quantile_shift=None, bins=10,
+                min_rows=20) -> Report:
+    """Exact drift check over two batches you already have. The
+    notes carry the PSI of every stated column, so a column
+    approaching its bound is visible before it crosses. Verdict
+    TESTED is exact over these two batches and silent about the
+    next one, same as the other direct checkers."""
+    reference, current = list(reference), list(current)
+    ok, counterexample, stats = _drift_verdict(
+        reference, current, columns, max_psi,
+        max_normalized_quantile_shift, bins, min_rows)
+    report = _direct_report(
+        "check_drift", ok, counterexample,
+        len(reference) + len(current),
+        "exact over the two batches given, univariate per stated "
+        "column; the threshold is the stated contract bound, "
+        "not a significance test, joint drift across columns "
+        "and future batches are not covered")
+    if stats is not None:
+        summary = ", ".join(
+            f"{col} psi={column['psi']}"
+            if column["psi"] is not None
+            else f"{col} psi=undefined (constant reference)"
+            for col, column in stats["per_column"].items())
+        report.notes.append(
+            f"drift on {stats['columns']}: "
+            f"reference_rows={stats['reference_rows']} "
+            f"current_rows={stats['current_rows']} {summary}")
     return report
