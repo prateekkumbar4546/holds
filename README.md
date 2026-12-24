@@ -1,4 +1,4 @@
-# holds
+# holds: contracts for Python data code
 
 Contracts for Python data code. Prove within bounds, or get the
 counterexample.
