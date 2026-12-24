@@ -7,7 +7,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..",
                                 "examples"))
 
 from holds import (Contract, ContractViolation, Verdict, check,
-                   contract, ints, prove_bounded)
+                   contract, floats, ints, prove_bounded)
 from case_studies import (cap_value_cents, chunk_rows,
                           csv_round_trip, repair_quantiles)
 
@@ -139,6 +139,28 @@ class TestReport(unittest.TestCase):
         data = json.loads(report.to_json())
         self.assertEqual(data["verdict"], "PROVED_BOUNDED")
         self.assertIn("domain_size", data)
+
+
+class TestFloatsRange(unittest.TestCase):
+    # Seeded random draws: seed 0, 2000 cases per range.
+    SEED = 0
+    CASES = 2000
+
+    def _draws(self, lo, hi):
+        import random
+        gen = floats(lo, hi)
+        rng = random.Random(self.SEED)
+        return [gen(rng) for _ in range(self.CASES)]
+
+    def test_range_excluding_zero_stays_in_range(self):
+        vals = self._draws(5.0, 10.0)
+        self.assertTrue(all(5.0 <= v <= 10.0 for v in vals),
+                        min(vals))
+
+    def test_range_including_zero_stays_in_range(self):
+        vals = self._draws(-3.0, 4.0)
+        self.assertTrue(all(-3.0 <= v <= 4.0 for v in vals))
+        self.assertIn(0.0, vals)
 
 
 if __name__ == "__main__":
