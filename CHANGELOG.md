@@ -1,5 +1,65 @@
 # Changelog
 
+## 0.15.0
+
+- Interval contracts in `holds.frames`: `interval_ok`,
+  `interval_contract`, and `check_interval` verify that no
+  two intervals in the same group overlap and coverage never
+  breaks by more than a stated largest gap, so a
+  double-booked room, two current rows in a slowly changing
+  dimension, or two prices in force on one day fails naming
+  the group and the two rows while every interval ends after
+  it starts and passes ordering on its own. Intervals are
+  half-open by default, so one ending exactly where the next
+  starts is coverage handed over, not an overlap, and an
+  interval must end after it starts; `end_inclusive=True`
+  states closed intervals that may be a single point and
+  must not share an endpoint. `group_cols` names whose
+  intervals must not overlap, as one column or a composite;
+  with none stated the whole table is one group. Group
+  values compare by repr, so 1, True, 1.0, and "1" are four
+  different groups, a None group is a group like any other,
+  and a NaN group value fails. `max_gap` states the largest
+  break in coverage allowed between successive intervals,
+  boundary included, measured from the furthest end reached
+  so a short interval nested in a long one cannot hide an
+  overlap with the long one or inflate the gap after it;
+  zero states continuous coverage, and the bound is in the
+  units of the values, a number or a timedelta.
+  `allow_open_end=True` lets a null end mean still in force,
+  the current row, and any successor in the group then
+  overlaps it. Rows may arrive in any order. Values are
+  numbers in exact rational arithmetic or dates and
+  datetimes; a null start, bool, string, NaN, or infinity
+  fails with the row named instead of being skipped, mixed
+  kinds fail as incomparable, a missing column fails
+  however the values look, and an empty batch fails as no
+  evidence unless `allow_empty=True` states otherwise. A
+  statement that contradicts itself, such as one column as
+  both ends, a group column that is also an end, or closed
+  ends beside a zero max_gap, raises ValueError instead of
+  failing every batch. `interval_stats` reports the group,
+  interval, comparison, overlap, gap violation, and
+  open-ended counts with the first violating row and the
+  smallest and largest coverage gaps, without a verdict.
+  Non-overlapping is not thereby correct, since every
+  interval in a group can be shifted together and stay
+  disjoint and coverage beginning or ending when it should
+  is not stated; the report note says so.
+  `interval_contract` snapshots the statement when the
+  contract is built, so later mutation cannot rewrite it.
+- Worked example: price periods published only while each
+  product claims each day at most once with no day unpriced
+  in `examples/dataframe_contracts.py`, paired with row
+  conservation because non-overlap alone accepts dropping
+  the overlapping periods, or closing the current price
+  early to make room.
+- Seeded-bug benchmark: three price faults added (period
+  not closed, coverage gap, successor after an open end),
+  36 of 36 caught.
+- Tests: 330 total (26 new interval tests), 4 SMT tests
+  skip when z3-solver is absent.
+
 ## 0.14.0
 
 - Cross-field implication contracts in `holds.frames`:

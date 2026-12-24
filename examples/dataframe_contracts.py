@@ -1,7 +1,8 @@
 """Dataframe contracts in use: splits, feature selection, joins,
 deduplication, aggregation, distribution drift, referential
 integrity, reconciliation, freshness, value domains,
-ordering, and cross-field implication over plain dict rows,
+ordering, cross-field implication, and intervals over
+plain dict rows,
 checked with holds.frames.
 
 The split functions are ordinary code. The contract next to each
@@ -14,7 +15,8 @@ from holds import (aggregation_contract, contract,
                    dedupe_contract, domain_contract,
                    drift_contract,
                    foreign_key_contract, freshness_contract,
-                   implication_contract, is_separated,
+                   implication_contract, interval_contract,
+                   is_separated,
                    join_contract, leakage_free,
                    ordering_contract,
                    reconciliation_contract,
@@ -511,4 +513,58 @@ def publish_checkouts(rows: list):
     also requires the input rows back exactly, because
     implication alone would accept quietly dropping the
     impossible rows."""
+    return [dict(row) for row in rows]
+
+
+# Price periods per product, in days. Coverage is continuous
+# (max_gap=0: each period starts where the one before ends) and
+# the current price of each product is open-ended. Two prices in
+# force on one day, or a day with no price at all, are the two
+# ways this table breaks a join against orders.
+PRICES = [
+    {"product": "a", "price_cents": 1_000,
+     "valid_from": 0, "valid_to": 100},
+    {"product": "a", "price_cents": 1_100,
+     "valid_from": 100, "valid_to": 200},
+    {"product": "a", "price_cents": 1_200,
+     "valid_from": 200, "valid_to": None},
+    {"product": "b", "price_cents": 2_000,
+     "valid_from": 0, "valid_to": 50},
+    {"product": "b", "price_cents": 2_100,
+     "valid_from": 50, "valid_to": None},
+]
+
+_prices = interval_contract("valid_from", "valid_to",
+                            group_cols="product", max_gap=0,
+                            allow_open_end=True,
+                            name="publish_prices")
+
+
+def _publish_prices_ensures(rows, result):
+    # Non-overlap alone accepts a publish step that drops the
+    # overlapping periods, or closes the current price early to
+    # make room for a successor, since the survivors are
+    # disjoint either way. Conservation is the other half:
+    # exactly the input rows come out.
+    return result == rows and _prices.ensures(rows, result)
+
+
+@contract(requires=_prices.requires,
+          ensures=_publish_prices_ensures,
+          name="publish_prices")
+def publish_prices(rows: list):
+    """Publish price periods that claim each day at most once
+    per product, with no day left unpriced. Every period can
+    end after it starts while two periods overlap, after a
+    price change was applied without closing the period before
+    it, and an orders join then doubles those days or picks a
+    price arbitrarily. A period starting late leaves a gap
+    whose orders join to nothing and vanish from revenue. The
+    contract states the group, continuous coverage, and the
+    open-ended current price, and fails naming the product
+    and the two rows that part. Disjoint is not thereby right,
+    since every period can shift together and stay disjoint,
+    and the contract also requires the input rows back
+    exactly, because non-overlap alone would accept quietly
+    dropping the overlapping periods."""
     return [dict(row) for row in rows]

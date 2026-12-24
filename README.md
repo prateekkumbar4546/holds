@@ -89,7 +89,7 @@ It is deliberately honest about limits:
 4. CSV field round trip: quoting then decoding is identity,
    including commas, quotes, and line breaks.
 
-`examples/dataframe_contracts.py` adds thirteen dataframe shaped
+`examples/dataframe_contracts.py` adds fourteen dataframe shaped
 components over plain dict rows: group split (no group on both
 sides), time split (train strictly before the cutoff), feature
 selection (no target, no forbidden columns, nothing dropped), a
@@ -106,11 +106,12 @@ stated hour, sensor readings published only while every
 value sits in its stated domain, shipments published
 only while their lifecycle stages run in order, and
 checkouts published only while their fields agree with
-each other.
+each other, and price periods published only while each
+product claims each day at most once with no day unpriced.
 
 ## Seeded-bug benchmark
 
-`benchmarks/seeded_bugs.py` runs thirty-three plausible but wrong
+`benchmarks/seeded_bugs.py` runs thirty-six plausible but wrong
 implementations against the same contracts: rounding the wrong
 way, float money math, sorting away the median anchor, dropping a
 chunk boundary, a batch shifted by a unit change, order ids cast
@@ -120,8 +121,9 @@ or stalls while still publishing, readings whose temperature
 switched units or whose status was renamed, shipments
 delivered before they shipped or paid before they were
 created, checkouts delivered with no delivery time or
-refunded more than was paid, and similar.
-Current result: 33 of 33 caught, each with a concrete
+refunded more than was paid, price periods left overlapping
+or leaving a coverage gap, and similar.
+Current result: 36 of 36 caught, each with a concrete
 counterexample. Results in `benchmarks/results.json`.
 
 One honest note from building it: the first quantile contract
@@ -375,13 +377,46 @@ over plain dict rows, no dataframe library needed:
   violating rows, or rewriting a status so the rule stops
   triggering; the worked example pairs it with row
   conservation.
+- Intervals: no two intervals in the same group overlap, and
+  coverage never breaks by more than a stated largest gap, so
+  a double-booked room, two current rows in a slowly changing
+  dimension, or two prices in force on one day fails naming
+  the group and the two rows, while every interval ends after
+  it starts and passes ordering on its own. Intervals are
+  half-open by default, so one ending exactly where the next
+  starts is coverage handed over, not an overlap;
+  end_inclusive states closed intervals that may be a single
+  point and must not share an endpoint. max_gap states the
+  largest break in coverage allowed, boundary included,
+  measured from the furthest end reached, so a short interval
+  nested in a long one cannot hide an overlap with the long
+  one or inflate the gap after it; zero states continuous
+  coverage. allow_open_end lets a null end mean still in
+  force, and any successor in the group then overlaps it.
+  Rows may arrive in any order. Group values compare by
+  repr, so 1, True, 1.0, and "1" are four different groups, a
+  None group is a group like any other, and a NaN group
+  fails. Values are numbers in exact rational arithmetic or
+  dates and datetimes; a null start, bool, string, NaN, or
+  infinity fails with the row named, mixed kinds fail as
+  incomparable, and an empty batch fails as no evidence
+  unless allow_empty states otherwise. A statement that
+  contradicts itself, such as closed ends beside a zero
+  max_gap, raises instead of failing every batch.
+  Non-overlapping is not thereby correct, since every
+  interval in a group can be shifted together and stay
+  disjoint, and coverage beginning or ending when it should
+  is not stated; the report note says so. Non-overlap alone
+  also accepts dropping the overlapping rows, or closing an
+  open end early to make room; the worked example pairs it
+  with row conservation.
 
 Each invariant is a predicate (`is_separated`, `schema_holds`,
 `leakage_free`, `unique_keys`, `point_in_time_ok`,
 `join_cardinality`, `dedupe_ok`, `idempotent_ok`,
 `aggregation_ok`, `drift_ok`, `foreign_key_ok`,
 `reconciliation_ok`, `freshness_ok`, `domain_ok`,
-`ordering_ok`, `implication_ok`), a contract
+`ordering_ok`, `implication_ok`, `interval_ok`), a contract
 factory for `check()`
 (`separation_contract`, `schema_contract`, `leakage_contract`,
 `unique_contract`, `point_in_time_contract`, `join_contract`,
@@ -389,20 +424,22 @@ factory for `check()`
 `aggregation_contract`, `drift_contract`,
 `foreign_key_contract`, `reconciliation_contract`,
 `freshness_contract`, `domain_contract`,
-`ordering_contract`, `implication_contract`),
+`ordering_contract`, `implication_contract`,
+`interval_contract`),
 and a direct checker for data you already have
 (`check_separation`, `check_schema`, `check_leakage`,
 `check_unique`, `check_point_in_time`, `check_join`,
 `check_dedupe`, `check_idempotent`, `check_aggregation`,
 `check_drift`, `check_foreign_key`, `check_reconciliation`,
 `check_freshness`, `check_domain`, `check_ordering`,
-`check_implication`).
+`check_implication`, `check_interval`).
 `drift_stats` gives the
 per-column PSI, bin
 shares, and quantile shifts without a verdict, the way
 `join_stats`, `aggregation_stats`, `foreign_key_stats`,
 `reconciliation_stats`, `freshness_stats`, `domain_stats`,
-`ordering_stats`, and `implication_stats` give their
+`ordering_stats`, `implication_stats`, and
+`interval_stats` give their
 arithmetic.
 Direct checks return verdict TESTED with the row count: exact
 over these rows, silent about tomorrow's.
@@ -603,6 +640,31 @@ rule without a verdict, so a rule that never triggered on a
 batch, and therefore carries no evidence, is visible
 instead of passing quietly.
 
+The interval check, on price periods where a price change was
+applied without closing the period before it (real output,
+with `PRICES` holding five periods for two products, coverage
+stated continuous and the current price of each product
+open-ended):
+
+```console
+>>> check_interval(prices_not_closed, "valid_from",
+...                "valid_to", group_cols="product",
+...                max_gap=0,
+...                allow_open_end=True).summary()
+"check_interval: FAILED cases=5 counterexample={'reason': 'intervals in the same group overlap (the same time is claimed twice, so a join against this table fans out or picks one row arbitrarily)', 'row': 1, 'other_row': 0, 'group': {'product': \"'a\"'}, 'start_column': 'valid_from', 'end_column': 'valid_to', 'start': '100', 'end': '200', 'other_start': '0', 'other_end': '150', 'stated': {'end_inclusive': False, 'allow_open_end': True, 'max_gap': '0'}, 'gap': '-50', 'rows': 5, 'groups': 2, 'intervals': 5, 'violations': 1}"
+>>> check_interval(PRICES, "valid_from", "valid_to",
+...                group_cols="product", max_gap=0,
+...                allow_open_end=True).summary()
+'check_interval: TESTED cases=5'
+```
+
+Both periods are well formed on their own; together they
+price the same days twice, and an orders join doubles them.
+`interval_stats` gives the group, comparison, overlap, and
+open-ended counts and the smallest and largest coverage gaps
+without a verdict, so a gap approaching its stated bound is
+visible before it crosses.
+
 And the transformed-target check, on a feature that is the
 target doubled under a new name (real output):
 
@@ -684,7 +746,7 @@ If you use this software, please cite it:
 @software{holds2026,
   author = {Kumbar, Prateek Kumar},
   title = {holds: contracts for Python data code},
-  version = {0.14.0},
+  version = {0.15.0},
   year = {2026},
   url = {https://github.com/prateekkumbar4546/holds}
 }

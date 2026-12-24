@@ -1,6 +1,6 @@
 {
-  "caught": 33,
-  "total": 33,
+  "caught": 36,
+  "total": 36,
   "variants": [
     {
       "variant": "cap rounds up",
@@ -725,6 +725,95 @@
         "rule_violations": 1,
         "rows": 4,
         "rules": 4,
+        "violations": 1
+      }
+    },
+    {
+      "variant": "prices period not closed",
+      "detected": true,
+      "verdict": "FAILED",
+      "cases_run": 5,
+      "counterexample": {
+        "reason": "intervals in the same group overlap (the same time is claimed twice, so a join against this table fans out or picks one row arbitrarily)",
+        "row": 1,
+        "other_row": 0,
+        "group": {
+          "product": "'a'"
+        },
+        "start_column": "valid_from",
+        "end_column": "valid_to",
+        "start": "100",
+        "end": "200",
+        "other_start": "0",
+        "other_end": "150",
+        "stated": {
+          "end_inclusive": false,
+          "allow_open_end": true,
+          "max_gap": "0"
+        },
+        "gap": "-50",
+        "rows": 5,
+        "groups": 2,
+        "intervals": 5,
+        "violations": 1
+      }
+    },
+    {
+      "variant": "prices coverage gap",
+      "detected": true,
+      "verdict": "FAILED",
+      "cases_run": 5,
+      "counterexample": {
+        "reason": "gap between intervals in the same group is above the stated max_gap (coverage breaks, and rows in the gap join to nothing)",
+        "row": 1,
+        "other_row": 0,
+        "group": {
+          "product": "'a'"
+        },
+        "start_column": "valid_from",
+        "end_column": "valid_to",
+        "start": "120",
+        "end": "200",
+        "other_start": "0",
+        "other_end": "100",
+        "stated": {
+          "end_inclusive": false,
+          "allow_open_end": true,
+          "max_gap": "0"
+        },
+        "gap": "20",
+        "rows": 5,
+        "groups": 2,
+        "intervals": 5,
+        "violations": 1
+      }
+    },
+    {
+      "variant": "prices successor after open end",
+      "detected": true,
+      "verdict": "FAILED",
+      "cases_run": 6,
+      "counterexample": {
+        "reason": "interval starts while an open-ended interval in the same group is still in force (two current rows, or a successor added before the current row was closed)",
+        "row": 5,
+        "other_row": 2,
+        "group": {
+          "product": "'a'"
+        },
+        "start_column": "valid_from",
+        "end_column": "valid_to",
+        "start": "300",
+        "end": "None",
+        "other_start": "200",
+        "other_end": "None",
+        "stated": {
+          "end_inclusive": false,
+          "allow_open_end": true,
+          "max_gap": "0"
+        },
+        "rows": 6,
+        "groups": 2,
+        "intervals": 6,
         "violations": 1
       }
     }

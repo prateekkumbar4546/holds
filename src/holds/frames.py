@@ -75,6 +75,12 @@ when they slip:
   downstream code trusting the status is wrong without a
   word. The converse is not implied, and a rule that never
   triggers on a batch is named as carrying no evidence.
+- intervals: no two intervals in the same group overlap, and
+  coverage never breaks by more than a stated largest gap, with
+  half-open or closed ends and open-ended current rows stated.
+  Every interval can end after it starts while two rows claim
+  the same room or price period at the same time, and a join
+  against that table fans out or picks one row arbitrarily.
 - deduplication and idempotency: a dedupe keeps exactly the
   stated occurrence of each key, in order, with its payload
   untouched, and no distinct row dropped or invented. A pipeline
@@ -5040,4 +5046,572 @@ def check_implication(rows, rules, allow_empty=False) -> Report:
                 "rule(s) never triggered on this batch, so "
                 "they carry no evidence here: "
                 + ", ".join(untriggered))
+    return report
+
+
+# --- intervals --------------------------------------------------------
+# The failure ordering within a row cannot state: every interval
+# ends after it starts, every value sits in its domain, and two
+# rows still claim the same room, machine, or price period at the
+# same time. A double booking, a slowly changing dimension with
+# two current rows, a price table where two prices are in force
+# on one day: downstream, a join against the interval table fans
+# out or picks one row arbitrarily, and totals move without a
+# word. The mirror failure is a gap: coverage that should be
+# continuous stops for a day, and rows in the gap join to nothing
+# and vanish. So the contract states the intervals themselves,
+# per group: no two overlap, and when max_gap is stated, coverage
+# never breaks by more than that. Whether the stated times tell
+# the truth about the source system is outside what a row check
+# can settle, and the report note says so.
+
+
+def _validate_interval_args(start_col, end_col, group_cols,
+                            max_gap, end_inclusive,
+                            allow_open_end, allow_empty):
+    """Normalized group columns, or ValueError. A statement that
+    contradicts itself (one column as both ends, a group column
+    that is also an end, closed ends beside a zero largest gap)
+    raises here instead of failing every batch."""
+    for label, col in (("start_col", start_col),
+                       ("end_col", end_col)):
+        if not isinstance(col, str) or not col:
+            raise ValueError(
+                f"{label} must be a column name, got {col!r}")
+    if start_col == end_col:
+        raise ValueError(
+            f"start_col and end_col are both {start_col!r}; "
+            "an interval needs two columns")
+    cols = []
+    if group_cols is not None:
+        if isinstance(group_cols, str):
+            cols = [group_cols]
+        elif isinstance(group_cols, (bytes, dict)) or not hasattr(
+                group_cols, "__iter__"):
+            raise ValueError(
+                "group_cols must be a column name or a "
+                "non-empty sequence of column names")
+        else:
+            cols = list(group_cols)
+        if not cols or not all(
+                isinstance(col, str) and col for col in cols):
+            raise ValueError(
+                "group_cols must be a column name or a "
+                "non-empty sequence of column names")
+        if len(set(cols)) != len(cols):
+            raise ValueError("group columns must not repeat")
+        for col in cols:
+            if col in (start_col, end_col):
+                raise ValueError(
+                    f"group column {col!r} is also an "
+                    "interval end column")
+    _validate_duration("max_gap", max_gap, allow_none=True)
+    for label, flag in (("end_inclusive", end_inclusive),
+                        ("allow_open_end", allow_open_end),
+                        ("allow_empty", allow_empty)):
+        if not isinstance(flag, bool):
+            raise ValueError(
+                f"{label} must be True or False, got {flag!r}")
+    if end_inclusive and max_gap is not None:
+        try:
+            zero = max_gap == max_gap * 0
+        except TypeError:
+            zero = False
+        if zero:
+            raise ValueError(
+                "end_inclusive beside a zero max_gap; closed "
+                "intervals that touch overlap, and any later "
+                "start leaves a positive gap, so no second "
+                "interval in a group can pass")
+    return cols
+
+
+def _interval_scan(rows, start_col, end_col, cols, max_gap,
+                   end_inclusive, allow_open_end):
+    """(stats, first malformed counterexample). Every row is
+    scanned even after a violation, so counts describe the whole
+    batch, and a malformed row anywhere is reported before any
+    interval violation: shape first, then values."""
+    stats = {
+        "rows": len(rows), "groups": 0, "intervals": 0,
+        "comparisons": 0, "overlaps": 0, "gap_violations": 0,
+        "open_ended": 0, "violations": 0,
+        "first_violation": None, "smallest_gap": None,
+        "largest_gap": None, "gaps_comparable": True,
+    }
+    stated = {"end_inclusive": end_inclusive,
+              "allow_open_end": allow_open_end}
+    if max_gap is not None:
+        stated["max_gap"] = repr(max_gap)
+    violations = []
+
+    def violate(counterexample):
+        violations.append(counterexample)
+
+    groups = {}
+    malformed = None
+    for i, row in enumerate(rows):
+        if not isinstance(row, dict):
+            if malformed is None:
+                malformed = {"reason": "row is not a dict",
+                             "row": i}
+            continue
+        missing = [col for col in cols + [start_col, end_col]
+                   if col not in row]
+        if missing:
+            if malformed is None:
+                malformed = {"reason": "missing column",
+                             "row": i, "column": missing[0]}
+            continue
+        group = {col: repr(row[col]) for col in cols}
+        base = {"row": i, "group": group,
+                "start_column": start_col,
+                "end_column": end_col,
+                "start": repr(row[start_col]),
+                "end": repr(row[end_col]),
+                "stated": dict(stated)}
+        if any(isinstance(row[col], float)
+               and math.isnan(row[col]) for col in cols):
+            violate({
+                "reason": "group value is NaN, which names "
+                          "no group an interval can belong to",
+                **base})
+            continue
+        start_raw, end_raw = row[start_col], row[end_col]
+        if start_raw is None:
+            violate({
+                "reason": "interval start is null (an "
+                          "interval that may not have started "
+                          "is a completeness statement, not "
+                          "an interval)",
+                **base})
+            continue
+        start, problem = _ordering_value(start_raw)
+        if problem is not None:
+            violate({"reason": problem, "column": start_col,
+                     "value": repr(start_raw), **base})
+            continue
+        open_ended = end_raw is None
+        if open_ended and not allow_open_end:
+            violate({
+                "reason": "interval end is null (state "
+                          "allow_open_end=True for a current "
+                          "row with no end yet)",
+                **base})
+            continue
+        end = None
+        if not open_ended:
+            end, problem = _ordering_value(end_raw)
+            if problem is not None:
+                violate({"reason": problem,
+                         "column": end_col,
+                         "value": repr(end_raw), **base})
+                continue
+            try:
+                length = end - start
+            except TypeError:
+                violate({
+                    "reason": "interval ends cannot be "
+                              "compared (mixed kinds, such "
+                              "as a number beside a datetime, "
+                              "or aware beside naive "
+                              "datetimes)",
+                    **base})
+                continue
+            zero = length == length * 0
+            if length < length * 0 or (zero
+                                       and not end_inclusive):
+                violate({
+                    "reason": "interval ends at or before "
+                              "it starts (a half-open "
+                              "interval needs end after "
+                              "start; state "
+                              "end_inclusive=True for a "
+                              "closed interval that may be "
+                              "a single point)"
+                              if zero else
+                              "interval ends before it "
+                              "starts",
+                    "length": (str(length) if isinstance(
+                        length, Fraction) else repr(length)),
+                    **base})
+                continue
+        key = tuple(repr(row[col]) for col in cols)
+        groups.setdefault(key, []).append({
+            "row": i, "group": group, "start": start,
+            "end": end, "open": open_ended,
+            "start_raw": start_raw, "end_raw": end_raw,
+        })
+        stats["intervals"] += 1
+        if open_ended:
+            stats["open_ended"] += 1
+    stats["groups"] = len(groups)
+    for intervals in groups.values():
+        try:
+            ordered = sorted(
+                intervals,
+                key=lambda item: (item["start"], item["row"]))
+        except TypeError:
+            first = min(intervals, key=lambda item: item["row"])
+            violate({
+                "reason": "interval starts in one group "
+                          "cannot be compared (mixed kinds, "
+                          "such as a number beside a "
+                          "datetime, or aware beside naive "
+                          "datetimes)",
+                "row": first["row"], "group": first["group"],
+                "start_column": start_col,
+                "end_column": end_col,
+                "start": repr(first["start_raw"]),
+                "end": repr(first["end_raw"]),
+                "stated": dict(stated)})
+            continue
+        # The running interval is the one reaching furthest, not
+        # merely the previous row: a short interval nested in a
+        # long one must not hide that the next interval still
+        # sits inside the long one.
+        running = None
+        for item in ordered:
+            if running is not None:
+                stats["comparisons"] += 1
+                base = {
+                    "row": item["row"],
+                    "other_row": running["row"],
+                    "group": item["group"],
+                    "start_column": start_col,
+                    "end_column": end_col,
+                    "start": repr(item["start_raw"]),
+                    "end": repr(item["end_raw"]),
+                    "other_start": repr(running["start_raw"]),
+                    "other_end": repr(running["end_raw"]),
+                    "stated": dict(stated),
+                }
+                if running["open"]:
+                    stats["overlaps"] += 1
+                    violate({
+                        "reason": "interval starts while an "
+                                  "open-ended interval in "
+                                  "the same group is still "
+                                  "in force (two current "
+                                  "rows, or a successor "
+                                  "added before the current "
+                                  "row was closed)",
+                        **base})
+                else:
+                    try:
+                        gap = item["start"] - running["end"]
+                    except TypeError:
+                        violate({
+                            "reason": "interval values in "
+                                      "one group cannot be "
+                                      "compared (mixed kinds, "
+                                      "such as a number "
+                                      "beside a datetime, or "
+                                      "aware beside naive "
+                                      "datetimes)",
+                            **base})
+                        gap = None
+                    if gap is not None:
+                        zero = gap == gap * 0
+                        base["gap"] = (
+                            str(gap) if isinstance(
+                                gap, Fraction) else repr(gap))
+                        if gap < gap * 0 or (
+                                zero and end_inclusive):
+                            stats["overlaps"] += 1
+                            violate({
+                                "reason": "intervals in "
+                                          "the same group "
+                                          "overlap (the same "
+                                          "time is claimed "
+                                          "twice, so a join "
+                                          "against this table "
+                                          "fans out or picks "
+                                          "one row "
+                                          "arbitrarily)"
+                                          if not zero else
+                                          "closed intervals "
+                                          "in the same group "
+                                          "share an endpoint "
+                                          "(state "
+                                          "end_inclusive=False "
+                                          "for half-open "
+                                          "intervals that may "
+                                          "touch)",
+                                **base})
+                        else:
+                            if stats["gaps_comparable"]:
+                                try:
+                                    if stats["smallest_gap"] \
+                                            is None or gap < \
+                                            stats["smallest_gap"]:
+                                        stats["smallest_gap"] = gap
+                                    if stats["largest_gap"] \
+                                            is None or gap > \
+                                            stats["largest_gap"]:
+                                        stats["largest_gap"] = gap
+                                except TypeError:
+                                    stats["smallest_gap"] = None
+                                    stats["largest_gap"] = None
+                                    stats["gaps_comparable"] = False
+                            if max_gap is not None:
+                                exceeds = _exceeds(gap, max_gap)
+                                if exceeds is None:
+                                    violate({
+                                        "reason": "gap cannot "
+                                                  "be compared "
+                                                  "with the "
+                                                  "stated "
+                                                  "max_gap "
+                                                  "(state "
+                                                  "max_gap in "
+                                                  "the units "
+                                                  "of the "
+                                                  "values: a "
+                                                  "number for "
+                                                  "numeric "
+                                                  "columns, a "
+                                                  "timedelta "
+                                                  "for "
+                                                  "datetimes)",
+                                        **base})
+                                elif exceeds:
+                                    stats["gap_violations"] += 1
+                                    violate({
+                                        "reason": "gap between "
+                                                  "intervals "
+                                                  "in the same "
+                                                  "group is "
+                                                  "above the "
+                                                  "stated "
+                                                  "max_gap "
+                                                  "(coverage "
+                                                  "breaks, and "
+                                                  "rows in the "
+                                                  "gap join to "
+                                                  "nothing)",
+                                        **base})
+            if running is None:
+                running = item
+            elif item["open"] and not running["open"]:
+                running = item
+            elif not running["open"] and not item["open"]:
+                try:
+                    if item["end"] > running["end"]:
+                        running = item
+                except TypeError:
+                    pass
+    stats["violations"] = len(violations)
+    if violations:
+        stats["first_violation"] = min(
+            enumerate(violations),
+            key=lambda pair: (pair[1]["row"], pair[0]))[1]
+    return stats, malformed
+
+
+def interval_stats(rows, start_col, end_col, group_cols=None,
+                   max_gap=None, end_inclusive=False,
+                   allow_open_end=False):
+    """Exact interval arithmetic over rows of dicts, computed
+    without a verdict: the group and interval counts, the
+    comparisons made, overlap and gap violation counts with
+    the first violating row, the open-ended count, and the
+    smallest and largest gaps between successive coverage in
+    a group (exact Fractions for numeric columns, timedeltas
+    for datetimes), so a gap approaching its stated bound is
+    visible before it crosses. When gaps of different kinds
+    appear they have no smallest or largest, both read None,
+    and ``gaps_comparable`` is False. Raises ValueError for a
+    bad interval statement or malformed rows; use
+    ``interval_ok`` when malformed rows should be a FAILED
+    verdict instead."""
+    cols = _validate_interval_args(
+        start_col, end_col, group_cols, max_gap,
+        end_inclusive, allow_open_end, False)
+    rows = list(rows)
+    stats, malformed = _interval_scan(
+        rows, start_col, end_col, cols, max_gap,
+        end_inclusive, allow_open_end)
+    if malformed is not None:
+        raise ValueError(
+            f"{malformed['reason']} at row {malformed['row']}")
+    return {key: value for key, value in stats.items()
+            if key != "first_violation"} | {
+            "first_violation_row": (
+                None if stats["first_violation"] is None
+                else stats["first_violation"]["row"])}
+
+
+def _interval_verdict(rows, start_col, end_col, cols, max_gap,
+                      end_inclusive, allow_open_end,
+                      allow_empty):
+    """(ok, counterexample, stats). Shared by the predicate,
+    the direct checker, and the contract factory so all three
+    mean exactly the same thing by non-overlapping."""
+    rows = list(rows)
+    stats, malformed = _interval_scan(
+        rows, start_col, end_col, cols, max_gap,
+        end_inclusive, allow_open_end)
+    if malformed is not None:
+        return False, malformed, None
+    summary = {key: value for key, value in stats.items()
+               if key != "first_violation"} | {
+               "first_violation_row": (
+                   None if stats["first_violation"] is None
+                   else stats["first_violation"]["row"])}
+    evidence = {"rows": len(rows), "groups": stats["groups"],
+                "intervals": stats["intervals"],
+                "violations": stats["violations"]}
+    if not rows and not allow_empty:
+        return False, {
+            "reason": "no rows: an empty batch carries no "
+                      "evidence that intervals do not "
+                      "overlap (state allow_empty=True when "
+                      "an empty batch is legitimate)",
+            **evidence}, summary
+    if stats["first_violation"] is not None:
+        return False, {**stats["first_violation"],
+                       **evidence}, summary
+    return True, None, summary
+
+
+def interval_ok(rows, start_col, end_col, group_cols=None,
+                max_gap=None, end_inclusive=False,
+                allow_open_end=False, allow_empty=False):
+    """Predicate form: (True, None) when no two intervals in
+    the same group overlap and no stated coverage gap is
+    exceeded, else (False, counterexample) naming the group
+    and the two rows that part, with the whole batch violation
+    count.
+
+    Intervals are half-open, [start, end), by default, so one
+    interval ending exactly where the next starts is coverage
+    handed over, not an overlap, and an interval must end
+    after it starts. ``end_inclusive=True`` states closed
+    intervals instead: sharing an endpoint is an overlap, and
+    a single-point interval is legitimate. ``group_cols`` is
+    a column name or sequence of names naming whose intervals
+    must not overlap (a room, a product, a customer); with
+    none stated, the whole table is one group. Group values
+    compare by repr, so 1, True, 1.0, and "1" are four
+    different groups, a None group is a group like any other,
+    and a NaN group value fails. ``max_gap`` states the
+    largest break in coverage allowed between successive
+    intervals in a group, boundary included, measured as the
+    next start less the furthest end reached so far, in the
+    units of the values; zero states continuous coverage.
+    ``allow_open_end=True`` lets a null end mean still in
+    force, the current row of a slowly changing dimension;
+    any other interval in the group starting at or after it
+    then overlaps it. Rows may arrive in any order; intervals
+    are judged sorted by start within each group, against the
+    interval reaching furthest, so a short interval nested in
+    a long one cannot hide an overlap with the long one.
+
+    Values are numbers (compared in exact rational
+    arithmetic) or dates and datetimes. A null start, a bool,
+    string, NaN, or infinity fails with the row named instead
+    of being skipped, values of mixed kinds fail as
+    incomparable, and a missing column fails however the
+    values look. An empty batch fails as no evidence unless
+    ``allow_empty=True`` states that empty is legitimate
+    here. Non-overlapping is not thereby correct: every
+    interval in a group can be shifted together and stay
+    disjoint, and nothing here states that coverage begins or
+    ends when it should."""
+    cols = _validate_interval_args(
+        start_col, end_col, group_cols, max_gap,
+        end_inclusive, allow_open_end, allow_empty)
+    ok, counterexample, _ = _interval_verdict(
+        rows, start_col, end_col, cols, max_gap,
+        end_inclusive, allow_open_end, allow_empty)
+    return ok, counterexample
+
+
+def interval_contract(start_col, end_col, group_cols=None,
+                      max_gap=None, end_inclusive=False,
+                      allow_open_end=False,
+                      allow_empty=False, name="interval"):
+    """Contract for fn(rows, ...) -> rows, where the output
+    intervals must not overlap within each group: a publish
+    step whose price periods, bookings, or dimension versions
+    claim each moment at most once per group, with no coverage
+    break past a stated bound. The statement is snapshotted
+    when the contract is built, so later mutation cannot
+    rewrite it, and a self-contradicting statement raises
+    ValueError there instead of failing every check later.
+    The input batch must be dict rows carrying the stated
+    columns; that precondition is what lets check() shrink a
+    counterexample without shrinking it into a malformed batch
+    that fails for the wrong reason. Non-overlap alone accepts
+    an output that drops the overlapping rows, or closes an
+    open end early to make room, so pair it with a
+    conservation statement about the input when the function
+    is supposed to pass rows through; the worked example does
+    exactly that."""
+    cols = _validate_interval_args(
+        start_col, end_col, group_cols, max_gap,
+        end_inclusive, allow_open_end, allow_empty)
+    snapshot = copy.deepcopy(
+        (start_col, end_col, group_cols, max_gap,
+         end_inclusive, allow_open_end, allow_empty))
+    required = cols + [start_col, end_col]
+
+    def requires(rows, *rest):
+        if not isinstance(rows, list):
+            return False
+        return all(isinstance(row, dict)
+                   and all(col in row for col in required)
+                   for row in rows)
+
+    def ensures(*args):
+        result = args[-1]
+        if not isinstance(result, list):
+            return False
+        (start, end, groups, gap, inclusive, open_end,
+         empty) = snapshot
+        ok, _ = interval_ok(
+            result, start, end, group_cols=groups,
+            max_gap=gap, end_inclusive=inclusive,
+            allow_open_end=open_end, allow_empty=empty)
+        return ok
+
+    return Contract(requires=requires, ensures=ensures,
+                    name=name)
+
+
+def check_interval(rows, start_col, end_col, group_cols=None,
+                   max_gap=None, end_inclusive=False,
+                   allow_open_end=False,
+                   allow_empty=False) -> Report:
+    """Exact interval check over rows you already have. The
+    notes carry the group, interval, comparison, overlap, gap
+    violation, and open-ended counts, so coverage collecting
+    open ends is visible before it breaks. Verdict TESTED is
+    exact over these rows and silent about the next batch,
+    same as the other direct checkers."""
+    cols = _validate_interval_args(
+        start_col, end_col, group_cols, max_gap,
+        end_inclusive, allow_open_end, allow_empty)
+    rows = list(rows)
+    ok, counterexample, summary = _interval_verdict(
+        rows, start_col, end_col, cols, max_gap,
+        end_inclusive, allow_open_end, allow_empty)
+    report = _direct_report(
+        "check_interval", ok, counterexample, len(rows),
+        "exact over the rows given; non-overlapping is not "
+        "thereby correct (every interval in a group can be "
+        "shifted together and stay disjoint, and coverage "
+        "beginning or ending when it should is not stated), "
+        "and future rows are not covered")
+    if summary is not None:
+        report.notes.append(
+            f"interval: rows={summary['rows']} "
+            f"groups={summary['groups']} "
+            f"intervals={summary['intervals']} "
+            f"comparisons={summary['comparisons']} "
+            f"overlaps={summary['overlaps']} "
+            f"gap_violations={summary['gap_violations']} "
+            f"open_ended={summary['open_ended']} "
+            f"violations={summary['violations']}")
     return report

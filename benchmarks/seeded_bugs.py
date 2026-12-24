@@ -1,7 +1,7 @@
 """Seeded-bug benchmark: can contract checking catch plausible but
 wrong implementations?
 
-Thirty-three buggy variants: twelve of the case-study components,
+Thirty-six buggy variants: twelve of the case-study components,
 each the kind of mistake a fast implementation makes (rounding
 the wrong way, sorting away the median anchor, dropping a chunk
 boundary row, and so on), three batch transforms that drift
@@ -13,9 +13,10 @@ that stop being fresh as of the stated time, three reading
 transforms that push values out of their stated domains while
 keeping a perfect schema, and three shipment transforms whose
 lifecycle stages run out of order while every timestamp stays
-plausible on its own, and three checkout transforms whose
+plausible on its own, three checkout transforms whose
 fields contradict each other while every value stays plausible
-on its own. Each
+on its own, and three price transforms whose periods overlap or
+leave a coverage gap while every period ends after it starts. Each
 variant is checked against the same contract as the correct
 version. Detection means a concrete counterexample was found.
 
@@ -33,13 +34,15 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..",
 from holds import (Contract, check, check_domain,
                    check_drift,
                    check_foreign_key, check_freshness,
-                   check_implication, check_ordering,
+                   check_implication, check_interval,
+                   check_ordering,
                    check_reconciliation, ints, lists_of_ints,
                    prove_bounded)
 from case_studies import cap_value_cents, repair_quantiles, chunk_rows
 from dataframe_contracts import (CHECKOUT_RULES, CHECKOUTS,
                                  CUSTOMERS, EVENT_AS_OF,
                                  EVENTS, LEDGER_ORDERS, ORDERS,
+                                 PRICES,
                                  READING_SPEC, READINGS,
                                  REFERENCE_MINUTES,
                                  SHIPMENT_CHAIN, SHIPMENTS,
@@ -47,6 +50,7 @@ from dataframe_contracts import (CHECKOUT_RULES, CHECKOUTS,
                                  publish_events,
                                  publish_minutes,
                                  publish_orders,
+                                 publish_prices,
                                  publish_checkouts,
                                  publish_readings,
                                  publish_shipments)
@@ -61,6 +65,7 @@ EVENTS_CONTRACT = publish_events.__contract__
 READINGS_CONTRACT = publish_readings.__contract__
 SHIPMENTS_CONTRACT = publish_shipments.__contract__
 CHECKOUTS_CONTRACT = publish_checkouts.__contract__
+PRICES_CONTRACT = publish_prices.__contract__
 
 
 def cap_rounds_up(equity, bps):
@@ -332,6 +337,42 @@ def implication_report(transform):
         CHECKOUT_RULES)
 
 
+def prices_period_not_closed(rows):
+    # A price change is applied without closing the period
+    # before it; two prices are in force on the same days.
+    return [{**row, "valid_to": 150}
+            if row["product"] == "a"
+            and row["valid_from"] == 0 else row
+            for row in rows]
+
+
+def prices_coverage_gap(rows):
+    # The successor period starts late; orders in the gap join
+    # to no price and vanish.
+    return [{**row, "valid_from": 120}
+            if row["product"] == "a"
+            and row["valid_from"] == 100 else row
+            for row in rows]
+
+
+def prices_successor_after_open_end(rows):
+    # A successor is added while the current price is still
+    # open-ended; the group now has two current rows.
+    return rows + [{"product": "a", "price_cents": 1_300,
+                    "valid_from": 300, "valid_to": None}]
+
+
+def interval_report(transform):
+    # Price faults are checked directly against the stated
+    # group and coverage, so the counterexample names the
+    # product and the two rows that part instead of a shrunk
+    # input batch.
+    return check_interval(
+        transform([dict(row) for row in PRICES]),
+        "valid_from", "valid_to", group_cols="product",
+        max_gap=0, allow_open_end=True)
+
+
 VARIANTS = [
     ("cap rounds up", cap_rounds_up, CAP,
      lambda: prove_bounded(cap_rounds_up,
@@ -450,6 +491,16 @@ VARIANTS = [
      checkout_discount_without_coupon, CHECKOUTS_CONTRACT,
      lambda: implication_report(
          checkout_discount_without_coupon)),
+    ("prices period not closed",
+     prices_period_not_closed, PRICES_CONTRACT,
+     lambda: interval_report(prices_period_not_closed)),
+    ("prices coverage gap",
+     prices_coverage_gap, PRICES_CONTRACT,
+     lambda: interval_report(prices_coverage_gap)),
+    ("prices successor after open end",
+     prices_successor_after_open_end, PRICES_CONTRACT,
+     lambda: interval_report(
+         prices_successor_after_open_end)),
 ]
 
 

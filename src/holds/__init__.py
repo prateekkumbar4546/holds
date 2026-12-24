@@ -31,8 +31,9 @@ patterns, and null policy) per column, ordering of
 stated column chains within each row (created, paid,
 shipped, delivered; p10, p50, p90), and cross-field
 implications within each row (delivered implies a delivery
-time, a refund no larger than the amount paid), over plain
-dict rows.
+time, a refund no larger than the amount paid), and intervals
+that never overlap within a group and never break coverage by
+more than a stated gap, over plain dict rows.
 
 Standard library only. Runs on a laptop.
 """
@@ -89,6 +90,10 @@ from .frames import (
     implication_contract,
     implication_ok,
     implication_stats,
+    check_interval,
+    interval_contract,
+    interval_ok,
+    interval_stats,
     ordering_contract,
     ordering_ok,
     ordering_stats,
@@ -109,7 +114,7 @@ from .frames import (
     separation_contract,
 )
 
-__version__ = "0.14.0"
+__version__ = "0.15.0"
 __all__ = [
     "Contract",
     "ContractViolation",
@@ -176,6 +181,10 @@ __all__ = [
     "implication_ok",
     "implication_contract",
     "check_implication",
+    "interval_stats",
+    "interval_ok",
+    "interval_contract",
+    "check_interval",
     "join_cardinality",
     "join_contract",
     "check_join",
