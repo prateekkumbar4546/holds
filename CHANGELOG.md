@@ -1,5 +1,51 @@
 # Changelog
 
+## 0.9.0
+
+- Referential integrity contracts in `holds.frames`:
+  `foreign_key_ok`, `foreign_key_contract`, and
+  `check_foreign_key` verify that every child row references a
+  parent row, so an order pointing at a deleted customer, or at
+  an id cast to a string upstream, fails with the orphan key
+  named instead of vanishing in an inner join downstream.
+  Composite keys are supported, and `parent_key` names the
+  parent columns when they differ from the child columns, as in
+  orders.customer_id referencing customers.id.
+  `foreign_key_stats` reports matched, orphan, and null counts,
+  the distinct orphan keys in first-seen order, duplicated and
+  unreferenced parent keys, and the most child rows pointing
+  at one parent, without a verdict. A child key containing
+  None references nothing, SQL style: it passes by default,
+  matching a nullable foreign key, and fails with
+  `allow_null=False`. A parent key containing None always
+  fails, because no child can reference it. The parent key
+  must be unique unless `require_parent_unique=False` states
+  that existence is all that is checked. Orphans fail when
+  their fraction of referencing (non-null) child rows exceeds
+  a stated `max_orphan_fraction` (zero by default), computed
+  exactly, with a value at the bound passing. Key values
+  compare by repr, so 1, True, 1.0, and "1" are four different
+  keys, unhashable key values work, and a NaN key fails on
+  either side instead of matching another NaN. Whether the
+  parent table itself is complete is outside the check, and
+  the report note says so. `foreign_key_contract` snapshots
+  the parent table when the contract is built, so later
+  mutation cannot rewrite it, and a malformed, null-keyed, or
+  duplicated parent raises ValueError there instead of failing
+  every check later.
+- Worked example: orders published only when each one
+  references a known customer in
+  `examples/dataframe_contracts.py`, paired with row
+  conservation because referential integrity alone accepts
+  quietly dropping child rows. The vacuity probe caught the
+  weaker version during development; that behavior is pinned
+  by the contract search test.
+- Seeded-bug benchmark: three referential faults added (order
+  ids cast to string, orders for a deleted customer, order
+  customer blanked), 18 of 18 caught.
+- Tests: 171 total (25 new foreign key tests), 4 SMT tests
+  skip when z3-solver is absent.
+
 ## 0.8.0
 
 - Distribution drift contracts in `holds.frames`: `drift_ok`,

@@ -1,6 +1,6 @@
 """Dataframe contracts in use: splits, feature selection, joins,
-deduplication, aggregation, and distribution drift over plain
-dict rows, checked with holds.frames.
+deduplication, aggregation, distribution drift, and referential
+integrity over plain dict rows, checked with holds.frames.
 
 The split functions are ordinary code. The contract next to each
 one is the part a reviewer reads: no id, group, or time leakage
@@ -9,7 +9,8 @@ across the split, and no target among the features.
 import zlib
 
 from holds import (aggregation_contract, contract,
-                   dedupe_contract, drift_contract, is_separated,
+                   dedupe_contract, drift_contract,
+                   foreign_key_contract, is_separated,
                    join_contract, leakage_free,
                    separation_contract)
 
@@ -172,3 +173,44 @@ def publish_minutes(rows: list):
     with the column and the evidence when it moves further.
     The thresholds are the contract, not a significance test."""
     return [{"minutes": row["minutes"]} for row in rows]
+
+
+# The customer table orders must reference, stated once. The
+# foreign key contract snapshots it, so the bound below is
+# against these rows even if this list is reused later.
+CUSTOMERS = [{"id": 10, "tier": "gold"},
+             {"id": 20, "tier": "silver"},
+             {"id": 30, "tier": "bronze"}]
+ORDERS = [{"order_id": 1, "customer_id": 10},
+          {"order_id": 2, "customer_id": 20},
+          {"order_id": 3, "customer_id": 10},
+          {"order_id": 4, "customer_id": 30}]
+
+_orders = foreign_key_contract(
+    CUSTOMERS, "customer_id", parent_key="id",
+    allow_null=False, name="publish_orders")
+
+
+def _publish_orders_ensures(rows, result):
+    # Referential integrity alone accepts a publish step that
+    # quietly drops orders, since the survivors still reference
+    # real customers. Conservation is the other half: exactly
+    # the input rows come out.
+    return result == rows and _orders.ensures(rows, result)
+
+
+@contract(requires=_orders.requires,
+          ensures=_publish_orders_ensures,
+          name="publish_orders")
+def publish_orders(rows: list):
+    """Publish orders that each reference a known customer. An
+    order pointing at a deleted customer, or at an id cast to a
+    string upstream, is an orphan: an inner join downstream
+    would drop it without a word and the totals would quietly
+    lose it. The contract fails at publish instead, naming the
+    orphan key. allow_null=False states every order has a
+    customer; a nullable reference would leave it True. The
+    contract also requires the input rows back exactly, because
+    referential integrity alone would accept quietly dropping
+    orders whose customers do exist."""
+    return [dict(row) for row in rows]

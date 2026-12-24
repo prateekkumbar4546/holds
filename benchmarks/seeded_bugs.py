@@ -1,11 +1,13 @@
 """Seeded-bug benchmark: can contract checking catch plausible but
 wrong implementations?
 
-Fifteen buggy variants: twelve of the case-study components, each
+Eighteen buggy variants: twelve of the case-study components, each
 the kind of mistake a fast implementation makes (rounding the
 wrong way, sorting away the median anchor, dropping a chunk
-boundary row, and so on), plus three batch transforms that drift
-away from a reference batch while keeping a perfect schema. Each
+boundary row, and so on), three batch transforms that drift
+away from a reference batch while keeping a perfect schema, and
+three order transforms that break referential integrity against
+the customer table. Each
 variant is checked against the same contract as the correct
 version. Detection means a concrete counterexample was found.
 
@@ -20,15 +22,19 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..",
                                 "examples"))
 
-from holds import (Contract, check, check_drift, ints,
-                   lists_of_ints, prove_bounded)
+from holds import (Contract, check, check_drift,
+                   check_foreign_key, ints, lists_of_ints,
+                   prove_bounded)
 from case_studies import cap_value_cents, repair_quantiles, chunk_rows
-from dataframe_contracts import REFERENCE_MINUTES, publish_minutes
+from dataframe_contracts import (CUSTOMERS, ORDERS,
+                                 REFERENCE_MINUTES,
+                                 publish_minutes, publish_orders)
 
 CAP = cap_value_cents.__contract__
 QUANT = repair_quantiles.__contract__
 CHUNK = chunk_rows.__contract__
 MINUTES = publish_minutes.__contract__
+ORDERS_CONTRACT = publish_orders.__contract__
 
 
 def cap_rounds_up(equity, bps):
@@ -118,6 +124,34 @@ def drift_report(transform):
                        max_normalized_quantile_shift=1.0)
 
 
+def orders_ids_cast_to_string(rows):
+    # An upstream export cast the id column to text; "10" is
+    # not customer 10, and an inner join would drop every order.
+    return [{**row, "customer_id": str(row["customer_id"])}
+            for row in rows]
+
+
+def orders_for_deleted_customer(rows):
+    # Orders arrive for a customer the customer table no longer
+    # carries.
+    return rows + [{"order_id": 5, "customer_id": 99}]
+
+
+def orders_customer_blanked(rows):
+    # A broken enrichment blanks the reference instead of
+    # filling it.
+    return [{**row, "customer_id": None} for row in rows]
+
+
+def foreign_key_report(transform):
+    # Referential faults are checked directly against the
+    # customer table, so the counterexample names the orphan
+    # key instead of a shrunk input batch.
+    return check_foreign_key(
+        transform([dict(row) for row in ORDERS]), CUSTOMERS,
+        "customer_id", parent_key="id", allow_null=False)
+
+
 VARIANTS = [
     ("cap rounds up", cap_rounds_up, CAP,
      lambda: prove_bounded(cap_rounds_up,
@@ -178,6 +212,15 @@ VARIANTS = [
     ("minutes replaced by the median",
      minutes_replaced_by_median, MINUTES,
      lambda: drift_report(minutes_replaced_by_median)),
+    ("order ids cast to string", orders_ids_cast_to_string,
+     ORDERS_CONTRACT,
+     lambda: foreign_key_report(orders_ids_cast_to_string)),
+    ("orders for a deleted customer",
+     orders_for_deleted_customer, ORDERS_CONTRACT,
+     lambda: foreign_key_report(orders_for_deleted_customer)),
+    ("order customer blanked", orders_customer_blanked,
+     ORDERS_CONTRACT,
+     lambda: foreign_key_report(orders_customer_blanked)),
 ]
 
 

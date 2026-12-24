@@ -1,6 +1,6 @@
 {
-  "caught": 15,
-  "total": 15,
+  "caught": 18,
+  "total": 18,
   "variants": [
     {
       "variant": "cap rounds up",
@@ -299,6 +299,68 @@
           "0.0",
           "0.0"
         ]
+      }
+    },
+    {
+      "variant": "order ids cast to string",
+      "detected": true,
+      "verdict": "FAILED",
+      "cases_run": 7,
+      "counterexample": {
+        "reason": "orphan child key references no parent row (an inner join would drop the row silently)",
+        "side": "child",
+        "row": 0,
+        "key": {
+          "customer_id": "'10'"
+        },
+        "distinct_orphan_keys": 3,
+        "max_orphan_fraction": "0.0",
+        "child_rows": 4,
+        "parent_rows": 3,
+        "matched_rows": 0,
+        "orphan_rows": 4,
+        "orphan_fraction": "1.0"
+      }
+    },
+    {
+      "variant": "orders for a deleted customer",
+      "detected": true,
+      "verdict": "FAILED",
+      "cases_run": 8,
+      "counterexample": {
+        "reason": "orphan child key references no parent row (an inner join would drop the row silently)",
+        "side": "child",
+        "row": 4,
+        "key": {
+          "customer_id": "99"
+        },
+        "distinct_orphan_keys": 1,
+        "max_orphan_fraction": "0.0",
+        "child_rows": 5,
+        "parent_rows": 3,
+        "matched_rows": 4,
+        "orphan_rows": 1,
+        "orphan_fraction": "0.2"
+      }
+    },
+    {
+      "variant": "order customer blanked",
+      "detected": true,
+      "verdict": "FAILED",
+      "cases_run": 7,
+      "counterexample": {
+        "reason": "child key is null and allow_null is False (the row references nothing)",
+        "side": "child",
+        "row": 0,
+        "key": {
+          "customer_id": "None"
+        },
+        "child_null_key_rows": 4,
+        "child_rows": 4,
+        "parent_rows": 3,
+        "matched_rows": 0,
+        "orphan_rows": 0,
+        "orphan_fraction": "0.0"
       }
     }
   ]

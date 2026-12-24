@@ -35,6 +35,10 @@ when they slip:
   a joined result already produced has exactly the keys it should.
   A duplicated dimension key silently doubles every measure
   downstream; this is the check that names that key.
+- referential integrity: every non-null child key names a parent
+  key, the parent key is unique, and the orphan fraction stays
+  within a stated bound. An orphan is the row an inner join
+  drops without a word.
 - deduplication and idempotency: a dedupe keeps exactly the
   stated occurrence of each key, in order, with its payload
   untouched, and no distinct row dropped or invented. A pipeline
@@ -1945,4 +1949,379 @@ def check_drift(reference, current, columns, max_psi=0.25,
             f"drift on {stats['columns']}: "
             f"reference_rows={stats['reference_rows']} "
             f"current_rows={stats['current_rows']} {summary}")
+    return report
+
+
+# --- referential integrity --------------------------------------------
+# The orphan that vanishes in an inner join. Orders point at a
+# customer id that no customer row carries, because the customer
+# was deleted, the id was cast to a string upstream, or the load
+# order flipped. An inner join drops those orders without a word,
+# a left join keeps them with null attributes, and either way the
+# totals after the join are quietly wrong. The check is exact
+# over the two tables given: every non-null child key must name a
+# parent key, the parent key must be unique unless stated
+# otherwise, and the orphan fraction must stay within a stated
+# bound (zero by default). Whether the parent table itself is
+# complete is a claim no row check can settle, and the report
+# note says so.
+
+def _validate_foreign_key_args(child_key, parent_key, allow_null,
+                               require_parent_unique,
+                               max_orphan_fraction):
+    child_cols = _key_cols(child_key)
+    parent_cols = (list(child_cols) if parent_key is None
+                   else _key_cols(parent_key))
+    if len(child_cols) != len(parent_cols):
+        raise ValueError(
+            "child_key and parent_key must name the same number "
+            f"of columns, got {child_cols} and {parent_cols}")
+    if len(set(child_cols)) != len(child_cols):
+        raise ValueError("child_key columns must not repeat")
+    if len(set(parent_cols)) != len(parent_cols):
+        raise ValueError("parent_key columns must not repeat")
+    for flag, value in (("allow_null", allow_null),
+                        ("require_parent_unique",
+                         require_parent_unique)):
+        if not isinstance(value, bool):
+            raise ValueError(f"{flag} must be True or False, "
+                             f"got {value!r}")
+    bound = _as_fraction(max_orphan_fraction)
+    if bound is None or bound < 0 or bound > 1:
+        raise ValueError(
+            "max_orphan_fraction must be a finite number "
+            f"between 0 and 1, got {max_orphan_fraction!r}")
+    return child_cols, parent_cols, bound
+
+
+def _foreign_key_scan(rows, cols, side):
+    """(entries, counterexample): entries is a list of
+    (row index, match key or None for a null key, key dict of
+    reprs) in row order. A missing column, a non-dict row, or a
+    NaN key component is malformed: NaN is not an identity a
+    child can reference or a parent can carry, so it fails
+    instead of matching another NaN by repr."""
+    entries = []
+    for i, row in enumerate(rows):
+        if not isinstance(row, dict):
+            return None, {"reason": f"{side} row is not a dict",
+                          "row": i}
+        missing = [c for c in cols if c not in row]
+        if missing:
+            return None, {"reason": f"{side} row missing key "
+                                    "column",
+                          "row": i, "column": missing[0]}
+        for col in cols:
+            value = row[col]
+            if isinstance(value, float) and math.isnan(value):
+                return None, {
+                    "reason": f"NaN in {side} key column (NaN "
+                              "is not a key identity)",
+                    "row": i, "column": col}
+        key_dict = {c: repr(row[c]) for c in cols}
+        match = _match_key(row, cols)
+        entries.append((i, match, key_dict))
+    return entries, None
+
+
+def _foreign_key_arithmetic(child_entries, parent_entries):
+    """Exact counts over scanned entries, no verdict."""
+    parent_positions = {}
+    parent_null_rows = []
+    for i, match, _ in parent_entries:
+        if match is None:
+            parent_null_rows.append(i)
+        else:
+            parent_positions.setdefault(match, []).append(i)
+    duplicate_parent_keys = sum(
+        1 for positions in parent_positions.values()
+        if len(positions) > 1)
+    child_null_rows = []
+    matched_rows = 0
+    orphan_rows = []
+    orphan_keys = []
+    seen_orphan = set()
+    children_per_parent = {}
+    for i, match, key_dict in child_entries:
+        if match is None:
+            child_null_rows.append(i)
+        elif match in parent_positions:
+            matched_rows += 1
+            children_per_parent[match] = (
+                children_per_parent.get(match, 0) + 1)
+        else:
+            orphan_rows.append(i)
+            if match not in seen_orphan:
+                seen_orphan.add(match)
+                orphan_keys.append(key_dict)
+    referencing = matched_rows + len(orphan_rows)
+    return {
+        "parent_positions": parent_positions,
+        "parent_null_rows": parent_null_rows,
+        "duplicate_parent_keys": duplicate_parent_keys,
+        "child_null_rows": child_null_rows,
+        "matched_rows": matched_rows,
+        "orphan_row_indexes": orphan_rows,
+        "orphan_keys": orphan_keys,
+        "referencing_rows": referencing,
+        "orphan_fraction": (Fraction(len(orphan_rows),
+                                     referencing)
+                            if referencing else Fraction(0)),
+        "unreferenced_parent_keys": sum(
+            1 for match in parent_positions
+            if match not in children_per_parent),
+        "max_children_per_parent": max(
+            children_per_parent.values(), default=0),
+    }
+
+
+def foreign_key_stats(child, parent, child_key, parent_key=None):
+    """Exact referential arithmetic over two tables of dict rows,
+    computed without a verdict: how many child rows reference a
+    parent, how many are orphans (non-null key naming no parent
+    row) and the distinct orphan keys in first-seen order, the
+    orphan fraction over referencing (non-null) child rows, null
+    key rows on both sides, distinct and duplicated parent keys,
+    parent keys no child references, and the most child rows
+    pointing at one parent. ``parent_key`` defaults to the
+    ``child_key`` column names; state it when the names differ,
+    as in orders.customer_id referencing customers.id. Key
+    values compare by repr, so 1, True, 1.0, and "1" are four
+    different keys and an id cast to a string upstream shows up
+    as orphans, not as a silent match. Raises ValueError for bad
+    arguments or malformed rows; use ``foreign_key_ok`` when
+    malformed rows should be a FAILED verdict instead."""
+    child_cols, parent_cols, _ = _validate_foreign_key_args(
+        child_key, parent_key, True, True, 0)
+    child, parent = list(child), list(parent)
+    scanned = {}
+    for rows, cols, side in ((parent, parent_cols, "parent"),
+                             (child, child_cols, "child")):
+        entries, bad = _foreign_key_scan(rows, cols, side)
+        if bad:
+            raise ValueError(f"{bad['reason']} at row "
+                             f"{bad['row']}")
+        scanned[side] = entries
+    counts = _foreign_key_arithmetic(scanned["child"],
+                                     scanned["parent"])
+    return {
+        "child_key": child_cols,
+        "parent_key": parent_cols,
+        "child_rows": len(child),
+        "parent_rows": len(parent),
+        "distinct_parent_keys": len(counts["parent_positions"]),
+        "duplicate_parent_keys":
+            counts["duplicate_parent_keys"],
+        "parent_null_key_rows": len(counts["parent_null_rows"]),
+        "child_null_key_rows": len(counts["child_null_rows"]),
+        "referencing_rows": counts["referencing_rows"],
+        "matched_rows": counts["matched_rows"],
+        "orphan_rows": len(counts["orphan_row_indexes"]),
+        "distinct_orphan_keys": len(counts["orphan_keys"]),
+        "orphan_keys": counts["orphan_keys"],
+        "orphan_fraction": float(counts["orphan_fraction"]),
+        "unreferenced_parent_keys":
+            counts["unreferenced_parent_keys"],
+        "max_children_per_parent":
+            counts["max_children_per_parent"],
+    }
+
+
+def _foreign_key_verdict(child, parent, child_key, parent_key,
+                         allow_null, require_parent_unique,
+                         max_orphan_fraction):
+    """(ok, counterexample, stats). Shared by the predicate, the
+    direct checker, and the contract factory so all three mean
+    exactly the same thing by referential integrity."""
+    child_cols, parent_cols, bound = _validate_foreign_key_args(
+        child_key, parent_key, allow_null,
+        require_parent_unique, max_orphan_fraction)
+    child, parent = list(child), list(parent)
+    scanned = {}
+    for rows, cols, side in ((parent, parent_cols, "parent"),
+                             (child, child_cols, "child")):
+        entries, bad = _foreign_key_scan(rows, cols, side)
+        if bad:
+            return False, bad, None
+        scanned[side] = entries
+    counts = _foreign_key_arithmetic(scanned["child"],
+                                     scanned["parent"])
+    stats = foreign_key_stats(child, parent, child_cols,
+                              parent_cols)
+    evidence = {
+        "child_rows": len(child),
+        "parent_rows": len(parent),
+        "matched_rows": counts["matched_rows"],
+        "orphan_rows": len(counts["orphan_row_indexes"]),
+        "orphan_fraction": repr(float(
+            counts["orphan_fraction"])),
+    }
+    if counts["parent_null_rows"]:
+        i = counts["parent_null_rows"][0]
+        return False, {
+            "reason": "parent key is null (a null key can "
+                      "never be referenced, so the parent row "
+                      "is unreachable)",
+            "side": "parent",
+            "row": i,
+            "key": scanned["parent"][i][2],
+            "parent_null_key_rows":
+                len(counts["parent_null_rows"]),
+            **evidence}, stats
+    if require_parent_unique and counts["duplicate_parent_keys"]:
+        duplicate = _first_duplicate(
+            parent, counts["parent_positions"], parent_cols)
+        key_dict, rows = duplicate
+        return False, {
+            "reason": "parent key is duplicated (a reference "
+                      "to it is ambiguous, and a join against "
+                      "it doubles the child rows)",
+            "side": "parent",
+            "key": key_dict,
+            "rows": rows,
+            "duplicate_parent_keys":
+                counts["duplicate_parent_keys"],
+            **evidence}, stats
+    if not allow_null and counts["child_null_rows"]:
+        i = counts["child_null_rows"][0]
+        return False, {
+            "reason": "child key is null and allow_null is "
+                      "False (the row references nothing)",
+            "side": "child",
+            "row": i,
+            "key": scanned["child"][i][2],
+            "child_null_key_rows":
+                len(counts["child_null_rows"]),
+            **evidence}, stats
+    if counts["orphan_fraction"] > bound:
+        i = counts["orphan_row_indexes"][0]
+        return False, {
+            "reason": "orphan child key references no parent "
+                      "row (an inner join would drop the row "
+                      "silently)",
+            "side": "child",
+            "row": i,
+            "key": scanned["child"][i][2],
+            "distinct_orphan_keys": len(counts["orphan_keys"]),
+            "max_orphan_fraction": repr(max_orphan_fraction),
+            **evidence}, stats
+    return True, None, stats
+
+
+def foreign_key_ok(child, parent, child_key, parent_key=None,
+                   allow_null=True, require_parent_unique=True,
+                   max_orphan_fraction=0.0):
+    """Predicate form: (True, None) when every child row
+    references a parent row, else (False, counterexample)
+    naming the first problem and the counts around it.
+
+    A child key with any None component references nothing, SQL
+    style: it passes when ``allow_null`` is True (the default,
+    matching a nullable foreign key) and fails when False,
+    matching a NOT NULL foreign key. A parent key containing
+    None always fails, because no child can reference it. The
+    parent key must be unique unless ``require_parent_unique``
+    is False, in which case existence is all that is checked
+    and a join against the parent can still fan out; that
+    trade-off is stated, not hidden. Orphans fail when their
+    fraction of referencing (non-null) child rows exceeds
+    ``max_orphan_fraction``; exactly at the bound passes, and
+    the bound is part of the contract, stated by whoever writes
+    it. Composite keys are supported on both sides, and
+    ``parent_key`` names the parent columns when they differ
+    from the child columns."""
+    ok, counterexample, _ = _foreign_key_verdict(
+        child, parent, child_key, parent_key, allow_null,
+        require_parent_unique, max_orphan_fraction)
+    return ok, counterexample
+
+
+def foreign_key_contract(parent, child_key, parent_key=None,
+                         allow_null=True,
+                         require_parent_unique=True,
+                         max_orphan_fraction=0.0,
+                         name="foreign_key"):
+    """Contract for fn(rows, ...) -> child rows, where every
+    output row must reference the captured ``parent`` table.
+    The parent is snapshotted when the contract is built, so
+    later mutation of the caller's rows cannot rewrite the
+    contract, and a malformed, null-keyed, or (when uniqueness
+    is required) duplicated parent raises ValueError here
+    instead of failing every check later. The input batch must
+    be dict rows carrying the child key columns; that
+    precondition is what lets check() shrink a counterexample
+    without shrinking it into a malformed batch that fails for
+    the wrong reason."""
+    child_cols, parent_cols, _ = _validate_foreign_key_args(
+        child_key, parent_key, allow_null,
+        require_parent_unique, max_orphan_fraction)
+    snapshot = copy.deepcopy(list(parent))
+    entries, bad = _foreign_key_scan(snapshot, parent_cols,
+                                     "parent")
+    if bad:
+        raise ValueError(f"parent: {bad['reason']} at row "
+                         f"{bad['row']}")
+    counts = _foreign_key_arithmetic([], entries)
+    if counts["parent_null_rows"]:
+        raise ValueError(
+            "parent key is null at row "
+            f"{counts['parent_null_rows'][0]}")
+    if require_parent_unique and counts["duplicate_parent_keys"]:
+        duplicate = _first_duplicate(
+            snapshot, counts["parent_positions"], parent_cols)
+        raise ValueError(
+            f"parent key {duplicate[0]} is duplicated at rows "
+            f"{duplicate[1]}")
+
+    def requires(rows, *rest):
+        if not isinstance(rows, list):
+            return False
+        _, bad = _foreign_key_scan(rows, child_cols, "child")
+        return bad is None
+
+    def ensures(*args):
+        result = args[-1]
+        if not isinstance(result, list):
+            return False
+        ok, _, _ = _foreign_key_verdict(
+            result, snapshot, child_cols, parent_cols,
+            allow_null, require_parent_unique,
+            max_orphan_fraction)
+        return ok
+
+    return Contract(requires=requires, ensures=ensures, name=name)
+
+
+def check_foreign_key(child, parent, child_key, parent_key=None,
+                      allow_null=True,
+                      require_parent_unique=True,
+                      max_orphan_fraction=0.0) -> Report:
+    """Exact referential integrity check over two tables you
+    already have. The notes carry the matched, orphan, and null
+    counts, so a table approaching a stated orphan bound is
+    visible before it crosses. Verdict TESTED is exact over
+    these rows and silent about the next load, same as the
+    other direct checkers."""
+    child, parent = list(child), list(parent)
+    ok, counterexample, stats = _foreign_key_verdict(
+        child, parent, child_key, parent_key, allow_null,
+        require_parent_unique, max_orphan_fraction)
+    report = _direct_report(
+        "check_foreign_key", ok, counterexample,
+        len(child) + len(parent),
+        "exact over the two tables given; whether the parent "
+        "table is complete, and rows that arrive in the next "
+        "load, are not covered")
+    if stats is not None:
+        report.notes.append(
+            f"foreign key {stats['child_key']} -> "
+            f"{stats['parent_key']}: "
+            f"child_rows={stats['child_rows']} "
+            f"parent_rows={stats['parent_rows']} "
+            f"matched={stats['matched_rows']} "
+            f"orphans={stats['orphan_rows']} "
+            f"orphan_fraction={stats['orphan_fraction']} "
+            f"child_null_keys={stats['child_null_key_rows']} "
+            f"unreferenced_parents="
+            f"{stats['unreferenced_parent_keys']}")
     return report

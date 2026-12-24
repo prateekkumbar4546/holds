@@ -89,23 +89,26 @@ It is deliberately honest about limits:
 4. CSV field round trip: quoting then decoding is identity,
    including commas, quotes, and line breaks.
 
-`examples/dataframe_contracts.py` adds seven dataframe shaped
+`examples/dataframe_contracts.py` adds eight dataframe shaped
 components over plain dict rows: group split (no group on both
 sides), time split (train strictly before the cutoff), feature
 selection (no target, no forbidden columns, nothing dropped), a
 many-to-one customer join that fails at the join, not in the
 totals, when the customer table grows a duplicate id, event
 deduplication that keeps the first copy of each event, daily
-store totals whose sums conserve exactly, and a minutes column
-published under a drift bound against a reference batch.
+store totals whose sums conserve exactly, a minutes column
+published under a drift bound against a reference batch, and
+orders published only when each one references a known
+customer.
 
 ## Seeded-bug benchmark
 
-`benchmarks/seeded_bugs.py` runs fifteen plausible but wrong
+`benchmarks/seeded_bugs.py` runs eighteen plausible but wrong
 implementations against the same contracts: rounding the wrong
 way, float money math, sorting away the median anchor, dropping a
-chunk boundary, a batch shifted by a unit change, and similar.
-Current result: 15 of 15 caught, each with a concrete
+chunk boundary, a batch shifted by a unit change, order ids cast
+to strings so no order references a customer, and similar.
+Current result: 18 of 18 caught, each with a concrete
 counterexample. Results in `benchmarks/results.json`.
 
 One honest note from building it: the first quantile contract
@@ -189,22 +192,52 @@ over plain dict rows, no dataframe library needed:
   the constant and the fraction of rows that moved. The check
   is univariate, so joint drift across columns is not seen,
   and the report note says so.
+- Referential integrity: every child row references a parent
+  row, so an order pointing at a deleted customer, or at an id
+  cast to a string upstream, fails with the orphan key named
+  instead of vanishing in an inner join downstream. Composite
+  keys are supported, and the parent columns can carry
+  different names from the child columns
+  (orders.customer_id referencing customers.id). A child key
+  containing None references nothing, SQL style: it passes by
+  default, matching a nullable foreign key, and fails with
+  `allow_null=False`, matching a NOT NULL one. A parent key
+  containing None always fails, because no child can reference
+  it. The parent key must be unique unless
+  `require_parent_unique=False` states that existence is all
+  that is checked and a join against the parent can still fan
+  out. Orphans fail when their fraction of referencing
+  (non-null) child rows exceeds a stated
+  `max_orphan_fraction`, zero by default, with a value exactly
+  at the bound passing. Key values compare by repr, so 1, True,
+  1.0, and "1" are four different keys, and a NaN key fails on
+  either side instead of matching another NaN. Whether the
+  parent table itself is complete is outside what a row check
+  can settle, and the report note says so. Referential
+  integrity alone also accepts quietly dropping child rows,
+  since the survivors still reference real parents; the worked
+  example pairs it with row conservation, and the vacuity probe
+  is what caught the weaker version while it was being built.
 
 Each invariant is a predicate (`is_separated`, `schema_holds`,
 `leakage_free`, `unique_keys`, `point_in_time_ok`,
 `join_cardinality`, `dedupe_ok`, `idempotent_ok`,
-`aggregation_ok`, `drift_ok`), a contract factory for `check()`
+`aggregation_ok`, `drift_ok`, `foreign_key_ok`), a contract
+factory for `check()`
 (`separation_contract`, `schema_contract`, `leakage_contract`,
 `unique_contract`, `point_in_time_contract`, `join_contract`,
 `dedupe_contract`, `idempotency_contract`,
-`aggregation_contract`, `drift_contract`),
+`aggregation_contract`, `drift_contract`,
+`foreign_key_contract`),
 and a direct checker for data you already have
 (`check_separation`, `check_schema`, `check_leakage`,
 `check_unique`, `check_point_in_time`, `check_join`,
 `check_dedupe`, `check_idempotent`, `check_aggregation`,
-`check_drift`). `drift_stats` gives the per-column PSI, bin
+`check_drift`, `check_foreign_key`). `drift_stats` gives the
+per-column PSI, bin
 shares, and quantile shifts without a verdict, the way
-`join_stats` and `aggregation_stats` give their arithmetic.
+`join_stats`, `aggregation_stats`, and `foreign_key_stats`
+give their arithmetic.
 Direct checks return verdict TESTED with the row count: exact
 over these rows, silent about tomorrow's.
 
@@ -275,6 +308,24 @@ top bin share never changed; stating
 `max_normalized_quantile_shift=1.0` catches it at a normalized
 p90 shift of 1.84. Both behaviors are pinned by tests, because
 a drift check should state what it cannot see.
+
+The foreign key check, on orders carrying one order for a
+customer the customer table no longer has (real output, with
+`orders` holding four orders for customers 10, 20, and 30 plus
+one for customer 99, and `customers` holding those three):
+
+```console
+>>> check_foreign_key(orders, customers, "customer_id",
+...                   parent_key="id",
+...                   allow_null=False).summary()
+"check_foreign_key: FAILED cases=8 counterexample={'reason': 'orphan child key references no parent row (an inner join would drop the row silently)', 'side': 'child', 'row': 4, 'key': {'customer_id': '99'}, 'distinct_orphan_keys': 1, 'max_orphan_fraction': '0.0', 'child_rows': 5, 'parent_rows': 3, 'matched_rows': 4, 'orphan_rows': 1, 'orphan_fraction': '0.2'}"
+```
+
+An inner join would have dropped that order and every total
+after it would be short by one order, with nothing in the
+output saying so. `foreign_key_stats` gives the matched,
+orphan, and null counts, the distinct orphan keys, and the
+parent keys no child references, without a verdict.
 
 And the transformed-target check, on a feature that is the
 target doubled under a new name (real output):
@@ -357,7 +408,7 @@ If you use this software, please cite it:
 @software{holds2026,
   author = {Kumbar, Prateek Kumar},
   title = {holds: contracts for Python data code},
-  version = {0.8.0},
+  version = {0.9.0},
   year = {2026},
   url = {https://github.com/prateekkumbar4546/holds}
 }
