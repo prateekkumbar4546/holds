@@ -148,8 +148,9 @@ def ints(lo: int, hi: int) -> Callable[[random.Random], int]:
 
 def floats(lo: float, hi: float) -> Callable[[random.Random], float]:
     def gen(rng: random.Random) -> float:
-        if rng.random() < 0.2:
-            return rng.choice([lo, hi, 0.0])
+        edge = [e for e in (lo, hi, 0.0) if lo <= e <= hi]
+        if edge and rng.random() < 0.2:
+            return rng.choice(edge)
         return rng.uniform(lo, hi)
     return gen
 
