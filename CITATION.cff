@@ -6,7 +6,7 @@ authors:
   - family-names: Kumbar
     given-names: Prateek Kumar
 abstract: "Contracts for Python data code: prove within bounds, or get the counterexample."
-version: 0.15.0
+version: 0.16.0
 repository-code: "https://github.com/prateekkumbar4546/holds"
 url: "https://github.com/prateekkumbar4546/holds"
 date-released: 2026-12-24

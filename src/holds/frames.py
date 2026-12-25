@@ -81,6 +81,14 @@ when they slip:
   Every interval can end after it starts while two rows claim
   the same room or price period at the same time, and a join
   against that table fans out or picks one row arbitrarily.
+- monotonic sequences: within each group, ordered by a stated
+  column, every stated value column moves only in its stated
+  direction, a cumulative counter never resets and a remaining
+  quota never refills, with strictness, a largest allowed step,
+  and order-tie policy stated. Every reading can sit inside its
+  own domain while the sequence runs backwards, and every
+  increment, rate, and label computed from it is wrong from
+  that row on.
 - deduplication and idempotency: a dedupe keeps exactly the
   stated occurrence of each key, in order, with its payload
   untouched, and no distinct row dropped or invented. A pipeline
@@ -5614,4 +5622,612 @@ def check_interval(rows, start_col, end_col, group_cols=None,
             f"gap_violations={summary['gap_violations']} "
             f"open_ended={summary['open_ended']} "
             f"violations={summary['violations']}")
+    return report
+
+
+_MONOTONIC_DIRECTIONS = ("nondecreasing", "nonincreasing")
+
+
+def _validate_monotonic_args(order_col, value_cols, group_cols,
+                             direction, strict, max_step,
+                             allow_order_ties, allow_empty):
+    """(group columns, [(value column, direction)], max steps
+    by column), or ValueError. A statement that contradicts
+    itself (the order column also a value, a group column that
+    is also ordered or valued, strict beside a zero largest
+    step) raises here instead of failing every batch."""
+    if not isinstance(order_col, str) or not order_col:
+        raise ValueError(
+            f"order_col must be a column name, got {order_col!r}")
+    if direction not in _MONOTONIC_DIRECTIONS:
+        raise ValueError(
+            f"direction must be one of "
+            f"{list(_MONOTONIC_DIRECTIONS)}, got {direction!r}")
+    if isinstance(value_cols, dict):
+        if direction != "nondecreasing":
+            raise ValueError(
+                "direction is stated per column in value_cols; "
+                "do not also state a direction for the whole "
+                "statement")
+        values = list(value_cols.items())
+    elif isinstance(value_cols, str):
+        values = [(value_cols, direction)]
+    elif isinstance(value_cols, (bytes,)) or not hasattr(
+            value_cols, "__iter__"):
+        raise ValueError(
+            "value_cols must be a column name, a sequence of "
+            "column names, or a dict of column to direction")
+    else:
+        values = [(col, direction) for col in value_cols]
+    if not values or not all(
+            isinstance(col, str) and col for col, _ in values):
+        raise ValueError(
+            "value_cols must name at least one value column")
+    for col, col_direction in values:
+        if col_direction not in _MONOTONIC_DIRECTIONS:
+            raise ValueError(
+                f"direction for {col!r} must be one of "
+                f"{list(_MONOTONIC_DIRECTIONS)}, "
+                f"got {col_direction!r}")
+    value_names = [col for col, _ in values]
+    if len(set(value_names)) != len(value_names):
+        raise ValueError("value columns must not repeat")
+    if order_col in value_names:
+        raise ValueError(
+            f"order column {order_col!r} is also a value "
+            "column; a column ordered by itself states nothing")
+    cols = []
+    if group_cols is not None:
+        if isinstance(group_cols, str):
+            cols = [group_cols]
+        elif isinstance(group_cols, (bytes, dict)) or not hasattr(
+                group_cols, "__iter__"):
+            raise ValueError(
+                "group_cols must be a column name or a "
+                "non-empty sequence of column names")
+        else:
+            cols = list(group_cols)
+        if not cols or not all(
+                isinstance(col, str) and col for col in cols):
+            raise ValueError(
+                "group_cols must be a column name or a "
+                "non-empty sequence of column names")
+        if len(set(cols)) != len(cols):
+            raise ValueError("group columns must not repeat")
+        for col in cols:
+            if col == order_col or col in value_names:
+                raise ValueError(
+                    f"group column {col!r} is also the order "
+                    "or a value column")
+    for label, flag in (("strict", strict),
+                        ("allow_order_ties", allow_order_ties),
+                        ("allow_empty", allow_empty)):
+        if not isinstance(flag, bool):
+            raise ValueError(
+                f"{label} must be True or False, got {flag!r}")
+    if isinstance(max_step, dict):
+        unknown = sorted(set(max_step) - set(value_names))
+        if unknown:
+            raise ValueError(
+                f"max_step states columns {unknown} that are "
+                f"not value columns {value_names}")
+        max_steps = {}
+        for col, bound in max_step.items():
+            _validate_duration(
+                f"max_step for {col!r}", bound, allow_none=True)
+            if bound is not None:
+                max_steps[col] = bound
+    else:
+        _validate_duration("max_step", max_step, allow_none=True)
+        max_steps = ({col: max_step for col in value_names}
+                     if max_step is not None else {})
+    if strict:
+        for col, bound in max_steps.items():
+            try:
+                zero = bound == bound * 0
+            except TypeError:
+                zero = False
+            if zero:
+                raise ValueError(
+                    f"strict beside a zero max_step for "
+                    f"{col!r}; no step can be both positive "
+                    "and at most zero")
+    return cols, values, max_steps
+
+
+def _monotonic_scan(rows, order_col, values, cols, strict,
+                    max_steps, allow_order_ties):
+    """(stats, first malformed counterexample). Every row is
+    scanned even after a violation, so counts describe the
+    whole batch, and a malformed row anywhere is reported
+    before any sequence violation: shape first, then values."""
+    stats = {
+        "rows": len(rows), "groups": 0, "comparisons": 0,
+        "value_comparisons": 0, "reversals": 0,
+        "step_violations": 0, "order_ties": 0,
+        "violations": 0, "first_violation": None,
+        "smallest_step": None, "largest_step": None,
+        "steps_comparable": True,
+    }
+    stated = {"strict": strict,
+              "allow_order_ties": allow_order_ties}
+    violations = []
+    value_names = [col for col, _ in values]
+    groups = {}
+    malformed = None
+    for i, row in enumerate(rows):
+        if not isinstance(row, dict):
+            if malformed is None:
+                malformed = {"reason": "row is not a dict",
+                             "row": i}
+            continue
+        missing = [col for col in cols + [order_col]
+                   + value_names if col not in row]
+        if missing:
+            if malformed is None:
+                malformed = {"reason": "missing column",
+                             "row": i, "column": missing[0]}
+            continue
+        group = {col: repr(row[col]) for col in cols}
+        base = {"row": i, "group": group,
+                "order_column": order_col,
+                "order": repr(row[order_col]),
+                "stated": dict(stated)}
+        if any(isinstance(row[col], float)
+               and math.isnan(row[col]) for col in cols):
+            violate = {
+                "reason": "group value is NaN, which names "
+                          "no group a sequence can belong to",
+                **base}
+            violations.append(violate)
+            continue
+        bad = None
+        normalized = {}
+        for col in [order_col] + value_names:
+            raw = row[col]
+            if raw is None:
+                bad = {
+                    "reason": "value is null (a missing "
+                              "reading is a completeness "
+                              "statement, not a step in a "
+                              "sequence)",
+                    "column": col, "value": repr(raw), **base}
+                break
+            value, problem = _ordering_value(raw)
+            if problem is not None:
+                bad = {"reason": problem, "column": col,
+                       "value": repr(raw), **base}
+                break
+            normalized[col] = value
+        if bad is not None:
+            violations.append(bad)
+            continue
+        key = tuple(repr(row[col]) for col in cols)
+        groups.setdefault(key, []).append({
+            "row": i, "group": group,
+            "order": normalized[order_col],
+            "order_raw": row[order_col],
+            "values": {col: normalized[col]
+                       for col in value_names},
+            "raw": {col: row[col] for col in value_names},
+        })
+    stats["groups"] = len(groups)
+    for items in groups.values():
+        try:
+            ordered = sorted(
+                items, key=lambda item: (item["order"],
+                                         item["row"]))
+        except TypeError:
+            first = min(items, key=lambda item: item["row"])
+            violations.append({
+                "reason": "order values in one group cannot "
+                          "be compared (mixed kinds, such as "
+                          "a number beside a datetime, or "
+                          "aware beside naive datetimes)",
+                "row": first["row"], "group": first["group"],
+                "order_column": order_col,
+                "order": repr(first["order_raw"]),
+                "stated": dict(stated)})
+            continue
+        # The extreme is the furthest value reached in the
+        # stated direction, not merely the previous row: a
+        # counter that drops and partly recovers is still
+        # below where it stood, and each such row reverses.
+        extremes = {col: ordered[0] for col in value_names}
+        previous = ordered[0]
+        for item in ordered[1:]:
+            stats["comparisons"] += 1
+            tied = item["order"] == previous["order"]
+            ambiguous = False
+            if tied:
+                stats["order_ties"] += 1
+                same_values = all(
+                    repr(item["raw"][col])
+                    == repr(previous["raw"][col])
+                    for col in value_names)
+                if not allow_order_ties and not same_values:
+                    ambiguous = True
+                    violations.append({
+                        "reason": "two rows in one group "
+                                  "share an order value but "
+                                  "carry different values, "
+                                  "so which came first is "
+                                  "unstated and the sequence "
+                                  "between them cannot be "
+                                  "judged (state "
+                                  "allow_order_ties=True to "
+                                  "judge tied rows in input "
+                                  "order)",
+                        "row": item["row"],
+                        "other_row": previous["row"],
+                        "group": item["group"],
+                        "order_column": order_col,
+                        "order": repr(item["order_raw"]),
+                        "other_order": repr(
+                            previous["order_raw"]),
+                        "values": {col: repr(item["raw"][col])
+                                   for col in value_names},
+                        "other_values": {
+                            col: repr(previous["raw"][col])
+                            for col in value_names},
+                        "stated": dict(stated)})
+            if not ambiguous:
+                for col, col_direction in values:
+                    stats["value_comparisons"] += 1
+                    extreme = extremes[col]
+                    base = {
+                        "row": item["row"],
+                        "other_row": extreme["row"],
+                        "group": item["group"],
+                        "order_column": order_col,
+                        "order": repr(item["order_raw"]),
+                        "other_order": repr(
+                            extreme["order_raw"]),
+                        "column": col,
+                        "value": repr(item["raw"][col]),
+                        "other_value": repr(
+                            extreme["raw"][col]),
+                        "direction": col_direction,
+                        "stated": dict(stated),
+                    }
+                    if col in max_steps:
+                        base["stated"]["max_step"] = repr(
+                            max_steps[col])
+                    try:
+                        delta = (item["values"][col]
+                                 - previous["values"][col])
+                        against = (item["values"][col]
+                                   - extreme["values"][col])
+                    except TypeError:
+                        violations.append({
+                            "reason": "values in one group "
+                                      "cannot be compared "
+                                      "(mixed kinds, such as "
+                                      "a number beside a "
+                                      "datetime, or aware "
+                                      "beside naive "
+                                      "datetimes)",
+                            **base})
+                        continue
+                    step = (delta if col_direction
+                            == "nondecreasing" else -delta)
+                    base["step"] = (str(step) if isinstance(
+                        step, Fraction) else repr(step))
+                    if stats["steps_comparable"]:
+                        try:
+                            if stats["smallest_step"] is None \
+                                    or step < stats[
+                                        "smallest_step"]:
+                                stats["smallest_step"] = step
+                            if stats["largest_step"] is None \
+                                    or step > stats[
+                                        "largest_step"]:
+                                stats["largest_step"] = step
+                        except TypeError:
+                            stats["smallest_step"] = None
+                            stats["largest_step"] = None
+                            stats["steps_comparable"] = False
+                    zero = step == step * 0
+                    reversed_step = (
+                        against < against * 0
+                        if col_direction == "nondecreasing"
+                        else against > against * 0)
+                    if reversed_step:
+                        stats["reversals"] += 1
+                        violations.append({
+                            "reason": "value moves against "
+                                      "its stated direction "
+                                      "from the furthest "
+                                      "value reached in the "
+                                      "group (a cumulative "
+                                      "counter reset, a "
+                                      "remaining quota "
+                                      "refilled, or a late "
+                                      "row overwriting a "
+                                      "later reading; every "
+                                      "value stays plausible "
+                                      "on its own)",
+                            **base})
+                    elif strict and zero:
+                        stats["step_violations"] += 1
+                        violations.append({
+                            "reason": "value does not move "
+                                      "between successive "
+                                      "rows, and strict "
+                                      "states every step "
+                                      "moves in the stated "
+                                      "direction",
+                            **base})
+                    if col in max_steps:
+                        exceeds = _exceeds(step, max_steps[col])
+                        if exceeds is None:
+                            violations.append({
+                                "reason": "step cannot be "
+                                          "compared with "
+                                          "the stated "
+                                          "max_step (state "
+                                          "max_step in the "
+                                          "units of the "
+                                          "values: a number "
+                                          "for numeric "
+                                          "columns, a "
+                                          "timedelta for "
+                                          "datetimes)",
+                                **base})
+                        elif exceeds:
+                            stats["step_violations"] += 1
+                            violations.append({
+                                "reason": "step in the "
+                                          "stated direction "
+                                          "is above the "
+                                          "stated max_step "
+                                          "(a unit change, a "
+                                          "counter replaced "
+                                          "rather than "
+                                          "advanced, or a "
+                                          "reading joined "
+                                          "from another "
+                                          "group)",
+                                **base})
+            for col, col_direction in values:
+                extreme = extremes[col]
+                try:
+                    further = (
+                        item["values"][col]
+                        > extreme["values"][col]
+                        if col_direction == "nondecreasing"
+                        else item["values"][col]
+                        < extreme["values"][col])
+                except TypeError:
+                    further = False
+                if further:
+                    extremes[col] = item
+            previous = item
+    stats["violations"] = len(violations)
+    if violations:
+        stats["first_violation"] = min(
+            enumerate(violations),
+            key=lambda pair: (pair[1]["row"], pair[0]))[1]
+    return stats, malformed
+
+
+def _monotonic_summary(stats):
+    return {key: value for key, value in stats.items()
+            if key != "first_violation"} | {
+            "first_violation_row": (
+                None if stats["first_violation"] is None
+                else stats["first_violation"]["row"])}
+
+
+def monotonic_stats(rows, order_col, value_cols, group_cols=None,
+                    direction="nondecreasing", strict=False,
+                    max_step=None, allow_order_ties=False):
+    """Exact sequence arithmetic over rows of dicts, computed
+    without a verdict: the group, comparison, and value
+    comparison counts, reversal, step violation, and order
+    tie counts with the first violating row, and the smallest
+    and largest steps in the stated direction (exact Fractions
+    for numeric columns, timedeltas for datetimes), so a step
+    approaching its stated bound is visible before it crosses.
+    A negative smallest step is the worst reversal. When steps
+    of different kinds appear they have no smallest or
+    largest, both read None, and ``steps_comparable`` is
+    False. Raises ValueError for a bad sequence statement or
+    malformed rows; use ``monotonic_ok`` when malformed rows
+    should be a FAILED verdict instead."""
+    cols, values, max_steps = _validate_monotonic_args(
+        order_col, value_cols, group_cols, direction, strict,
+        max_step, allow_order_ties, False)
+    rows = list(rows)
+    stats, malformed = _monotonic_scan(
+        rows, order_col, values, cols, strict, max_steps,
+        allow_order_ties)
+    if malformed is not None:
+        raise ValueError(
+            f"{malformed['reason']} at row {malformed['row']}")
+    return _monotonic_summary(stats)
+
+
+def _monotonic_verdict(rows, order_col, values, cols, strict,
+                       max_steps, allow_order_ties,
+                       allow_empty):
+    """(ok, counterexample, summary). Shared by the predicate,
+    the direct checker, and the contract factory so all three
+    mean exactly the same thing by monotonic."""
+    rows = list(rows)
+    stats, malformed = _monotonic_scan(
+        rows, order_col, values, cols, strict, max_steps,
+        allow_order_ties)
+    if malformed is not None:
+        return False, malformed, None
+    summary = _monotonic_summary(stats)
+    evidence = {"rows": len(rows), "groups": stats["groups"],
+                "comparisons": stats["comparisons"],
+                "violations": stats["violations"]}
+    if not rows and not allow_empty:
+        return False, {
+            "reason": "no rows: an empty batch carries no "
+                      "evidence that values move only in "
+                      "their stated direction (state "
+                      "allow_empty=True when an empty batch "
+                      "is legitimate)",
+            **evidence}, summary
+    if stats["first_violation"] is not None:
+        return False, {**stats["first_violation"],
+                       **evidence}, summary
+    return True, None, summary
+
+
+def monotonic_ok(rows, order_col, value_cols, group_cols=None,
+                 direction="nondecreasing", strict=False,
+                 max_step=None, allow_order_ties=False,
+                 allow_empty=False):
+    """Predicate form: (True, None) when every stated value
+    column moves only in its stated direction within each
+    group, ordered by ``order_col``, else (False,
+    counterexample) naming the group, the column, and the two
+    rows that part, with the whole batch violation count.
+
+    A cumulative counter, odometer, running total, or
+    watermark is nondecreasing; a remaining quota or stock
+    count is nonincreasing. ``value_cols`` is a column name, a
+    sequence of names sharing ``direction``, or a dict of
+    column to direction when columns move opposite ways in
+    one table. ``group_cols`` is a column name or sequence of
+    names naming whose sequence it is (a meter, an account, a
+    store); with none stated, the whole table is one group.
+    Group values compare by repr, so 1, True, 1.0, and "1" are
+    four different groups, a None group is a group like any
+    other, and a NaN group value fails. Rows may arrive in
+    any order; each group is judged sorted by ``order_col``.
+    A value is judged against the furthest value reached in
+    its direction, not merely the previous row, so a counter
+    that drops and partly recovers still reverses on the
+    recovery row. ``strict=True`` states every successive
+    step moves. ``max_step`` states the largest step allowed
+    in the stated direction between successive rows, boundary
+    included, in the units of the values, as one bound or a
+    dict of column to bound; a jump past it is a unit change
+    or a replaced counter, not a reading. Two rows in a group
+    sharing an order value with different values fail as
+    ambiguous, since which came first is unstated, unless
+    ``allow_order_ties=True`` states they are judged in input
+    order; tied rows carrying identical values are counted,
+    not failed, in a non-strict statement.
+
+    Values are numbers (compared in exact rational
+    arithmetic) or dates and datetimes. A null order or
+    value, a bool, string, NaN, or infinity fails with the
+    row named instead of being skipped, values of mixed
+    kinds fail as incomparable, and a missing column fails
+    however the values look. An empty batch fails as no
+    evidence unless ``allow_empty=True`` states that empty is
+    legitimate here, and a group with one row carries no
+    comparison, which the stats and report name. Monotonic
+    is not thereby correct: a counter can advance by the
+    wrong amount every step, or start from the wrong reading,
+    and stay monotonic; nothing here states the increments
+    are the right ones."""
+    cols, values, max_steps = _validate_monotonic_args(
+        order_col, value_cols, group_cols, direction, strict,
+        max_step, allow_order_ties, allow_empty)
+    ok, counterexample, _ = _monotonic_verdict(
+        rows, order_col, values, cols, strict, max_steps,
+        allow_order_ties, allow_empty)
+    return ok, counterexample
+
+
+def monotonic_contract(order_col, value_cols, group_cols=None,
+                       direction="nondecreasing", strict=False,
+                       max_step=None, allow_order_ties=False,
+                       allow_empty=False, name="monotonic"):
+    """Contract for fn(rows, ...) -> rows, where the output
+    sequences move only in their stated directions within
+    each group: a publish step whose cumulative readings never
+    reset, whose remaining quota never refills, and whose
+    steps never jump past a stated bound. The statement is
+    snapshotted when the contract is built, so later mutation
+    cannot rewrite it, and a self-contradicting statement
+    raises ValueError there instead of failing every check
+    later. The input batch must be dict rows carrying the
+    stated columns; that precondition is what lets check()
+    shrink a counterexample without shrinking it into a
+    malformed batch that fails for the wrong reason.
+    Monotonic alone accepts an output that drops the
+    reversing rows, or rewrites a reading to match its
+    neighbours, so pair it with a conservation statement
+    about the input when the function is supposed to pass
+    rows through; the worked example does exactly that."""
+    cols, values, max_steps = _validate_monotonic_args(
+        order_col, value_cols, group_cols, direction, strict,
+        max_step, allow_order_ties, allow_empty)
+    snapshot = copy.deepcopy(
+        (order_col, value_cols, group_cols, direction, strict,
+         max_step, allow_order_ties, allow_empty))
+    required = cols + [order_col] + [col for col, _ in values]
+
+    def requires(rows, *rest):
+        if not isinstance(rows, list):
+            return False
+        return all(isinstance(row, dict)
+                   and all(col in row for col in required)
+                   for row in rows)
+
+    def ensures(*args):
+        result = args[-1]
+        if not isinstance(result, list):
+            return False
+        (order, value_statement, groups, stated_direction,
+         stated_strict, stated_max_step, stated_ties,
+         stated_empty) = snapshot
+        ok, _ = monotonic_ok(
+            result, order, value_statement,
+            group_cols=groups, direction=stated_direction,
+            strict=stated_strict, max_step=stated_max_step,
+            allow_order_ties=stated_ties,
+            allow_empty=stated_empty)
+        return ok
+
+    return Contract(requires=requires, ensures=ensures,
+                    name=name)
+
+
+def check_monotonic(rows, order_col, value_cols, group_cols=None,
+                    direction="nondecreasing", strict=False,
+                    max_step=None, allow_order_ties=False,
+                    allow_empty=False) -> Report:
+    """Exact monotonic check over rows you already have. The
+    notes carry the group, comparison, reversal, step
+    violation, and order tie counts, and name a batch with no
+    successive pair as carrying no evidence about direction.
+    Verdict TESTED is exact over these rows and silent about
+    the next batch, same as the other direct checkers."""
+    cols, values, max_steps = _validate_monotonic_args(
+        order_col, value_cols, group_cols, direction, strict,
+        max_step, allow_order_ties, allow_empty)
+    rows = list(rows)
+    ok, counterexample, summary = _monotonic_verdict(
+        rows, order_col, values, cols, strict, max_steps,
+        allow_order_ties, allow_empty)
+    report = _direct_report(
+        "check_monotonic", ok, counterexample, len(rows),
+        "exact over the rows given; monotonic is not thereby "
+        "correct (a counter can advance by the wrong amount "
+        "every step, or start from the wrong reading, and "
+        "stay monotonic), and future rows are not covered")
+    if summary is not None:
+        report.notes.append(
+            f"monotonic: rows={summary['rows']} "
+            f"groups={summary['groups']} "
+            f"comparisons={summary['comparisons']} "
+            f"value_comparisons="
+            f"{summary['value_comparisons']} "
+            f"reversals={summary['reversals']} "
+            f"step_violations={summary['step_violations']} "
+            f"order_ties={summary['order_ties']} "
+            f"violations={summary['violations']}")
+        if summary["comparisons"] == 0 and rows:
+            report.notes.append(
+                "monotonic: no successive pair in any group, "
+                "so direction carries no evidence here")
     return report

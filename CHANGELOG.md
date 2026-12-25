@@ -1,5 +1,71 @@
 # Changelog
 
+## 0.16.0
+
+- Monotonic sequence contracts in `holds.frames`:
+  `monotonic_ok`, `monotonic_contract`, and
+  `check_monotonic` verify that within each group, ordered
+  by a stated column, every stated value column moves only
+  in its stated direction, so a cumulative counter that
+  resets, a remaining quota that refills, or a watermark
+  that moves backwards fails naming the group, the column,
+  and the two rows that part while every reading stays
+  plausible on its own. Directions are stated per column
+  when a counter rises and a quota drains in one table, or
+  once for the whole statement. A value is judged against
+  the furthest value reached in its direction, not merely
+  the previous row, so a counter that drops and partly
+  recovers still reverses on the recovery row. `strict`
+  states every successive step moves. `max_step` states the
+  largest step allowed in the stated direction between
+  successive rows, boundary included, in the units of the
+  values, as one bound or a dict of column to bound, so a
+  unit change jump fails even though it moves the right
+  way. `group_cols` names whose sequence it is, as one
+  column or a composite; with none stated the whole table
+  is one group. Group values compare by repr, so 1, True,
+  1.0, and "1" are four different groups, a None group is a
+  group like any other, and a NaN group value fails. Rows
+  may arrive in any order. Two rows in a group sharing an
+  order value with different values fail as ambiguous,
+  since which came first is unstated, unless
+  `allow_order_ties=True` states they are judged in input
+  order; tied rows carrying identical values are counted,
+  not failed, in a non-strict statement. Values are numbers
+  in exact rational arithmetic or dates and datetimes; a
+  null order or value, bool, string, NaN, or infinity fails
+  with the row named instead of being skipped, mixed kinds
+  fail as incomparable, a missing column fails however the
+  values look, and an empty batch fails as no evidence
+  unless `allow_empty=True` states otherwise. A group with
+  one row carries no comparison, and the report names that
+  instead of letting it pass as evidence. A statement that
+  contradicts itself, such as the order column also stated
+  as a value, a group column that is also ordered or
+  valued, or strict beside a zero max_step, raises
+  ValueError instead of failing every batch.
+  `monotonic_stats` reports the group, comparison, value
+  comparison, reversal, step violation, and order tie
+  counts with the first violating row and the smallest and
+  largest steps in the stated direction, without a verdict.
+  Monotonic is not thereby correct, since a counter can
+  advance by the wrong amount every step, or start from the
+  wrong reading, and stay monotonic; the report note says
+  so. `monotonic_contract` snapshots the statement when the
+  contract is built, so later mutation cannot rewrite it.
+- Worked example: meter readings published only while the
+  cumulative counter advances and the remaining quota
+  drains, each by at most a stated step, in
+  `examples/dataframe_contracts.py`, paired with row
+  conservation because monotonic alone accepts dropping
+  the reversing readings, or rewriting a counter to match
+  its neighbours.
+- Seeded-bug benchmark: three meter faults added (counter
+  reset, unit change jump, quota refilled), 39 of 39
+  caught.
+- Tests: 356 total (26 new monotonic tests), 4 SMT tests
+  skip when z3-solver is absent.
+
 ## 0.15.0
 
 - Interval contracts in `holds.frames`: `interval_ok`,

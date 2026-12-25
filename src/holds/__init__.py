@@ -31,9 +31,11 @@ patterns, and null policy) per column, ordering of
 stated column chains within each row (created, paid,
 shipped, delivered; p10, p50, p90), and cross-field
 implications within each row (delivered implies a delivery
-time, a refund no larger than the amount paid), and intervals
+time, a refund no larger than the amount paid), intervals
 that never overlap within a group and never break coverage by
-more than a stated gap, over plain dict rows.
+more than a stated gap, and monotonic sequences within each
+group (a cumulative counter never resets, a remaining quota
+never refills), over plain dict rows.
 
 Standard library only. Runs on a laptop.
 """
@@ -94,6 +96,10 @@ from .frames import (
     interval_contract,
     interval_ok,
     interval_stats,
+    check_monotonic,
+    monotonic_contract,
+    monotonic_ok,
+    monotonic_stats,
     ordering_contract,
     ordering_ok,
     ordering_stats,
@@ -114,7 +120,7 @@ from .frames import (
     separation_contract,
 )
 
-__version__ = "0.15.0"
+__version__ = "0.16.0"
 __all__ = [
     "Contract",
     "ContractViolation",
@@ -185,6 +191,10 @@ __all__ = [
     "interval_ok",
     "interval_contract",
     "check_interval",
+    "monotonic_stats",
+    "monotonic_ok",
+    "monotonic_contract",
+    "check_monotonic",
     "join_cardinality",
     "join_contract",
     "check_join",

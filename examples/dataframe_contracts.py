@@ -1,8 +1,8 @@
 """Dataframe contracts in use: splits, feature selection, joins,
 deduplication, aggregation, distribution drift, referential
 integrity, reconciliation, freshness, value domains,
-ordering, cross-field implication, and intervals over
-plain dict rows,
+ordering, cross-field implication, intervals, and monotonic
+sequences over plain dict rows,
 checked with holds.frames.
 
 The split functions are ordinary code. The contract next to each
@@ -16,7 +16,7 @@ from holds import (aggregation_contract, contract,
                    drift_contract,
                    foreign_key_contract, freshness_contract,
                    implication_contract, interval_contract,
-                   is_separated,
+                   is_separated, monotonic_contract,
                    join_contract, leakage_free,
                    ordering_contract,
                    reconciliation_contract,
@@ -567,4 +567,56 @@ def publish_prices(rows: list):
     and the contract also requires the input rows back
     exactly, because non-overlap alone would accept quietly
     dropping the overlapping periods."""
+    return [dict(row) for row in rows]
+
+
+# Meter readings per meter, in days. The cumulative counter
+# only advances and the remaining quota only drains, each by
+# at most 100 kWh a day. A counter reset, a unit change, or a
+# quota refilled without a purchase are the ways this table
+# breaks every increment and bill computed from it, while
+# every reading stays plausible on its own.
+METERS = [
+    {"meter": "a", "day": 0, "cumulative_kwh": 1_000,
+     "remaining_kwh": 500},
+    {"meter": "a", "day": 1, "cumulative_kwh": 1_040,
+     "remaining_kwh": 460},
+    {"meter": "a", "day": 2, "cumulative_kwh": 1_075,
+     "remaining_kwh": 425},
+    {"meter": "b", "day": 0, "cumulative_kwh": 200,
+     "remaining_kwh": 300},
+    {"meter": "b", "day": 1, "cumulative_kwh": 230,
+     "remaining_kwh": 270},
+]
+METER_VALUES = {"cumulative_kwh": "nondecreasing",
+                "remaining_kwh": "nonincreasing"}
+
+_meters = monotonic_contract(
+    "day", METER_VALUES, group_cols="meter",
+    max_step={"cumulative_kwh": 100, "remaining_kwh": 100},
+    name="publish_meters")
+
+
+def _publish_meters_ensures(rows, result):
+    # Monotonic alone accepts a publish step that drops the
+    # reversing readings, or rewrites a counter to match its
+    # neighbours, since the survivors run one way either way.
+    # Conservation is the other half: exactly the input rows
+    # come out.
+    return result == rows and _meters.ensures(rows, result)
+
+
+@contract(requires=_meters.requires,
+          ensures=_publish_meters_ensures,
+          name="publish_meters")
+def publish_meters(rows: list):
+    """Publish meter readings whose counters only advance.
+    The cumulative counter never resets and the remaining
+    quota never refills, each step at most the stated bound,
+    and the contract fails naming the meter and the two rows
+    that part. Monotonic is not thereby right, since a counter
+    can advance by the wrong amount every day and stay
+    monotonic, and the contract also requires the input rows
+    back exactly, because monotonic alone would accept
+    quietly dropping the readings that reverse."""
     return [dict(row) for row in rows]

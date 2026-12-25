@@ -1,6 +1,6 @@
 {
-  "caught": 36,
-  "total": 36,
+  "caught": 39,
+  "total": 39,
   "variants": [
     {
       "variant": "cap rounds up",
@@ -814,6 +814,99 @@
         "rows": 6,
         "groups": 2,
         "intervals": 6,
+        "violations": 1
+      }
+    },
+    {
+      "variant": "meters counter reset",
+      "detected": true,
+      "verdict": "FAILED",
+      "cases_run": 5,
+      "counterexample": {
+        "reason": "value moves against its stated direction from the furthest value reached in the group (a cumulative counter reset, a remaining quota refilled, or a late row overwriting a later reading; every value stays plausible on its own)",
+        "row": 2,
+        "other_row": 1,
+        "group": {
+          "meter": "'a'"
+        },
+        "order_column": "day",
+        "order": "2",
+        "other_order": "1",
+        "column": "cumulative_kwh",
+        "value": "40",
+        "other_value": "1040",
+        "direction": "nondecreasing",
+        "stated": {
+          "strict": false,
+          "allow_order_ties": false,
+          "max_step": "100"
+        },
+        "step": "-1000",
+        "rows": 5,
+        "groups": 2,
+        "comparisons": 3,
+        "violations": 1
+      }
+    },
+    {
+      "variant": "meters unit change jump",
+      "detected": true,
+      "verdict": "FAILED",
+      "cases_run": 5,
+      "counterexample": {
+        "reason": "step in the stated direction is above the stated max_step (a unit change, a counter replaced rather than advanced, or a reading joined from another group)",
+        "row": 2,
+        "other_row": 1,
+        "group": {
+          "meter": "'a'"
+        },
+        "order_column": "day",
+        "order": "2",
+        "other_order": "1",
+        "column": "cumulative_kwh",
+        "value": "1075000",
+        "other_value": "1040",
+        "direction": "nondecreasing",
+        "stated": {
+          "strict": false,
+          "allow_order_ties": false,
+          "max_step": "100"
+        },
+        "step": "1073960",
+        "rows": 5,
+        "groups": 2,
+        "comparisons": 3,
+        "violations": 1
+      }
+    },
+    {
+      "variant": "meters quota refilled",
+      "detected": true,
+      "verdict": "FAILED",
+      "cases_run": 5,
+      "counterexample": {
+        "reason": "value moves against its stated direction from the furthest value reached in the group (a cumulative counter reset, a remaining quota refilled, or a late row overwriting a later reading; every value stays plausible on its own)",
+        "row": 2,
+        "other_row": 1,
+        "group": {
+          "meter": "'a'"
+        },
+        "order_column": "day",
+        "order": "2",
+        "other_order": "1",
+        "column": "remaining_kwh",
+        "value": "480",
+        "other_value": "460",
+        "direction": "nonincreasing",
+        "stated": {
+          "strict": false,
+          "allow_order_ties": false,
+          "max_step": "100"
+        },
+        "step": "-20",
+        "rows": 5,
+        "groups": 2,
+        "comparisons": 3,
         "violations": 1
       }
     }

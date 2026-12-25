@@ -1,7 +1,7 @@
 """Seeded-bug benchmark: can contract checking catch plausible but
 wrong implementations?
 
-Thirty-six buggy variants: twelve of the case-study components,
+Thirty-nine buggy variants: twelve of the case-study components,
 each the kind of mistake a fast implementation makes (rounding
 the wrong way, sorting away the median anchor, dropping a chunk
 boundary row, and so on), three batch transforms that drift
@@ -15,8 +15,11 @@ keeping a perfect schema, and three shipment transforms whose
 lifecycle stages run out of order while every timestamp stays
 plausible on its own, three checkout transforms whose
 fields contradict each other while every value stays plausible
-on its own, and three price transforms whose periods overlap or
-leave a coverage gap while every period ends after it starts. Each
+on its own, three price transforms whose periods overlap or
+leave a coverage gap while every period ends after it starts,
+and three meter transforms whose counters reset, jump by a
+unit change, or refill while every reading stays plausible
+on its own. Each
 variant is checked against the same contract as the correct
 version. Detection means a concrete counterexample was found.
 
@@ -35,13 +38,14 @@ from holds import (Contract, check, check_domain,
                    check_drift,
                    check_foreign_key, check_freshness,
                    check_implication, check_interval,
-                   check_ordering,
+                   check_monotonic, check_ordering,
                    check_reconciliation, ints, lists_of_ints,
                    prove_bounded)
 from case_studies import cap_value_cents, repair_quantiles, chunk_rows
 from dataframe_contracts import (CHECKOUT_RULES, CHECKOUTS,
                                  CUSTOMERS, EVENT_AS_OF,
-                                 EVENTS, LEDGER_ORDERS, ORDERS,
+                                 EVENTS, LEDGER_ORDERS, METER_VALUES,
+                                 METERS, ORDERS,
                                  PRICES,
                                  READING_SPEC, READINGS,
                                  REFERENCE_MINUTES,
@@ -52,6 +56,7 @@ from dataframe_contracts import (CHECKOUT_RULES, CHECKOUTS,
                                  publish_orders,
                                  publish_prices,
                                  publish_checkouts,
+                                 publish_meters,
                                  publish_readings,
                                  publish_shipments)
 
@@ -66,6 +71,8 @@ READINGS_CONTRACT = publish_readings.__contract__
 SHIPMENTS_CONTRACT = publish_shipments.__contract__
 CHECKOUTS_CONTRACT = publish_checkouts.__contract__
 PRICES_CONTRACT = publish_prices.__contract__
+METERS_CONTRACT = publish_meters.__contract__
+METERS_CONTRACT = publish_meters.__contract__
 
 
 def cap_rounds_up(equity, bps):
@@ -373,6 +380,42 @@ def interval_report(transform):
         max_gap=0, allow_open_end=True)
 
 
+def meters_counter_reset(rows):
+    # The meter is replaced and its cumulative counter starts
+    # near zero; the sequence runs backwards.
+    return [{**row, "cumulative_kwh": 40}
+            if row["meter"] == "a" and row["day"] == 2
+            else row for row in rows]
+
+
+def meters_unit_change_jump(rows):
+    # Readings switch from kilowatt-hours to watt-hours; the
+    # counter jumps a thousandfold in one day.
+    return [{**row, "cumulative_kwh": row["cumulative_kwh"] * 1000}
+            if row["meter"] == "a" and row["day"] == 2
+            else row for row in rows]
+
+
+def meters_quota_refilled(rows):
+    # The remaining quota is topped up without a purchase on
+    # record; a draining sequence runs backwards.
+    return [{**row, "remaining_kwh": 480}
+            if row["meter"] == "a" and row["day"] == 2
+            else row for row in rows]
+
+
+def monotonic_report(transform):
+    # Meter faults are checked directly against the stated
+    # directions and step bound, so the counterexample names
+    # the meter and the two rows that part instead of a shrunk
+    # input batch.
+    return check_monotonic(
+        transform([dict(row) for row in METERS]),
+        "day", METER_VALUES, group_cols="meter",
+        max_step={"cumulative_kwh": 100,
+                  "remaining_kwh": 100})
+
+
 VARIANTS = [
     ("cap rounds up", cap_rounds_up, CAP,
      lambda: prove_bounded(cap_rounds_up,
@@ -501,6 +544,15 @@ VARIANTS = [
      prices_successor_after_open_end, PRICES_CONTRACT,
      lambda: interval_report(
          prices_successor_after_open_end)),
+    ("meters counter reset",
+     meters_counter_reset, METERS_CONTRACT,
+     lambda: monotonic_report(meters_counter_reset)),
+    ("meters unit change jump",
+     meters_unit_change_jump, METERS_CONTRACT,
+     lambda: monotonic_report(meters_unit_change_jump)),
+    ("meters quota refilled",
+     meters_quota_refilled, METERS_CONTRACT,
+     lambda: monotonic_report(meters_quota_refilled)),
 ]
 
 

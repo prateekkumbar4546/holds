@@ -111,7 +111,7 @@ product claims each day at most once with no day unpriced.
 
 ## Seeded-bug benchmark
 
-`benchmarks/seeded_bugs.py` runs thirty-six plausible but wrong
+`benchmarks/seeded_bugs.py` runs thirty-nine plausible but wrong
 implementations against the same contracts: rounding the wrong
 way, float money math, sorting away the median anchor, dropping a
 chunk boundary, a batch shifted by a unit change, order ids cast
@@ -122,8 +122,9 @@ switched units or whose status was renamed, shipments
 delivered before they shipped or paid before they were
 created, checkouts delivered with no delivery time or
 refunded more than was paid, price periods left overlapping
-or leaving a coverage gap, and similar.
-Current result: 36 of 36 caught, each with a concrete
+or leaving a coverage gap, meter counters reset or jumping
+by a unit change, and similar.
+Current result: 39 of 39 caught, each with a concrete
 counterexample. Results in `benchmarks/results.json`.
 
 One honest note from building it: the first quantile contract
@@ -411,12 +412,48 @@ over plain dict rows, no dataframe library needed:
   open end early to make room; the worked example pairs it
   with row conservation.
 
+- Monotonic sequences: within each group, ordered by a
+  stated column, every stated value column moves only in its
+  stated direction, so a cumulative counter that resets, a
+  remaining quota that refills, or a watermark that moves
+  backwards fails naming the group, the column, and the two
+  rows that part, while every reading stays plausible on its
+  own. Directions are stated per column when a counter rises
+  and a quota drains in one table. A value is judged against
+  the furthest value reached in its direction, not merely
+  the previous row, so a counter that drops and partly
+  recovers still reverses on the recovery row. strict states
+  every successive step moves; max_step states the largest
+  step allowed in the stated direction, boundary included,
+  as one bound or per column, so a unit change jump fails
+  even though it moves the right way. Rows may arrive in any
+  order. Two rows in a group sharing an order value with
+  different values fail as ambiguous, since which came first
+  is unstated, unless allow_order_ties states they are
+  judged in input order. Group values compare by repr, a
+  None group is a group like any other, and a NaN group
+  fails. Values are numbers in exact rational arithmetic or
+  dates and datetimes; a null order or value, bool, string,
+  NaN, or infinity fails with the row named instead of being
+  skipped, mixed kinds fail as incomparable, and an empty
+  batch fails as no evidence unless allow_empty states
+  otherwise. A group with one row carries no comparison,
+  and the report names that instead of letting it pass as
+  evidence. Monotonic is not thereby correct, since a
+  counter can advance by the wrong amount every step, or
+  start from the wrong reading, and stay monotonic; the
+  report note says so. Monotonic alone also accepts
+  dropping the reversing rows, or rewriting a reading to
+  match its neighbours; the worked example pairs it with
+  row conservation.
+
 Each invariant is a predicate (`is_separated`, `schema_holds`,
 `leakage_free`, `unique_keys`, `point_in_time_ok`,
 `join_cardinality`, `dedupe_ok`, `idempotent_ok`,
 `aggregation_ok`, `drift_ok`, `foreign_key_ok`,
 `reconciliation_ok`, `freshness_ok`, `domain_ok`,
-`ordering_ok`, `implication_ok`, `interval_ok`), a contract
+`ordering_ok`, `implication_ok`, `interval_ok`,
+`monotonic_ok`), a contract
 factory for `check()`
 (`separation_contract`, `schema_contract`, `leakage_contract`,
 `unique_contract`, `point_in_time_contract`, `join_contract`,
@@ -425,21 +462,22 @@ factory for `check()`
 `foreign_key_contract`, `reconciliation_contract`,
 `freshness_contract`, `domain_contract`,
 `ordering_contract`, `implication_contract`,
-`interval_contract`),
+`interval_contract`, `monotonic_contract`),
 and a direct checker for data you already have
 (`check_separation`, `check_schema`, `check_leakage`,
 `check_unique`, `check_point_in_time`, `check_join`,
 `check_dedupe`, `check_idempotent`, `check_aggregation`,
 `check_drift`, `check_foreign_key`, `check_reconciliation`,
 `check_freshness`, `check_domain`, `check_ordering`,
-`check_implication`, `check_interval`).
+`check_implication`, `check_interval`,
+`check_monotonic`).
 `drift_stats` gives the
 per-column PSI, bin
 shares, and quantile shifts without a verdict, the way
 `join_stats`, `aggregation_stats`, `foreign_key_stats`,
 `reconciliation_stats`, `freshness_stats`, `domain_stats`,
-`ordering_stats`, `implication_stats`, and
-`interval_stats` give their
+`ordering_stats`, `implication_stats`,
+`interval_stats`, and `monotonic_stats` give their
 arithmetic.
 Direct checks return verdict TESTED with the row count: exact
 over these rows, silent about tomorrow's.
@@ -746,7 +784,7 @@ If you use this software, please cite it:
 @software{holds2026,
   author = {Kumbar, Prateek Kumar},
   title = {holds: contracts for Python data code},
-  version = {0.15.0},
+  version = {0.16.0},
   year = {2026},
   url = {https://github.com/prateekkumbar4546/holds}
 }
