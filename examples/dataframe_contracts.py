@@ -1,8 +1,8 @@
 """Dataframe contracts in use: splits, feature selection, joins,
 deduplication, aggregation, distribution drift, referential
 integrity, reconciliation, freshness, value domains,
-ordering, cross-field implication, intervals, and monotonic
-sequences over plain dict rows,
+ordering, cross-field implication, intervals, monotonic
+sequences, and cadence over plain dict rows,
 checked with holds.frames.
 
 The split functions are ordinary code. The contract next to each
@@ -11,8 +11,8 @@ across the split, and no target among the features.
 """
 import zlib
 
-from holds import (aggregation_contract, contract,
-                   dedupe_contract, domain_contract,
+from holds import (aggregation_contract, cadence_contract,
+                   contract, dedupe_contract, domain_contract,
                    drift_contract,
                    foreign_key_contract, freshness_contract,
                    implication_contract, interval_contract,
@@ -619,4 +619,56 @@ def publish_meters(rows: list):
     monotonic, and the contract also requires the input rows
     back exactly, because monotonic alone would accept
     quietly dropping the readings that reverse."""
+    return [dict(row) for row in rows]
+
+
+# Store heartbeats, in minutes. Each expected store reports
+# every 15 minutes across the stated hour, never twice inside
+# 5 minutes. A store that stalls and recovers still has a
+# fresh latest row, so freshness alone cannot see the hole;
+# the gap bound names it, the expected groups name a store
+# that never reported, and the window names coverage that
+# starts late or ends early.
+HEARTBEATS = (
+    [{"store": "a", "minute": m}
+     for m in (0, 15, 30, 45, 60)]
+    + [{"store": "b", "minute": m}
+       for m in (0, 15, 30, 45, 60)])
+HEARTBEAT_STORES = ["a", "b"]
+
+_heartbeats = cadence_contract(
+    "minute", 15, group_cols="store", min_gap=5,
+    expected_groups=HEARTBEAT_STORES, window=(0, 60),
+    name="publish_heartbeats")
+
+
+def _publish_heartbeats_ensures(rows, result):
+    # Cadence alone accepts a publish step that drops a
+    # whole unexpected store, shifts every timestamp
+    # together, or invents filler heartbeats to plug a
+    # stall, since the survivors keep their gaps either way.
+    # Conservation is the other half: exactly the input rows
+    # come out.
+    return result == rows and _heartbeats.ensures(rows, result)
+
+
+@contract(requires=_heartbeats.requires,
+          ensures=_publish_heartbeats_ensures,
+          name="publish_heartbeats")
+def publish_heartbeats(rows: list):
+    """Publish store heartbeats that keep their cadence.
+    Every timestamp can sit inside its own domain and the
+    latest row can look fresh while a store stalled for
+    half the hour and recovered, a retry published the same
+    heartbeat twice, or a store never reported at all and
+    the stores still sending covered for it in every total.
+    The contract states the largest gap, the smallest gap,
+    the expected stores, and the coverage window, and fails
+    naming the store and the two rows that part. Regular is
+    not thereby right, since heartbeats can arrive like
+    clockwork carrying wrong values and every timestamp can
+    shift together and keep its gaps, and the contract also
+    requires the input rows back exactly, because cadence
+    alone would accept invented filler rows plugging a
+    stall."""
     return [dict(row) for row in rows]

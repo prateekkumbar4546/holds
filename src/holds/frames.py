@@ -89,6 +89,14 @@ when they slip:
   own domain while the sequence runs backwards, and every
   increment, rate, and label computed from it is wrong from
   that row on.
+- cadence: successive events in each group sit within a
+  stated largest gap, and above a stated smallest gap when
+  bursts matter, with expected groups and a coverage window
+  stated. A feed can stall for hours, recover, and pass
+  freshness on its latest row while the middle of the batch
+  is missing; cadence is the statement that names the hole,
+  and the window edges name coverage that starts late or
+  ends early however regular the events between are.
 - deduplication and idempotency: a dedupe keeps exactly the
   stated occurrence of each key, in order, with its payload
   untouched, and no distinct row dropped or invented. A pipeline
@@ -6230,4 +6238,648 @@ def check_monotonic(rows, order_col, value_cols, group_cols=None,
             report.notes.append(
                 "monotonic: no successive pair in any group, "
                 "so direction carries no evidence here")
+    return report
+
+
+def _validate_cadence_args(time_col, max_gap, group_cols,
+                           min_gap, expected_groups, window,
+                           allow_empty):
+    """(group columns, expected groups or None, normalized
+    window or None), or ValueError. A statement that
+    contradicts itself (a smallest gap above the largest, an
+    empty batch allowed beside stated coverage, a window that
+    ends before it starts) raises here instead of failing
+    every batch."""
+    if not isinstance(time_col, str) or not time_col:
+        raise ValueError(
+            f"time_col must be a column name, got {time_col!r}")
+    _validate_duration("max_gap", max_gap)
+    _validate_duration("min_gap", min_gap, allow_none=True)
+    if min_gap is not None:
+        try:
+            inverted = min_gap > max_gap
+        except TypeError:
+            # A zero bound of either kind still means zero:
+            # a zero smallest gap inverts nothing, and a
+            # positive smallest gap beside a zero largest
+            # gap inverts everything.
+            if min_gap == min_gap * 0:
+                inverted = False
+            elif max_gap == max_gap * 0:
+                inverted = True
+            else:
+                raise ValueError(
+                    "min_gap and max_gap must be stated in "
+                    "the same units (numbers for numeric "
+                    "times, timedeltas for datetimes), got "
+                    f"min_gap={min_gap!r} and "
+                    f"max_gap={max_gap!r}")
+        if inverted:
+            raise ValueError(
+                f"min_gap {min_gap!r} is above max_gap "
+                f"{max_gap!r}; no gap can satisfy both")
+    cols = []
+    if group_cols is not None:
+        if isinstance(group_cols, str):
+            cols = [group_cols]
+        elif isinstance(group_cols, (bytes, dict)) or not hasattr(
+                group_cols, "__iter__"):
+            raise ValueError(
+                "group_cols must be a column name or a "
+                "non-empty sequence of column names")
+        else:
+            cols = list(group_cols)
+        if not cols or not all(
+                isinstance(col, str) and col for col in cols):
+            raise ValueError(
+                "group_cols must be a column name or a "
+                "non-empty sequence of column names")
+        if len(set(cols)) != len(cols):
+            raise ValueError("group columns must not repeat")
+        if time_col in cols:
+            raise ValueError(
+                f"group column {time_col!r} is also the time "
+                "column")
+    if not isinstance(allow_empty, bool):
+        raise ValueError(
+            f"allow_empty must be True or False, "
+            f"got {allow_empty!r}")
+    expected = None
+    if expected_groups is not None:
+        if not cols:
+            raise ValueError(
+                "expected_groups requires group_cols: state "
+                "which columns name a group")
+        expected = _normalize_expected_groups(expected_groups,
+                                              cols)
+    normalized_window = None
+    if window is not None:
+        if isinstance(window, (str, bytes, dict)) or not hasattr(
+                window, "__iter__"):
+            raise ValueError(
+                "window must be a (start, end) pair, got "
+                f"{window!r}")
+        bounds = list(window)
+        if len(bounds) != 2:
+            raise ValueError(
+                "window must be a (start, end) pair, got "
+                f"{window!r}")
+        normalized = []
+        for label, bound in zip(("start", "end"), bounds):
+            if bound is None:
+                raise ValueError(
+                    f"window {label} must be stated, got None")
+            value, problem = _ordering_value(bound)
+            if problem is not None:
+                raise ValueError(
+                    f"window {label} must be a number or a "
+                    f"date or datetime, got {bound!r}")
+            normalized.append(value)
+        try:
+            ordered = normalized[0] < normalized[1]
+        except TypeError:
+            raise ValueError(
+                "window start and end cannot be compared "
+                "(mixed kinds, such as a number beside a "
+                f"datetime), got {window!r}")
+        if not ordered:
+            raise ValueError(
+                f"window must start before it ends, got "
+                f"{window!r}")
+        normalized_window = (normalized[0], normalized[1],
+                             bounds[0], bounds[1])
+    if allow_empty and (expected is not None
+                        or normalized_window is not None):
+        raise ValueError(
+            "allow_empty beside expected_groups or a window "
+            "contradicts itself: stated coverage is exactly "
+            "what an empty batch cannot carry")
+    return cols, expected, normalized_window
+
+
+def _below_min_gap(gap, min_gap):
+    """True when gap is below min_gap, False when at or above
+    it (boundary included), None when the two cannot be
+    compared. A zero bound of the wrong kind still means
+    zero, and no successive gap is below zero."""
+    try:
+        return gap < min_gap
+    except TypeError:
+        if min_gap == min_gap * 0 \
+                and not isinstance(min_gap, bool):
+            return False
+        return None
+
+
+def _cadence_scan(rows, time_col, max_gap, cols, min_gap,
+                  expected, window):
+    """(stats, first malformed counterexample). Every row is
+    scanned even after a violation, so counts describe the
+    whole batch, and a malformed row anywhere is reported
+    before any cadence violation: shape first, then values."""
+    stats = {
+        "rows": len(rows), "groups": 0,
+        "expected_groups": (None if expected is None
+                            else len(expected)),
+        "missing_groups": [],
+        "comparisons": 0, "edge_comparisons": 0,
+        "gap_violations": 0, "burst_violations": 0,
+        "edge_violations": 0, "outside_window": 0,
+        "duplicate_times": 0,
+        "violations": 0, "first_violation": None,
+        "smallest_gap": None, "largest_gap": None,
+        "gaps_comparable": True,
+    }
+    stated = {"max_gap": repr(max_gap)}
+    if min_gap is not None:
+        stated["min_gap"] = repr(min_gap)
+    if window is not None:
+        stated["window"] = (repr(window[2]), repr(window[3]))
+    violations = []
+    groups = {}
+    seen_groups = set()
+    malformed = None
+    for i, row in enumerate(rows):
+        if not isinstance(row, dict):
+            if malformed is None:
+                malformed = {"reason": "row is not a dict",
+                             "row": i}
+            continue
+        missing = [col for col in cols + [time_col]
+                   if col not in row]
+        if missing:
+            if malformed is None:
+                malformed = {"reason": "missing column",
+                             "row": i, "column": missing[0]}
+            continue
+        group = {col: repr(row[col]) for col in cols}
+        base = {"row": i, "group": group,
+                "time_column": time_col,
+                "time": repr(row[time_col]),
+                "stated": dict(stated)}
+        if any(isinstance(row[col], float)
+               and math.isnan(row[col]) for col in cols):
+            violations.append({
+                "reason": "group value is NaN, which names "
+                          "no group a cadence can belong to",
+                **base})
+            continue
+        key = tuple(repr(row[col]) for col in cols)
+        seen_groups.add(key)
+        raw = row[time_col]
+        if raw is None:
+            violations.append({
+                "reason": "time is null (a missing timestamp "
+                          "is a completeness statement, not "
+                          "an event in a cadence)",
+                "column": time_col, "value": repr(raw),
+                **base})
+            continue
+        value, problem = _ordering_value(raw)
+        if problem is not None:
+            violations.append({"reason": problem,
+                               "column": time_col,
+                               "value": repr(raw), **base})
+            continue
+        groups.setdefault(key, []).append({
+            "row": i, "group": group, "time": value,
+            "time_raw": raw,
+        })
+    stats["groups"] = len(groups)
+    if expected is not None:
+        for values in expected:
+            key = tuple(repr(value) for value in values)
+            if key not in seen_groups:
+                group = {col: repr(value) for col, value
+                         in zip(cols, values)}
+                stats["missing_groups"].append(group)
+                violations.append({
+                    "reason": "expected group has no rows "
+                              "(the group never reported in "
+                              "the batch, so its cadence has "
+                              "a gap with no far side; the "
+                              "groups still reporting cannot "
+                              "cover for it)",
+                    "row": None, "group": group,
+                    "time_column": time_col,
+                    "stated": dict(stated)})
+    for items in groups.values():
+        try:
+            ordered = sorted(
+                items, key=lambda item: (item["time"],
+                                         item["row"]))
+        except TypeError:
+            first = min(items, key=lambda item: item["row"])
+            violations.append({
+                "reason": "times in one group cannot be "
+                          "compared (mixed kinds, such as a "
+                          "number beside a datetime, or "
+                          "aware beside naive datetimes)",
+                "row": first["row"], "group": first["group"],
+                "time_column": time_col,
+                "time": repr(first["time_raw"]),
+                "stated": dict(stated)})
+            continue
+        for previous, item in zip(ordered, ordered[1:]):
+            stats["comparisons"] += 1
+            gap = item["time"] - previous["time"]
+            base = {
+                "row": item["row"],
+                "other_row": previous["row"],
+                "group": item["group"],
+                "time_column": time_col,
+                "time": repr(item["time_raw"]),
+                "other_time": repr(previous["time_raw"]),
+                "gap": (str(gap) if isinstance(gap, Fraction)
+                        else repr(gap)),
+                "stated": dict(stated),
+            }
+            if gap == gap * 0:
+                stats["duplicate_times"] += 1
+            if stats["gaps_comparable"]:
+                try:
+                    if stats["smallest_gap"] is None \
+                            or gap < stats["smallest_gap"]:
+                        stats["smallest_gap"] = gap
+                    if stats["largest_gap"] is None \
+                            or gap > stats["largest_gap"]:
+                        stats["largest_gap"] = gap
+                except TypeError:
+                    stats["smallest_gap"] = None
+                    stats["largest_gap"] = None
+                    stats["gaps_comparable"] = False
+            exceeds = _exceeds(gap, max_gap)
+            if exceeds is None:
+                violations.append({
+                    "reason": "gap cannot be compared with "
+                              "the stated max_gap (state "
+                              "max_gap in the units of the "
+                              "times: a number for numeric "
+                              "times, a timedelta for "
+                              "datetimes)",
+                    **base})
+            elif exceeds:
+                stats["gap_violations"] += 1
+                violations.append({
+                    "reason": "gap between successive "
+                              "events in the group is above "
+                              "the stated max_gap (the source "
+                              "stalled, a batch was dropped, "
+                              "or late rows were filtered "
+                              "out; the latest row can still "
+                              "look fresh while the middle "
+                              "of the batch is missing)",
+                    **base})
+            if min_gap is not None:
+                below = _below_min_gap(gap, min_gap)
+                if below is None:
+                    violations.append({
+                        "reason": "gap cannot be compared "
+                                  "with the stated min_gap "
+                                  "(state min_gap in the "
+                                  "units of the times: a "
+                                  "number for numeric times, "
+                                  "a timedelta for "
+                                  "datetimes)",
+                        **base})
+                elif below:
+                    stats["burst_violations"] += 1
+                    violations.append({
+                        "reason": "gap between successive "
+                                  "events in the group is "
+                                  "below the stated min_gap "
+                                  "(a duplicated emission, a "
+                                  "retry that published twice, "
+                                  "or two sources reporting "
+                                  "as one group)",
+                        **base})
+        if window is not None:
+            start, end, start_raw, end_raw = window
+            for item in ordered:
+                try:
+                    outside = (item["time"] < start
+                               or item["time"] > end)
+                except TypeError:
+                    outside = None
+                if outside is None:
+                    violations.append({
+                        "reason": "time cannot be compared "
+                                  "with the stated window "
+                                  "(state the window in the "
+                                  "same kind as the times: "
+                                  "numbers for numeric times, "
+                                  "datetimes for datetimes)",
+                        "row": item["row"],
+                        "group": item["group"],
+                        "time_column": time_col,
+                        "time": repr(item["time_raw"]),
+                        "stated": dict(stated)})
+                    break
+                if outside:
+                    stats["outside_window"] += 1
+                    violations.append({
+                        "reason": "event sits outside the "
+                                  "stated window (a late row "
+                                  "from before the window, or "
+                                  "a future-dated row past "
+                                  "its end)",
+                        "row": item["row"],
+                        "group": item["group"],
+                        "time_column": time_col,
+                        "time": repr(item["time_raw"]),
+                        "stated": dict(stated)})
+            edges = ((ordered[0], start, start_raw,
+                      "window start", 1),
+                     (ordered[-1], end, end_raw,
+                      "window end", -1))
+            for item, bound, bound_raw, label, sign in edges:
+                try:
+                    edge_gap = (item["time"] - bound) * sign
+                except TypeError:
+                    continue
+                stats["edge_comparisons"] += 1
+                if edge_gap < edge_gap * 0:
+                    continue
+                base = {
+                    "row": item["row"],
+                    "group": item["group"],
+                    "time_column": time_col,
+                    "time": repr(item["time_raw"]),
+                    "edge": label,
+                    "edge_time": repr(bound_raw),
+                    "gap": (str(edge_gap)
+                            if isinstance(edge_gap, Fraction)
+                            else repr(edge_gap)),
+                    "stated": dict(stated),
+                }
+                exceeds = _exceeds(edge_gap, max_gap)
+                if exceeds is None:
+                    violations.append({
+                        "reason": "edge gap cannot be "
+                                  "compared with the stated "
+                                  "max_gap (state max_gap in "
+                                  "the units of the times: a "
+                                  "number for numeric times, "
+                                  "a timedelta for "
+                                  "datetimes)",
+                        **base})
+                elif exceeds:
+                    stats["edge_violations"] += 1
+                    violations.append({
+                        "reason": "gap between the stated "
+                                  + label + " and the nearest "
+                                  "event in the group is "
+                                  "above the stated max_gap "
+                                  "(coverage starts late or "
+                                  "ends early, however "
+                                  "regular the events between "
+                                  "are)",
+                        **base})
+    stats["violations"] = len(violations)
+    if violations:
+        stats["first_violation"] = min(
+            enumerate(violations),
+            key=lambda pair: (pair[1]["row"] is None,
+                              pair[1]["row"] or 0,
+                              pair[0]))[1]
+    return stats, malformed
+
+
+def _cadence_summary(stats):
+    return {key: value for key, value in stats.items()
+            if key != "first_violation"} | {
+            "first_violation_row": (
+                None if stats["first_violation"] is None
+                else stats["first_violation"]["row"])}
+
+
+def cadence_stats(rows, time_col, max_gap, group_cols=None,
+                  min_gap=None, expected_groups=None,
+                  window=None):
+    """Exact cadence arithmetic over rows of dicts, computed
+    without a verdict: the group, successive comparison, and
+    window edge comparison counts, gap, burst, edge, outside
+    window, and duplicate time counts with the first
+    violating row, the missing expected groups, and the
+    smallest and largest successive gaps (exact Fractions for
+    numeric times, timedeltas for datetimes), so a gap
+    approaching its stated bound is visible before it
+    crosses. When gaps of different kinds appear they have
+    no smallest or largest, both read None, and
+    ``gaps_comparable`` is False. Raises ValueError for a
+    bad cadence statement or malformed rows; use
+    ``cadence_ok`` when malformed rows should be a FAILED
+    verdict instead."""
+    cols, expected, normalized_window = _validate_cadence_args(
+        time_col, max_gap, group_cols, min_gap,
+        expected_groups, window, False)
+    rows = list(rows)
+    stats, malformed = _cadence_scan(
+        rows, time_col, max_gap, cols, min_gap, expected,
+        normalized_window)
+    if malformed is not None:
+        raise ValueError(
+            f"{malformed['reason']} at row {malformed['row']}")
+    return _cadence_summary(stats)
+
+
+def _cadence_verdict(rows, time_col, max_gap, cols, min_gap,
+                     expected, window, allow_empty):
+    """(ok, counterexample, summary). Shared by the
+    predicate, the direct checker, and the contract factory
+    so all three mean exactly the same thing by cadence."""
+    rows = list(rows)
+    stats, malformed = _cadence_scan(
+        rows, time_col, max_gap, cols, min_gap, expected,
+        window)
+    if malformed is not None:
+        return False, malformed, None
+    summary = _cadence_summary(stats)
+    evidence = {"rows": len(rows), "groups": stats["groups"],
+                "comparisons": stats["comparisons"],
+                "violations": stats["violations"]}
+    if not rows and not allow_empty:
+        return False, {
+            "reason": "no rows: an empty batch carries no "
+                      "evidence that events arrive within "
+                      "the stated gap (state "
+                      "allow_empty=True when an empty batch "
+                      "is legitimate)",
+            **evidence}, summary
+    if stats["first_violation"] is not None:
+        return False, {**stats["first_violation"],
+                       **evidence}, summary
+    return True, None, summary
+
+
+def cadence_ok(rows, time_col, max_gap, group_cols=None,
+               min_gap=None, expected_groups=None,
+               window=None, allow_empty=False):
+    """Predicate form: (True, None) when successive events in
+    each group sit within the stated gap bounds, else
+    (False, counterexample) naming the group and the two
+    rows that part, with the whole batch violation count.
+
+    A heartbeat, a scheduled snapshot, or a sensor feed
+    states a cadence: no two successive events in a group
+    sit more than ``max_gap`` apart, boundary included, in
+    the units of the times (a number for numeric times, a
+    timedelta for datetimes). Freshness judges only the
+    latest row, so a feed can stall for hours, recover, and
+    look fresh while the middle of the batch is missing;
+    cadence is the statement that names the hole. ``min_gap``
+    states the smallest gap allowed, boundary included, so
+    a duplicated emission or a retry that published twice
+    fails as a burst; without it, duplicate times are
+    counted, not failed. ``group_cols`` is a column name or
+    sequence of names naming whose cadence it is (a store, a
+    device, a job); with none stated, the whole table is one
+    group. Group values compare by repr, so 1, True, 1.0,
+    and "1" are four different groups, a None group is a
+    group like any other, and a NaN group value fails. Rows
+    may arrive in any order; each group is judged sorted by
+    ``time_col``.
+
+    ``expected_groups`` states the groups that must report,
+    as in ``freshness_ok``: an expected group with no rows
+    fails as missing, since its gap has no far side.
+    ``window=(start, end)`` states the coverage window: the
+    first event in each group sits at most ``max_gap`` after
+    the start, the last at most ``max_gap`` before the end,
+    and no event sits outside the window, so coverage that
+    starts late or ends early fails however regular the
+    events between are. The window is stated, never read
+    from a clock, so a backfill is judged against its own
+    window.
+
+    Times are numbers (compared in exact rational
+    arithmetic) or dates and datetimes. A null time, a bool,
+    string, NaN, or infinity fails with the row named
+    instead of being skipped, times of mixed kinds fail as
+    incomparable, and a missing column fails however the
+    values look. An empty batch fails as no evidence unless
+    ``allow_empty=True`` states that empty is legitimate
+    here, which cannot be stated beside expected groups or
+    a window, and a group with one row and no window carries
+    no comparison, which the stats and report name. Regular
+    is not thereby correct: events can arrive like clockwork
+    carrying the wrong values, every timestamp can shift
+    together and keep its gaps, and filler rows invented to
+    plug a hole satisfy the gap bound; nothing here states
+    the events are the right ones."""
+    cols, expected, normalized_window = _validate_cadence_args(
+        time_col, max_gap, group_cols, min_gap,
+        expected_groups, window, allow_empty)
+    ok, counterexample, _ = _cadence_verdict(
+        rows, time_col, max_gap, cols, min_gap, expected,
+        normalized_window, allow_empty)
+    return ok, counterexample
+
+
+def cadence_contract(time_col, max_gap, group_cols=None,
+                     min_gap=None, expected_groups=None,
+                     window=None, allow_empty=False,
+                     name="cadence"):
+    """Contract for fn(rows, ...) -> rows, where the output
+    events keep the stated cadence within each group: a
+    publish step whose heartbeats never stall past the
+    stated gap, never burst below the stated smallest gap,
+    cover every expected group, and cover the stated window
+    edge to edge. The statement is snapshotted when the
+    contract is built, so later mutation cannot rewrite it,
+    and a self-contradicting statement raises ValueError
+    there instead of failing every check later. The input
+    batch must be dict rows carrying the stated columns;
+    that precondition is what lets check() shrink a
+    counterexample without shrinking it into a malformed
+    batch that fails for the wrong reason. Cadence alone
+    accepts an output that drops a whole unexpected group,
+    shifts every timestamp together, or invents filler rows
+    to plug a hole, so pair it with a conservation statement
+    about the input when the function is supposed to pass
+    rows through; the worked example does exactly that."""
+    cols, expected, normalized_window = _validate_cadence_args(
+        time_col, max_gap, group_cols, min_gap,
+        expected_groups, window, allow_empty)
+    # Snapshot the normalized statement, not the raw
+    # arguments, so a generator stated for group columns,
+    # expected groups, or the window is consumed once here
+    # and cannot be exhausted before a later check.
+    snapshot = copy.deepcopy(
+        (time_col, max_gap, cols or None, min_gap,
+         expected,
+         None if normalized_window is None
+         else (normalized_window[2], normalized_window[3]),
+         allow_empty))
+    required = cols + [time_col]
+
+    def requires(rows, *rest):
+        if not isinstance(rows, list):
+            return False
+        return all(isinstance(row, dict)
+                   and all(col in row for col in required)
+                   for row in rows)
+
+    def ensures(*args):
+        result = args[-1]
+        if not isinstance(result, list):
+            return False
+        (stated_time, stated_max, stated_groups, stated_min,
+         stated_expected, stated_window,
+         stated_empty) = snapshot
+        ok, _ = cadence_ok(
+            result, stated_time, stated_max,
+            group_cols=stated_groups, min_gap=stated_min,
+            expected_groups=stated_expected,
+            window=stated_window, allow_empty=stated_empty)
+        return ok
+
+    return Contract(requires=requires, ensures=ensures,
+                    name=name)
+
+
+def check_cadence(rows, time_col, max_gap, group_cols=None,
+                  min_gap=None, expected_groups=None,
+                  window=None, allow_empty=False) -> Report:
+    """Exact cadence check over rows you already have. The
+    notes carry the group, comparison, gap violation, burst
+    violation, edge violation, and duplicate time counts,
+    and name a batch with no successive pair and no window
+    edge as carrying no evidence about cadence. Verdict
+    TESTED is exact over these rows and silent about the
+    next batch, same as the other direct checkers."""
+    cols, expected, normalized_window = _validate_cadence_args(
+        time_col, max_gap, group_cols, min_gap,
+        expected_groups, window, allow_empty)
+    rows = list(rows)
+    ok, counterexample, summary = _cadence_verdict(
+        rows, time_col, max_gap, cols, min_gap, expected,
+        normalized_window, allow_empty)
+    report = _direct_report(
+        "check_cadence", ok, counterexample, len(rows),
+        "exact over the rows given; regular is not thereby "
+        "correct (events can arrive like clockwork carrying "
+        "the wrong values, every timestamp can shift "
+        "together and keep its gaps, and filler rows "
+        "invented to plug a hole satisfy the gap bound), "
+        "and future rows are not covered")
+    if summary is not None:
+        report.notes.append(
+            f"cadence: rows={summary['rows']} "
+            f"groups={summary['groups']} "
+            f"comparisons={summary['comparisons']} "
+            f"edge_comparisons="
+            f"{summary['edge_comparisons']} "
+            f"gap_violations={summary['gap_violations']} "
+            f"burst_violations="
+            f"{summary['burst_violations']} "
+            f"edge_violations={summary['edge_violations']} "
+            f"duplicate_times={summary['duplicate_times']} "
+            f"violations={summary['violations']}")
+        if summary["comparisons"] == 0 \
+                and summary["edge_comparisons"] == 0 and rows:
+            report.notes.append(
+                "cadence: no successive pair in any group "
+                "and no window edge, so cadence carries "
+                "no evidence here")
     return report

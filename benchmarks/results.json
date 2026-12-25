@@ -1,6 +1,6 @@
 {
-  "caught": 39,
-  "total": 39,
+  "caught": 42,
+  "total": 42,
   "variants": [
     {
       "variant": "cap rounds up",
@@ -907,6 +907,92 @@
         "rows": 5,
         "groups": 2,
         "comparisons": 3,
+        "violations": 1
+      }
+    },
+    {
+      "variant": "heartbeats stall and recover",
+      "detected": true,
+      "verdict": "FAILED",
+      "cases_run": 9,
+      "counterexample": {
+        "reason": "gap between successive events in the group is above the stated max_gap (the source stalled, a batch was dropped, or late rows were filtered out; the latest row can still look fresh while the middle of the batch is missing)",
+        "row": 2,
+        "other_row": 1,
+        "group": {
+          "store": "'a'"
+        },
+        "time_column": "minute",
+        "time": "45",
+        "other_time": "15",
+        "gap": "30",
+        "stated": {
+          "max_gap": "15",
+          "min_gap": "5",
+          "window": [
+            "0",
+            "60"
+          ]
+        },
+        "rows": 9,
+        "groups": 2,
+        "comparisons": 7,
+        "violations": 1
+      }
+    },
+    {
+      "variant": "heartbeats retry published twice",
+      "detected": true,
+      "verdict": "FAILED",
+      "cases_run": 11,
+      "counterexample": {
+        "reason": "gap between successive events in the group is below the stated min_gap (a duplicated emission, a retry that published twice, or two sources reporting as one group)",
+        "row": 10,
+        "other_row": 2,
+        "group": {
+          "store": "'a'"
+        },
+        "time_column": "minute",
+        "time": "30",
+        "other_time": "30",
+        "gap": "0",
+        "stated": {
+          "max_gap": "15",
+          "min_gap": "5",
+          "window": [
+            "0",
+            "60"
+          ]
+        },
+        "rows": 11,
+        "groups": 2,
+        "comparisons": 9,
+        "violations": 1
+      }
+    },
+    {
+      "variant": "heartbeats store never reports",
+      "detected": true,
+      "verdict": "FAILED",
+      "cases_run": 5,
+      "counterexample": {
+        "reason": "expected group has no rows (the group never reported in the batch, so its cadence has a gap with no far side; the groups still reporting cannot cover for it)",
+        "row": null,
+        "group": {
+          "store": "'b'"
+        },
+        "time_column": "minute",
+        "stated": {
+          "max_gap": "15",
+          "min_gap": "5",
+          "window": [
+            "0",
+            "60"
+          ]
+        },
+        "rows": 5,
+        "groups": 1,
+        "comparisons": 4,
         "violations": 1
       }
     }

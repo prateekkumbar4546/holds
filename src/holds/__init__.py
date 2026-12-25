@@ -33,9 +33,12 @@ shipped, delivered; p10, p50, p90), and cross-field
 implications within each row (delivered implies a delivery
 time, a refund no larger than the amount paid), intervals
 that never overlap within a group and never break coverage by
-more than a stated gap, and monotonic sequences within each
+more than a stated gap, monotonic sequences within each
 group (a cumulative counter never resets, a remaining quota
-never refills), over plain dict rows.
+never refills), and cadence within each group (successive
+events never sit more than a stated gap apart, so a feed
+that stalled and recovered cannot hide the hole behind a
+fresh latest row), over plain dict rows.
 
 Standard library only. Runs on a laptop.
 """
@@ -100,6 +103,10 @@ from .frames import (
     monotonic_contract,
     monotonic_ok,
     monotonic_stats,
+    cadence_contract,
+    cadence_ok,
+    cadence_stats,
+    check_cadence,
     ordering_contract,
     ordering_ok,
     ordering_stats,
@@ -120,7 +127,7 @@ from .frames import (
     separation_contract,
 )
 
-__version__ = "0.16.0"
+__version__ = "0.17.0"
 __all__ = [
     "Contract",
     "ContractViolation",
@@ -195,6 +202,10 @@ __all__ = [
     "monotonic_ok",
     "monotonic_contract",
     "check_monotonic",
+    "cadence_stats",
+    "cadence_ok",
+    "cadence_contract",
+    "check_cadence",
     "join_cardinality",
     "join_contract",
     "check_join",

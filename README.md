@@ -89,7 +89,7 @@ It is deliberately honest about limits:
 4. CSV field round trip: quoting then decoding is identity,
    including commas, quotes, and line breaks.
 
-`examples/dataframe_contracts.py` adds fourteen dataframe shaped
+`examples/dataframe_contracts.py` adds sixteen dataframe shaped
 components over plain dict rows: group split (no group on both
 sides), time split (train strictly before the cutoff), feature
 selection (no target, no forbidden columns, nothing dropped), a
@@ -106,12 +106,16 @@ stated hour, sensor readings published only while every
 value sits in its stated domain, shipments published
 only while their lifecycle stages run in order, and
 checkouts published only while their fields agree with
-each other, and price periods published only while each
-product claims each day at most once with no day unpriced.
+each other, price periods published only while each
+product claims each day at most once with no day unpriced,
+meter readings published only while the cumulative counter
+advances and the remaining quota drains, and store
+heartbeats published only while every expected store keeps
+its stated cadence across the stated hour.
 
 ## Seeded-bug benchmark
 
-`benchmarks/seeded_bugs.py` runs thirty-nine plausible but wrong
+`benchmarks/seeded_bugs.py` runs forty-two plausible but wrong
 implementations against the same contracts: rounding the wrong
 way, float money math, sorting away the median anchor, dropping a
 chunk boundary, a batch shifted by a unit change, order ids cast
@@ -123,8 +127,10 @@ delivered before they shipped or paid before they were
 created, checkouts delivered with no delivery time or
 refunded more than was paid, price periods left overlapping
 or leaving a coverage gap, meter counters reset or jumping
-by a unit change, and similar.
-Current result: 39 of 39 caught, each with a concrete
+by a unit change, heartbeats stalling and recovering or
+published twice by a retry or a store never reporting, and
+similar.
+Current result: 42 of 42 caught, each with a concrete
 counterexample. Results in `benchmarks/results.json`.
 
 One honest note from building it: the first quantile contract
@@ -447,13 +453,48 @@ over plain dict rows, no dataframe library needed:
   match its neighbours; the worked example pairs it with
   row conservation.
 
+- Cadence: successive events in each group sit at most a
+  stated max_gap apart, boundary included, so a heartbeat
+  feed that stalls for half the hour and recovers fails
+  naming the group and the two rows around the hole, while
+  its latest row still looks fresh and every timestamp sits
+  in its own domain. min_gap states the smallest gap
+  allowed, so a duplicated emission or a retry that
+  published twice fails as a burst; without it, duplicate
+  times are counted, not failed. expected_groups states the
+  groups that must report, since a missing group has a gap
+  with no far side, and window states the coverage window:
+  the first event sits at most max_gap after the start, the
+  last at most max_gap before the end, and no event sits
+  outside it, so coverage that starts late or ends early
+  fails however regular the events between are. The window
+  is stated, never read from a clock. Rows may arrive in
+  any order. Group values compare by repr, a None group is
+  a group like any other, and a NaN group fails. Times are
+  numbers in exact rational arithmetic or dates and
+  datetimes; a null time, bool, string, NaN, or infinity
+  fails with the row named instead of being skipped, mixed
+  kinds fail as incomparable, and an empty batch fails as
+  no evidence unless allow_empty states otherwise, which
+  cannot be stated beside expected groups or a window. A
+  group with one row and no window carries no comparison,
+  and the report names that instead of letting it pass as
+  evidence. Regular is not thereby correct, since events
+  can arrive like clockwork carrying the wrong values,
+  every timestamp can shift together and keep its gaps, and
+  filler rows invented to plug a hole satisfy the gap
+  bound; the report note says so. Cadence alone also
+  accepts dropping a whole unexpected group or inventing
+  filler rows; the worked example pairs it with row
+  conservation.
+
 Each invariant is a predicate (`is_separated`, `schema_holds`,
 `leakage_free`, `unique_keys`, `point_in_time_ok`,
 `join_cardinality`, `dedupe_ok`, `idempotent_ok`,
 `aggregation_ok`, `drift_ok`, `foreign_key_ok`,
 `reconciliation_ok`, `freshness_ok`, `domain_ok`,
 `ordering_ok`, `implication_ok`, `interval_ok`,
-`monotonic_ok`), a contract
+`monotonic_ok`, `cadence_ok`), a contract
 factory for `check()`
 (`separation_contract`, `schema_contract`, `leakage_contract`,
 `unique_contract`, `point_in_time_contract`, `join_contract`,
@@ -462,7 +503,8 @@ factory for `check()`
 `foreign_key_contract`, `reconciliation_contract`,
 `freshness_contract`, `domain_contract`,
 `ordering_contract`, `implication_contract`,
-`interval_contract`, `monotonic_contract`),
+`interval_contract`, `monotonic_contract`,
+`cadence_contract`),
 and a direct checker for data you already have
 (`check_separation`, `check_schema`, `check_leakage`,
 `check_unique`, `check_point_in_time`, `check_join`,
@@ -470,14 +512,15 @@ and a direct checker for data you already have
 `check_drift`, `check_foreign_key`, `check_reconciliation`,
 `check_freshness`, `check_domain`, `check_ordering`,
 `check_implication`, `check_interval`,
-`check_monotonic`).
+`check_monotonic`, `check_cadence`).
 `drift_stats` gives the
 per-column PSI, bin
 shares, and quantile shifts without a verdict, the way
 `join_stats`, `aggregation_stats`, `foreign_key_stats`,
 `reconciliation_stats`, `freshness_stats`, `domain_stats`,
 `ordering_stats`, `implication_stats`,
-`interval_stats`, and `monotonic_stats` give their
+`interval_stats`, `monotonic_stats`, and `cadence_stats`
+give their
 arithmetic.
 Direct checks return verdict TESTED with the row count: exact
 over these rows, silent about tomorrow's.
@@ -784,7 +827,7 @@ If you use this software, please cite it:
 @software{holds2026,
   author = {Kumbar, Prateek Kumar},
   title = {holds: contracts for Python data code},
-  version = {0.16.0},
+  version = {0.17.0},
   year = {2026},
   url = {https://github.com/prateekkumbar4546/holds}
 }

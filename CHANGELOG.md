@@ -1,5 +1,75 @@
 # Changelog
 
+## 0.17.0
+
+- Cadence contracts in `holds.frames`: `cadence_ok`,
+  `cadence_contract`, and `check_cadence` verify that
+  successive events in each group sit at most a stated
+  `max_gap` apart, boundary included, so a heartbeat feed
+  that stalls and recovers fails naming the group and the
+  two rows around the hole while its latest row still
+  looks fresh and every timestamp sits in its own domain.
+  Freshness judges only the latest row; cadence is the
+  statement that names a missing middle. `min_gap` states
+  the smallest gap allowed, boundary included, so a
+  duplicated emission or a retry that published twice
+  fails as a burst; without it, duplicate times are
+  counted, not failed. `group_cols` names whose cadence it
+  is, as one column or a composite; with none stated the
+  whole table is one group. Group values compare by repr,
+  so 1, True, 1.0, and "1" are four different groups, a
+  None group is a group like any other, and a NaN group
+  value fails. Rows may arrive in any order.
+  `expected_groups` states the groups that must report,
+  as in freshness, since a missing group has a gap with
+  no far side, and groups beyond the expected list pass
+  but are judged. `window` states the coverage window as
+  a (start, end) pair, never read from a clock: the first
+  event in each group sits at most `max_gap` after the
+  start, the last at most `max_gap` before the end, and
+  no event sits outside the window, so coverage that
+  starts late or ends early fails however regular the
+  events between are. Times are numbers in exact rational
+  arithmetic or dates and datetimes, and the bounds are
+  in the units of the times, a number or a timedelta; a
+  null time, bool, string, NaN, or infinity fails with
+  the row named instead of being skipped, mixed kinds
+  fail as incomparable, a missing column fails however
+  the values look, and an empty batch fails as no
+  evidence unless `allow_empty=True` states otherwise. A
+  group with one row and no window carries no comparison,
+  and the report names that instead of letting it pass as
+  evidence. A statement that contradicts itself, such as
+  a smallest gap above the largest, a window that ends
+  before it starts, expected groups with no group
+  columns, or an empty batch allowed beside stated
+  coverage, raises ValueError instead of failing every
+  batch. `cadence_stats` reports the group, comparison,
+  window edge comparison, gap violation, burst violation,
+  edge violation, outside window, and duplicate time
+  counts with the first violating row, the missing
+  expected groups, and the smallest and largest successive
+  gaps, without a verdict. Regular is not thereby
+  correct, since events can arrive like clockwork
+  carrying the wrong values, every timestamp can shift
+  together and keep its gaps, and filler rows invented to
+  plug a hole satisfy the gap bound; the report note says
+  so. `cadence_contract` snapshots the statement when the
+  contract is built, so later mutation cannot rewrite it.
+- Worked example: store heartbeats published only while
+  every expected store reports every 15 minutes across
+  the stated hour, never twice inside 5 minutes, in
+  `examples/dataframe_contracts.py`, paired with row
+  conservation because cadence alone accepts dropping a
+  whole unexpected store, shifting every timestamp
+  together, or inventing filler heartbeats to plug a
+  stall.
+- Seeded-bug benchmark: three heartbeat faults added
+  (stall and recover, retry published twice, store never
+  reports), 42 of 42 caught.
+- Tests: 386 total (28 new cadence tests), 4 SMT tests
+  skip when z3-solver is absent.
+
 ## 0.16.0
 
 - Monotonic sequence contracts in `holds.frames`:

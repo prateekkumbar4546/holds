@@ -1,7 +1,7 @@
 """Seeded-bug benchmark: can contract checking catch plausible but
 wrong implementations?
 
-Thirty-nine buggy variants: twelve of the case-study components,
+Forty-two buggy variants: twelve of the case-study components,
 each the kind of mistake a fast implementation makes (rounding
 the wrong way, sorting away the median anchor, dropping a chunk
 boundary row, and so on), three batch transforms that drift
@@ -19,7 +19,9 @@ on its own, three price transforms whose periods overlap or
 leave a coverage gap while every period ends after it starts,
 and three meter transforms whose counters reset, jump by a
 unit change, or refill while every reading stays plausible
-on its own. Each
+on its own, and three heartbeat transforms that stall and
+recover, publish a retry twice, or drop a store entirely
+while the latest row still looks fresh. Each
 variant is checked against the same contract as the correct
 version. Detection means a concrete counterexample was found.
 
@@ -34,7 +36,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..",
                                 "examples"))
 
-from holds import (Contract, check, check_domain,
+from holds import (Contract, check, check_cadence,
+                   check_domain,
                    check_drift,
                    check_foreign_key, check_freshness,
                    check_implication, check_interval,
@@ -44,7 +47,9 @@ from holds import (Contract, check, check_domain,
 from case_studies import cap_value_cents, repair_quantiles, chunk_rows
 from dataframe_contracts import (CHECKOUT_RULES, CHECKOUTS,
                                  CUSTOMERS, EVENT_AS_OF,
-                                 EVENTS, LEDGER_ORDERS, METER_VALUES,
+                                 EVENTS, HEARTBEAT_STORES,
+                                 HEARTBEATS, LEDGER_ORDERS,
+                                 METER_VALUES,
                                  METERS, ORDERS,
                                  PRICES,
                                  READING_SPEC, READINGS,
@@ -56,6 +61,7 @@ from dataframe_contracts import (CHECKOUT_RULES, CHECKOUTS,
                                  publish_orders,
                                  publish_prices,
                                  publish_checkouts,
+                                 publish_heartbeats,
                                  publish_meters,
                                  publish_readings,
                                  publish_shipments)
@@ -72,7 +78,7 @@ SHIPMENTS_CONTRACT = publish_shipments.__contract__
 CHECKOUTS_CONTRACT = publish_checkouts.__contract__
 PRICES_CONTRACT = publish_prices.__contract__
 METERS_CONTRACT = publish_meters.__contract__
-METERS_CONTRACT = publish_meters.__contract__
+HEARTBEATS_CONTRACT = publish_heartbeats.__contract__
 
 
 def cap_rounds_up(equity, bps):
@@ -416,6 +422,36 @@ def monotonic_report(transform):
                   "remaining_kwh": 100})
 
 
+def heartbeats_stall_and_recover(rows):
+    # Store a stalls for half the hour, then recovers; its
+    # latest row is fresh and only the gap names the hole.
+    return [row for row in rows
+            if not (row["store"] == "a"
+                    and row["minute"] == 30)]
+
+
+def heartbeats_retry_published_twice(rows):
+    # A retry publishes the same heartbeat again; two events
+    # for one store sit at the same minute.
+    return rows + [{"store": "a", "minute": 30}]
+
+
+def heartbeats_store_never_reports(rows):
+    # Store b never reports; store a alone looks regular.
+    return [row for row in rows if row["store"] == "a"]
+
+
+def cadence_report(transform):
+    # Heartbeat faults are checked directly against the
+    # stated gaps, expected stores, and window, so the
+    # counterexample names the store and the two rows that
+    # part instead of a shrunk input batch.
+    return check_cadence(
+        transform([dict(row) for row in HEARTBEATS]),
+        "minute", 15, group_cols="store", min_gap=5,
+        expected_groups=HEARTBEAT_STORES, window=(0, 60))
+
+
 VARIANTS = [
     ("cap rounds up", cap_rounds_up, CAP,
      lambda: prove_bounded(cap_rounds_up,
@@ -553,6 +589,16 @@ VARIANTS = [
     ("meters quota refilled",
      meters_quota_refilled, METERS_CONTRACT,
      lambda: monotonic_report(meters_quota_refilled)),
+    ("heartbeats stall and recover",
+     heartbeats_stall_and_recover, HEARTBEATS_CONTRACT,
+     lambda: cadence_report(heartbeats_stall_and_recover)),
+    ("heartbeats retry published twice",
+     heartbeats_retry_published_twice, HEARTBEATS_CONTRACT,
+     lambda: cadence_report(
+         heartbeats_retry_published_twice)),
+    ("heartbeats store never reports",
+     heartbeats_store_never_reports, HEARTBEATS_CONTRACT,
+     lambda: cadence_report(heartbeats_store_never_reports)),
 ]
 
 
