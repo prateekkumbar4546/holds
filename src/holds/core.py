@@ -164,6 +164,32 @@ def lists_of_ints(lo: int, hi: int, max_len: int = 8):
     return gen
 
 
+def bools() -> Callable[[random.Random], bool]:
+    """Random booleans from the supplied RNG."""
+    def gen(rng: random.Random) -> bool:
+        return bool(rng.getrandbits(1))
+    return gen
+
+
+def strings(
+        max_len: int = 8, alphabet: str = "abcdefghijklmnopqrstuvwxyz",
+) -> Callable[[random.Random], str]:
+    """Random strings of length 0 to max_len, biased toward short
+    strings and length boundaries. An empty alphabet yields only
+    the empty string."""
+    if max_len < 0:
+        raise ValueError("max_len must be non-negative")
+    edges = sorted({0, min(1, max_len), min(2, max_len), max_len})
+
+    def gen(rng: random.Random) -> str:
+        if not alphabet or max_len == 0:
+            return ""
+        n = (rng.choice(edges) if rng.random() < 0.3
+             else rng.randint(0, max_len))
+        return "".join(rng.choice(alphabet) for _ in range(n))
+    return gen
+
+
 # --- shrinking --------------------------------------------------------
 
 def _shrink_candidates(value: Any) -> Iterable[Any]:

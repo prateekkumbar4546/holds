@@ -57,6 +57,8 @@ from .core import (
     ints,
     floats,
     lists_of_ints,
+    bools,
+    strings,
 )
 from .frames import (
     aggregation_contract,
@@ -147,6 +149,8 @@ __all__ = [
     "ints",
     "floats",
     "lists_of_ints",
+    "bools",
+    "strings",
     "is_separated",
     "schema_holds",
     "leakage_free",
