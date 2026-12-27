@@ -5,6 +5,7 @@ type: software
 authors:
   - family-names: Kumbar
     given-names: Prateek Kumar
+    orcid: "https://orcid.org/0009-0004-3194-6672"
 abstract: "Contracts for Python data code: prove within bounds, or get the counterexample."
 version: 0.19.0
 repository-code: "https://github.com/prateekkumbar4546/holds"
