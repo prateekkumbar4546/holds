@@ -988,6 +988,11 @@ If you use this software, please cite it:
 }
 ```
 
+The design and evidence grading are described in a preprint,
+"Prove the contract, not the code: evidence-graded verification for
+Python data pipelines" (preprint, not peer reviewed):
+[doi.org/10.5281/zenodo.25696002](https://doi.org/10.5281/zenodo.25696002).
+
 ## License
 
 MIT.
