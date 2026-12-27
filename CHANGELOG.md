@@ -1,5 +1,90 @@
 # Changelog
 
+## 0.18.0
+
+- Schema evolution contracts in `holds.frames`:
+  `schema_evolution_ok`, `schema_evolution_contract`, and
+  `check_schema_evolution` check a new schema version
+  against the old for backward compatibility (a reader of
+  the new schema can read data written under the old),
+  forward compatibility (a reader of the old schema can
+  read data written under the new), or both, with the
+  counterexample naming every breaking change with its
+  field and the direction it breaks. A schema is a dict of
+  field name to field statement: a bare type, type name, or
+  tuple of them is a required field, nullable only when the
+  null type is stated, as in `schema_holds`; a dict states
+  `type` and, as needed, `required` (False means the field
+  may be absent), `nullable` (True means the field may be
+  present as null, a different statement from absent), and
+  `default`, the value a reader fills when data written
+  under the other version lacks the field. Types come from
+  a closed set stated as type objects or names (bool, int,
+  float, decimal, str, bytes, date, datetime, any, null),
+  and a type outside it raises ValueError instead of being
+  guessed at. The rules are exact. An added optional field
+  breaks neither direction. An added required field breaks
+  backward unless the new schema states a default. A
+  removed optional field breaks neither direction. A
+  removed required field breaks forward unless the old
+  schema states a default. Making an optional field
+  required breaks backward and making a required field
+  optional breaks forward, each rescued by a default on the
+  side that must fill the absence. Tightening nullable to
+  non-nullable breaks backward, since old data may carry
+  null; loosening it breaks forward, since new data may.
+  Type widening breaks forward and type narrowing breaks
+  backward under a closed lattice: a type widens to itself
+  and to any, and int widens to float and to decimal, and
+  nothing else widens, so a bool is not an int, a float and
+  a decimal accept neither values of the other, a date is
+  not a datetime, and str and bytes do not widen to each
+  other. A union widens member by member, a union of int
+  and float to float accepts the same values and breaks
+  neither direction, and a type change neither widening
+  nor narrowing breaks both. A renamed field is a removal
+  beside an addition, reported as exactly that with no
+  alias guessed from similar names or matching types, so
+  renaming a required field breaks both directions and
+  renaming an optional field breaks neither while still
+  being named in the change list. Readers are assumed to
+  ignore fields they do not know, which is what makes an
+  added field forward compatible;
+  `unknown_fields="reject"` states strict readers, under
+  which an added field also breaks forward and a removed
+  field also breaks backward. Both direction answers are
+  always computed and carried in the stats and the
+  counterexample, so stating one direction never hides the
+  other. A statement that contradicts itself, such as a
+  default the field itself forbids, the null type beside
+  `nullable=False`, or an unknown direction, raises
+  ValueError instead of failing every schema pair.
+  `schema_evolution_stats` reports the field counts on
+  each side and compared, the added, removed, and changed
+  field counts, every change with the directions it
+  breaks, and the backward and forward breaking counts
+  without a verdict. Compatible is not thereby correct,
+  since a field can change meaning, unit, or allowed
+  values under the same name and type, a default can be
+  the wrong value to fill, and an int widened to float
+  cannot represent every large int exactly; the report
+  note says so. `schema_evolution_contract` snapshots the
+  old schema when the contract is built, so later mutation
+  cannot rewrite it.
+- Worked example: an order schema migration published only
+  while readers on either version can read orders written
+  under the other, adding an optional coupon code and a
+  required currency with a stated default and dropping an
+  optional legacy note, in `examples/dataframe_contracts.py`,
+  paired with carried-field conservation because
+  compatibility alone accepts a migration that keeps a
+  field on paper while changing what it states.
+- Seeded-bug benchmark: three schema migration faults
+  added (required field added with no default, required
+  field renamed, type narrowed), 45 of 45 caught.
+- Tests: 417 total (31 new schema evolution tests), 4 SMT
+  tests skip when z3-solver is absent.
+
 ## 0.17.0
 
 - Cadence contracts in `holds.frames`: `cadence_ok`,

@@ -1,7 +1,7 @@
 """Seeded-bug benchmark: can contract checking catch plausible but
 wrong implementations?
 
-Forty-two buggy variants: twelve of the case-study components,
+Forty-five buggy variants: twelve of the case-study components,
 each the kind of mistake a fast implementation makes (rounding
 the wrong way, sorting away the median anchor, dropping a chunk
 boundary row, and so on), three batch transforms that drift
@@ -21,7 +21,10 @@ and three meter transforms whose counters reset, jump by a
 unit change, or refill while every reading stays plausible
 on its own, and three heartbeat transforms that stall and
 recover, publish a retry twice, or drop a store entirely
-while the latest row still looks fresh. Each
+while the latest row still looks fresh, and three schema
+migrations that add a required field with no default, rename
+a required field, or narrow a type while the new schema still
+looks like the last one. Each
 variant is checked against the same contract as the correct
 version. Detection means a concrete counterexample was found.
 
@@ -42,7 +45,9 @@ from holds import (Contract, check, check_cadence,
                    check_foreign_key, check_freshness,
                    check_implication, check_interval,
                    check_monotonic, check_ordering,
-                   check_reconciliation, ints, lists_of_ints,
+                   check_reconciliation,
+                   check_schema_evolution, ints,
+                   lists_of_ints,
                    prove_bounded)
 from case_studies import cap_value_cents, repair_quantiles, chunk_rows
 from dataframe_contracts import (CHECKOUT_RULES, CHECKOUTS,
@@ -51,6 +56,7 @@ from dataframe_contracts import (CHECKOUT_RULES, CHECKOUTS,
                                  HEARTBEATS, LEDGER_ORDERS,
                                  METER_VALUES,
                                  METERS, ORDERS,
+                                 ORDER_SCHEMA_V1,
                                  PRICES,
                                  READING_SPEC, READINGS,
                                  REFERENCE_MINUTES,
@@ -63,6 +69,7 @@ from dataframe_contracts import (CHECKOUT_RULES, CHECKOUTS,
                                  publish_checkouts,
                                  publish_heartbeats,
                                  publish_meters,
+                                 publish_order_schema,
                                  publish_readings,
                                  publish_shipments)
 
@@ -79,6 +86,7 @@ CHECKOUTS_CONTRACT = publish_checkouts.__contract__
 PRICES_CONTRACT = publish_prices.__contract__
 METERS_CONTRACT = publish_meters.__contract__
 HEARTBEATS_CONTRACT = publish_heartbeats.__contract__
+ORDER_SCHEMA_CONTRACT = publish_order_schema.__contract__
 
 
 def cap_rounds_up(equity, bps):
@@ -452,6 +460,41 @@ def cadence_report(transform):
         expected_groups=HEARTBEAT_STORES, window=(0, 60))
 
 
+def schema_adds_required_without_default(schema):
+    # The migration adds a required currency and forgets the
+    # default; readers of the new schema cannot read an order
+    # written before the field existed.
+    return {**schema, "currency": str}
+
+
+def schema_renames_status(schema):
+    # A tidy rename of a required field. It is a removal beside
+    # an addition, so readers on either version break on data
+    # written under the other.
+    out = {field: spec for field, spec in schema.items()
+           if field != "status"}
+    out["order_status"] = str
+    return out
+
+
+def schema_narrows_discount(schema):
+    # The discount becomes a whole percent; orders written
+    # under the old schema carry fractional values a reader of
+    # the new schema now rejects.
+    return {**schema,
+            "discount_pct": {"type": int, "required": False,
+                             "nullable": True}}
+
+
+def schema_evolution_report(transform):
+    # Migration faults are checked directly against the old
+    # schema, so the counterexample names each breaking change
+    # with its field instead of a shrunk input schema.
+    return check_schema_evolution(
+        ORDER_SCHEMA_V1,
+        transform(dict(ORDER_SCHEMA_V1)))
+
+
 VARIANTS = [
     ("cap rounds up", cap_rounds_up, CAP,
      lambda: prove_bounded(cap_rounds_up,
@@ -599,6 +642,18 @@ VARIANTS = [
     ("heartbeats store never reports",
      heartbeats_store_never_reports, HEARTBEATS_CONTRACT,
      lambda: cadence_report(heartbeats_store_never_reports)),
+    ("schema adds required, no default",
+     schema_adds_required_without_default,
+     ORDER_SCHEMA_CONTRACT,
+     lambda: schema_evolution_report(
+         schema_adds_required_without_default)),
+    ("schema renames required field",
+     schema_renames_status, ORDER_SCHEMA_CONTRACT,
+     lambda: schema_evolution_report(schema_renames_status)),
+    ("schema narrows a type",
+     schema_narrows_discount, ORDER_SCHEMA_CONTRACT,
+     lambda: schema_evolution_report(
+         schema_narrows_discount)),
 ]
 
 

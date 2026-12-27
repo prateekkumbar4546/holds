@@ -89,7 +89,7 @@ It is deliberately honest about limits:
 4. CSV field round trip: quoting then decoding is identity,
    including commas, quotes, and line breaks.
 
-`examples/dataframe_contracts.py` adds sixteen dataframe shaped
+`examples/dataframe_contracts.py` adds seventeen dataframe shaped
 components over plain dict rows: group split (no group on both
 sides), time split (train strictly before the cutoff), feature
 selection (no target, no forbidden columns, nothing dropped), a
@@ -109,13 +109,15 @@ checkouts published only while their fields agree with
 each other, price periods published only while each
 product claims each day at most once with no day unpriced,
 meter readings published only while the cumulative counter
-advances and the remaining quota drains, and store
+advances and the remaining quota drains, store
 heartbeats published only while every expected store keeps
-its stated cadence across the stated hour.
+its stated cadence across the stated hour, and an order
+schema migration published only while readers on either
+version can read orders written under the other.
 
 ## Seeded-bug benchmark
 
-`benchmarks/seeded_bugs.py` runs forty-two plausible but wrong
+`benchmarks/seeded_bugs.py` runs forty-five plausible but wrong
 implementations against the same contracts: rounding the wrong
 way, float money math, sorting away the median anchor, dropping a
 chunk boundary, a batch shifted by a unit change, order ids cast
@@ -128,9 +130,11 @@ created, checkouts delivered with no delivery time or
 refunded more than was paid, price periods left overlapping
 or leaving a coverage gap, meter counters reset or jumping
 by a unit change, heartbeats stalling and recovering or
-published twice by a retry or a store never reporting, and
+published twice by a retry or a store never reporting, a
+schema migration adding a required field with no default or
+renaming a required field or narrowing a type, and
 similar.
-Current result: 42 of 42 caught, each with a concrete
+Current result: 45 of 45 caught, each with a concrete
 counterexample. Results in `benchmarks/results.json`.
 
 One honest note from building it: the first quantile contract
@@ -487,6 +491,51 @@ over plain dict rows, no dataframe library needed:
   accepts dropping a whole unexpected group or inventing
   filler rows; the worked example pairs it with row
   conservation.
+- Schema evolution: a new schema version is checked against
+  the old one for backward compatibility (a reader of the
+  new schema can read data written under the old), forward
+  compatibility (a reader of the old schema can read data
+  written under the new), or both, and the counterexample
+  names every breaking change with its field. A field states
+  its type, whether it is required or may be absent, whether
+  it may be present as null, which is a different statement,
+  and a default a reader fills when data from the other
+  version lacks it. An added optional field breaks neither
+  direction; an added required field breaks backward unless
+  it states a default; a removed optional field breaks
+  neither; a removed required field breaks forward unless
+  the old schema states a default. Making an optional field
+  required breaks backward and making a required field
+  optional breaks forward, each rescued by a default on the
+  side that must fill the absence. Tightening nullable to
+  non-nullable breaks backward, since old data may carry
+  null; loosening it breaks forward, since new data may.
+  Type widening breaks forward and type narrowing breaks
+  backward, under a closed lattice stated exactly: a type
+  widens to itself and to any, and int widens to float and
+  to decimal, and nothing else widens, so a bool is not an
+  int, a float and a decimal accept neither values of the
+  other, a date is not a datetime, and str and bytes do not
+  widen to each other. A union widens member by member, and
+  a type change neither widening nor narrowing breaks both
+  directions. A renamed field is a removal beside an
+  addition, reported as exactly that with no alias guessed
+  from similar names or matching types, so renaming a
+  required field breaks both directions and renaming an
+  optional field breaks neither while still being named.
+  Readers are assumed to ignore fields they do not know;
+  unknown_fields="reject" states strict readers, under
+  which an added field also breaks forward and a removed
+  field also breaks backward. Both direction answers are
+  always computed, so stating one never hides the other.
+  Compatible is not thereby correct, since a field can
+  change meaning, unit, or allowed values under the same
+  name and type, a default can be the wrong value to fill,
+  and an int widened to float cannot represent every large
+  int exactly; the report note says so. Compatibility alone
+  also accepts a migration that keeps a field on paper while
+  changing what it states; the worked example pairs it with
+  carried-field conservation.
 
 Each invariant is a predicate (`is_separated`, `schema_holds`,
 `leakage_free`, `unique_keys`, `point_in_time_ok`,
@@ -494,7 +543,8 @@ Each invariant is a predicate (`is_separated`, `schema_holds`,
 `aggregation_ok`, `drift_ok`, `foreign_key_ok`,
 `reconciliation_ok`, `freshness_ok`, `domain_ok`,
 `ordering_ok`, `implication_ok`, `interval_ok`,
-`monotonic_ok`, `cadence_ok`), a contract
+`monotonic_ok`, `cadence_ok`,
+`schema_evolution_ok`), a contract
 factory for `check()`
 (`separation_contract`, `schema_contract`, `leakage_contract`,
 `unique_contract`, `point_in_time_contract`, `join_contract`,
@@ -504,7 +554,7 @@ factory for `check()`
 `freshness_contract`, `domain_contract`,
 `ordering_contract`, `implication_contract`,
 `interval_contract`, `monotonic_contract`,
-`cadence_contract`),
+`cadence_contract`, `schema_evolution_contract`),
 and a direct checker for data you already have
 (`check_separation`, `check_schema`, `check_leakage`,
 `check_unique`, `check_point_in_time`, `check_join`,
@@ -512,15 +562,16 @@ and a direct checker for data you already have
 `check_drift`, `check_foreign_key`, `check_reconciliation`,
 `check_freshness`, `check_domain`, `check_ordering`,
 `check_implication`, `check_interval`,
-`check_monotonic`, `check_cadence`).
+`check_monotonic`, `check_cadence`,
+`check_schema_evolution`).
 `drift_stats` gives the
 per-column PSI, bin
 shares, and quantile shifts without a verdict, the way
 `join_stats`, `aggregation_stats`, `foreign_key_stats`,
 `reconciliation_stats`, `freshness_stats`, `domain_stats`,
 `ordering_stats`, `implication_stats`,
-`interval_stats`, `monotonic_stats`, and `cadence_stats`
-give their
+`interval_stats`, `monotonic_stats`, `cadence_stats`, and
+`schema_evolution_stats` give their
 arithmetic.
 Direct checks return verdict TESTED with the row count: exact
 over these rows, silent about tomorrow's.
@@ -746,6 +797,32 @@ open-ended counts and the smallest and largest coverage gaps
 without a verdict, so a gap approaching its stated bound is
 visible before it crosses.
 
+The schema evolution check, on an order schema migration that
+renames the required status field to order_status, which is a
+removal beside an addition and breaks both directions at once
+(real output, with `ORDER_SCHEMA_V1` and `ORDER_SCHEMA_V2`
+holding the worked example versions, version 2 adding an
+optional coupon code, a required currency with a stated
+default, and dropping an optional legacy note):
+
+```console
+>>> report = check_schema_evolution(ORDER_SCHEMA_V1, renamed)
+>>> [(c["field"], c["kind"])
+...  for c in report.counterexample["breaking_changes"]]
+[('status', 'field_removed'), ('order_status', 'field_added')]
+>>> check_schema_evolution(ORDER_SCHEMA_V1,
+...                        ORDER_SCHEMA_V2).summary()
+'check_schema_evolution: TESTED cases=7'
+```
+
+No alias is guessed from the similar name or the matching
+type, and the verdict names each breaking change with its
+field. `schema_evolution_stats` gives the added, removed, and
+changed field counts, every change with the directions it
+breaks, and both compatibility answers without a verdict, so
+a change that breaks only the direction nobody stated is
+still visible.
+
 And the transformed-target check, on a feature that is the
 target doubled under a new name (real output):
 
@@ -827,7 +904,7 @@ If you use this software, please cite it:
 @software{holds2026,
   author = {Kumbar, Prateek Kumar},
   title = {holds: contracts for Python data code},
-  version = {0.17.0},
+  version = {0.18.0},
   year = {2026},
   url = {https://github.com/prateekkumbar4546/holds}
 }

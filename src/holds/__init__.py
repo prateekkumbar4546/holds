@@ -38,7 +38,11 @@ group (a cumulative counter never resets, a remaining quota
 never refills), and cadence within each group (successive
 events never sit more than a stated gap apart, so a feed
 that stalled and recovered cannot hide the hole behind a
-fresh latest row), over plain dict rows.
+fresh latest row), over plain dict rows, and schema
+evolution between two stated schema versions (backward,
+forward, or full compatibility, with every breaking change
+named by field and a rename reported as the removal and
+addition it is).
 
 Standard library only. Runs on a laptop.
 """
@@ -107,6 +111,10 @@ from .frames import (
     cadence_ok,
     cadence_stats,
     check_cadence,
+    check_schema_evolution,
+    schema_evolution_contract,
+    schema_evolution_ok,
+    schema_evolution_stats,
     ordering_contract,
     ordering_ok,
     ordering_stats,
@@ -127,7 +135,7 @@ from .frames import (
     separation_contract,
 )
 
-__version__ = "0.17.0"
+__version__ = "0.18.0"
 __all__ = [
     "Contract",
     "ContractViolation",
@@ -206,6 +214,10 @@ __all__ = [
     "cadence_ok",
     "cadence_contract",
     "check_cadence",
+    "schema_evolution_stats",
+    "schema_evolution_ok",
+    "schema_evolution_contract",
+    "check_schema_evolution",
     "join_cardinality",
     "join_contract",
     "check_join",

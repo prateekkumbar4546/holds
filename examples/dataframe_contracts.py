@@ -2,8 +2,9 @@
 deduplication, aggregation, distribution drift, referential
 integrity, reconciliation, freshness, value domains,
 ordering, cross-field implication, intervals, monotonic
-sequences, and cadence over plain dict rows,
-checked with holds.frames.
+sequences, and cadence over plain dict rows, plus schema
+evolution between two stated schema versions, checked with
+holds.frames.
 
 The split functions are ordinary code. The contract next to each
 one is the part a reviewer reads: no id, group, or time leakage
@@ -20,6 +21,7 @@ from holds import (aggregation_contract, cadence_contract,
                    join_contract, leakage_free,
                    ordering_contract,
                    reconciliation_contract,
+                   schema_evolution_contract,
                    separation_contract)
 
 
@@ -672,3 +674,73 @@ def publish_heartbeats(rows: list):
     alone would accept invented filler rows plugging a
     stall."""
     return [dict(row) for row in rows]
+
+
+# Order schema, version 1 to version 2. Version 2 adds an
+# optional coupon code, adds a required currency with a stated
+# default so readers of the new schema can fill it on old
+# orders, and drops an optional legacy note nobody reads.
+# That is full compatibility: readers on either version can
+# read orders written under the other. Adding the currency
+# without the default, renaming status, or narrowing a type
+# would each break a direction, and the seeded-bug benchmark
+# runs exactly those migrations.
+ORDER_SCHEMA_V1 = {
+    "order_id": int,
+    "amount_cents": int,
+    "status": str,
+    "discount_pct": {"type": float, "required": False,
+                     "nullable": True},
+    "legacy_note": {"type": str, "required": False,
+                    "nullable": True},
+}
+ORDER_SCHEMA_V2 = {
+    "order_id": int,
+    "amount_cents": int,
+    "status": str,
+    "discount_pct": {"type": float, "required": False,
+                     "nullable": True},
+    "coupon_code": {"type": str, "required": False,
+                    "nullable": True},
+    "currency": {"type": str, "default": "USD"},
+}
+
+_order_schema = schema_evolution_contract(
+    ORDER_SCHEMA_V1, compatibility="full",
+    name="publish_order_schema")
+
+
+def _publish_order_schema_ensures(old_schema, result):
+    # Compatibility alone accepts a migration that keeps every
+    # field on paper while changing what a retained field
+    # states, so the fields version 2 carries over must arrive
+    # with their statements untouched. Dropping the optional
+    # legacy note is the one stated removal.
+    if not isinstance(result, dict):
+        return False
+    carried = {field: spec
+               for field, spec in ORDER_SCHEMA_V1.items()
+               if field != "legacy_note"}
+    return (all(result.get(field) == spec
+                for field, spec in carried.items())
+            and _order_schema.ensures(old_schema, result))
+
+
+@contract(requires=_order_schema.requires,
+          ensures=_publish_order_schema_ensures,
+          name="publish_order_schema")
+def publish_order_schema(old_schema: dict):
+    """Publish version 2 of the order schema, fully compatible
+    with version 1: an optional coupon code added, a required
+    currency added with the default readers fill on old
+    orders, and the optional legacy note dropped. A required
+    field added without a default breaks every reader of the
+    new schema on old orders, a rename breaks both directions
+    at once, and the contract fails naming each breaking
+    change with its field. Compatible is not thereby correct,
+    since the same name and type can change meaning between
+    versions, and the contract also requires the carried
+    fields to arrive with their statements untouched."""
+    return {field: (dict(spec) if isinstance(spec, dict)
+                    else spec)
+            for field, spec in ORDER_SCHEMA_V2.items()}

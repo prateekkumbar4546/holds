@@ -97,6 +97,19 @@ when they slip:
   is missing; cadence is the statement that names the hole,
   and the window edges name coverage that starts late or
   ends early however regular the events between are.
+- schema evolution: a new schema version is checked against
+  the old one for backward compatibility (a reader of the new
+  schema can read data written under the old), forward
+  compatibility (a reader of the old schema can read data
+  written under the new), or both. An added optional field is
+  compatible, an added required field without a default breaks
+  backward, a removed required field breaks forward, a rename
+  is a removal plus an addition and never a silent alias, type
+  widening and narrowing break opposite directions, and
+  nullable tightening and loosening do the same. Each breaking
+  change is named with its field, because a schema that merely
+  looks like the last one is how a deploy breaks every reader
+  still running the previous version.
 - deduplication and idempotency: a dedupe keeps exactly the
   stated occurrence of each key, in order, with its payload
   untouched, and no distinct row dropped or invented. A pipeline
@@ -119,7 +132,7 @@ import bisect
 import copy
 import math
 import re
-from datetime import date
+from datetime import date, datetime
 from decimal import Decimal
 from fractions import Fraction
 from typing import Optional, Sequence
@@ -6882,4 +6895,679 @@ def check_cadence(rows, time_col, max_gap, group_cols=None,
                 "cadence: no successive pair in any group "
                 "and no window edge, so cadence carries "
                 "no evidence here")
+    return report
+
+
+# --- schema evolution -------------------------------------------------
+# A schema is judged against its previous version, not against
+# rows. Backward compatibility means a reader of the new schema
+# can read data written under the old schema. Forward
+# compatibility means a reader of the old schema can read data
+# written under the new schema. The two directions break on
+# opposite changes, so the direction is part of the statement
+# and every breaking change names its field and the direction
+# it breaks. A rename is a removal plus an addition: nothing
+# here guesses that two names mean one field.
+
+_EVOLUTION_COMPATIBILITIES = ("backward", "forward", "full")
+_EVOLUTION_UNKNOWN_FIELDS = ("ignore", "reject")
+_EVOLUTION_TYPE_ORDER = ("bool", "int", "float", "decimal",
+                         "str", "bytes", "date", "datetime",
+                         "any")
+_EVOLUTION_TYPE_OBJECTS = (
+    (bool, "bool"), (int, "int"), (float, "float"),
+    (Decimal, "decimal"), (str, "str"), (bytes, "bytes"),
+    (date, "date"), (datetime, "datetime"), (object, "any"),
+)
+
+
+def _evolution_type_name(value, field):
+    """Canonical type name for a type object or a stated name,
+    "null" for the null type, or ValueError. The judged type
+    set is closed on purpose: a type outside it raises instead
+    of being guessed at, since widening rules for a type nobody
+    stated cannot be exact."""
+    if value is type(None) or value == "null":
+        return "null"
+    if isinstance(value, str):
+        if value in _EVOLUTION_TYPE_ORDER:
+            return value
+        raise ValueError(
+            f"field {field!r} states unknown type {value!r}; "
+            "state one of "
+            + ", ".join(_EVOLUTION_TYPE_ORDER + ("null",)))
+    for type_object, name in _EVOLUTION_TYPE_OBJECTS:
+        if value is type_object:
+            return name
+    raise ValueError(
+        f"field {field!r} states unsupported type {value!r}; "
+        "state a type object or name from: "
+        + ", ".join(_EVOLUTION_TYPE_ORDER + ("null",)))
+
+
+def _evolution_default_matches(value, types, nullable):
+    """True when a stated default is a value the field itself
+    allows. An int default fills a float or decimal field, as
+    writers promote it; a bool fills only a bool field, a float
+    never fills an int field, and a date never fills a datetime
+    field. A non-finite number is not a default a reader can
+    fill with."""
+    if value is None:
+        return nullable
+    if "any" in types:
+        return True
+    if isinstance(value, bool):
+        return "bool" in types
+    if isinstance(value, int):
+        return any(name in types
+                   for name in ("int", "float", "decimal"))
+    if isinstance(value, float):
+        return "float" in types and math.isfinite(value)
+    if isinstance(value, Decimal):
+        return "decimal" in types and value.is_finite()
+    if isinstance(value, str):
+        return "str" in types
+    if isinstance(value, bytes):
+        return "bytes" in types
+    if isinstance(value, datetime):
+        return "datetime" in types
+    if isinstance(value, date):
+        return "date" in types
+    return False
+
+
+def _normalize_evolution_field(field, spec):
+    """One field statement, normalized to a dict with types (a
+    tuple of canonical names, null excluded), required,
+    nullable, has_default, and default. A bare type, type name,
+    or tuple of them is shorthand for a required field, nullable
+    only when the null type is stated, matching schema_holds.
+    A dict states type and, as needed, required (default True),
+    nullable (default False, or True when the null type is
+    stated), and default, the value a reader fills when data
+    written under the other version lacks the field."""
+    stated_nullable = None
+    required = True
+    has_default = False
+    default = None
+    if isinstance(spec, dict):
+        unknown = sorted(set(spec)
+                         - {"type", "required", "nullable",
+                            "default"})
+        if unknown:
+            raise ValueError(
+                f"field {field!r} states unknown keys "
+                f"{unknown}; state type, required, nullable, "
+                "and default only")
+        if "type" not in spec:
+            raise ValueError(
+                f"field {field!r} states no type")
+        type_spec = spec["type"]
+        required = spec.get("required", True)
+        stated_nullable = spec.get("nullable")
+        has_default = "default" in spec
+        default = spec.get("default")
+    else:
+        type_spec = spec
+    if not isinstance(required, bool):
+        raise ValueError(
+            f"field {field!r} required must be True or False, "
+            f"got {required!r}")
+    if stated_nullable is not None and not isinstance(
+            stated_nullable, bool):
+        raise ValueError(
+            f"field {field!r} nullable must be True or False, "
+            f"got {stated_nullable!r}")
+    if isinstance(type_spec, (tuple, list, set, frozenset)):
+        stated_types = list(type_spec)
+    else:
+        stated_types = [type_spec]
+    if not stated_types:
+        raise ValueError(
+            f"field {field!r} states no types")
+    names = {_evolution_type_name(value, field)
+             for value in stated_types}
+    null_stated = "null" in names
+    names.discard("null")
+    if null_stated and stated_nullable is False:
+        raise ValueError(
+            f"field {field!r} states the null type beside "
+            "nullable=False, which contradict each other")
+    nullable = null_stated if stated_nullable is None \
+        else stated_nullable
+    if not names and not nullable:
+        raise ValueError(
+            f"field {field!r} states no types")
+    types = tuple(name for name in _EVOLUTION_TYPE_ORDER
+                  if name in names)
+    if has_default and not _evolution_default_matches(
+            default, types, nullable):
+        raise ValueError(
+            f"field {field!r} default {default!r} is not a "
+            "value the field allows, so no reader could fill "
+            "with it")
+    return {"types": types, "required": required,
+            "nullable": nullable, "has_default": has_default,
+            "default": default}
+
+
+def _validate_evolution_args(old, new, compatibility,
+                             unknown_fields):
+    """(normalized old fields, normalized new fields), or
+    ValueError. A statement that contradicts itself, such as a
+    default the field itself forbids or an unknown direction,
+    raises here instead of failing every schema pair."""
+    if compatibility not in _EVOLUTION_COMPATIBILITIES:
+        raise ValueError(
+            "compatibility must be \"backward\", \"forward\", "
+            f"or \"full\", got {compatibility!r}")
+    if unknown_fields not in _EVOLUTION_UNKNOWN_FIELDS:
+        raise ValueError(
+            "unknown_fields must be \"ignore\" or \"reject\", "
+            f"got {unknown_fields!r}")
+    normalized = []
+    for label, schema in (("old", old), ("new", new)):
+        if not isinstance(schema, dict):
+            raise ValueError(
+                f"{label} schema must be a dict of field name "
+                f"to field statement, got {schema!r}")
+        fields = {}
+        for field, spec in schema.items():
+            if not isinstance(field, str) or not field:
+                raise ValueError(
+                    f"{label} schema field names must be "
+                    f"non-empty strings, got {field!r}")
+            fields[field] = _normalize_evolution_field(
+                field, spec)
+        normalized.append(fields)
+    return normalized[0], normalized[1]
+
+
+def _evolution_type_leq(one, other):
+    """True when every value of type ``one`` is a value of type
+    ``other``. The whole widening lattice, stated exactly: a
+    type widens to itself and to any, and int widens to float
+    and to decimal. Nothing else widens. A bool is not an int,
+    a float is not a decimal and a decimal is not a float, a
+    date is not a datetime and a datetime is not a date, and
+    str and bytes do not widen to each other, however the host
+    language subclasses them."""
+    if one == other or other == "any":
+        return True
+    return one == "int" and other in ("float", "decimal")
+
+
+def _evolution_types_subset(types, others):
+    """True when every stated type widens to some stated type
+    on the other side, so a union widens member by member. The
+    empty type set, a null-only field, is a subset of every
+    type set, and only itself is a subset of it."""
+    return all(any(_evolution_type_leq(one, other)
+                   for other in others) for one in types)
+
+
+def _evolution_field_summary(field):
+    if field is None:
+        return None
+    return {"types": list(field["types"]),
+            "required": field["required"],
+            "nullable": field["nullable"],
+            "has_default": field["has_default"]}
+
+
+def _evolution_changes(old_fields, new_fields, unknown_fields):
+    """Every difference between the two versions, in old field
+    order with additions last in new field order. Each change
+    names its field, its kind, the direction or directions it
+    breaks, and why. Compatible changes are listed too, so an
+    added optional field or a rename of an optional field is
+    visible as the removal and addition it is, not silent."""
+    reject = unknown_fields == "reject"
+    changes = []
+
+    def record(field, kind, breaks_backward, breaks_forward,
+               reason, old_field, new_field, **extra):
+        changes.append({
+            "field": field, "kind": kind,
+            "breaks_backward": breaks_backward,
+            "breaks_forward": breaks_forward,
+            "reason": reason,
+            "old": _evolution_field_summary(old_field),
+            "new": _evolution_field_summary(new_field),
+            **extra})
+
+    for field, old_field in old_fields.items():
+        new_field = new_fields.get(field)
+        if new_field is None:
+            breaks_forward = old_field["required"] \
+                and not old_field["has_default"]
+            if breaks_forward:
+                reason = (
+                    "required field removed (a reader of the "
+                    "old schema requires it and data written "
+                    "under the new schema no longer carries "
+                    "it; a rename looks exactly like this "
+                    "removal beside an addition, and no alias "
+                    "is guessed)")
+            elif old_field["required"]:
+                reason = (
+                    "required field removed, and the old "
+                    "schema states a default, so a reader of "
+                    "the old schema fills it when new data "
+                    "lacks the field")
+            else:
+                reason = (
+                    "optional field removed (a reader of the "
+                    "old schema already accepts its absence; "
+                    "values written under the old name are "
+                    "simply no longer read)")
+            if reject:
+                reason += (
+                    "; data written under the old schema "
+                    "still carries the field, which a reader "
+                    "of the new schema rejects as unknown")
+            record(field, "field_removed", reject,
+                   breaks_forward, reason, old_field, None)
+            continue
+        if old_field["required"] != new_field["required"]:
+            if new_field["required"]:
+                breaks = not new_field["has_default"]
+                reason = (
+                    "optional field made required (data "
+                    "written under the old schema may lack "
+                    "it, and a reader of the new schema now "
+                    "requires it)"
+                    if breaks else
+                    "optional field made required with a "
+                    "default stated, so a reader of the new "
+                    "schema fills it when old data lacks it")
+                record(field, "presence_tightened", breaks,
+                       False, reason, old_field, new_field)
+            else:
+                breaks = not old_field["has_default"]
+                reason = (
+                    "required field made optional (data "
+                    "written under the new schema may lack "
+                    "it, and a reader of the old schema "
+                    "requires it)"
+                    if breaks else
+                    "required field made optional, and the "
+                    "old schema states a default, so a "
+                    "reader of the old schema fills it when "
+                    "new data lacks the field")
+                record(field, "presence_loosened", False,
+                       breaks, reason, old_field, new_field)
+        if old_field["nullable"] != new_field["nullable"]:
+            if old_field["nullable"]:
+                record(
+                    field, "nullable_tightened", True, False,
+                    "nullable field made non-nullable (data "
+                    "written under the old schema may carry "
+                    "null, and a reader of the new schema "
+                    "now rejects it)",
+                    old_field, new_field)
+            else:
+                record(
+                    field, "nullable_loosened", False, True,
+                    "non-nullable field made nullable (data "
+                    "written under the new schema may carry "
+                    "null, and a reader of the old schema "
+                    "rejects it)",
+                    old_field, new_field)
+        if set(old_field["types"]) != set(new_field["types"]):
+            old_subset = _evolution_types_subset(
+                old_field["types"], new_field["types"])
+            new_subset = _evolution_types_subset(
+                new_field["types"], old_field["types"])
+            old_types = ", ".join(old_field["types"]) or "null"
+            new_types = ", ".join(new_field["types"]) or "null"
+            if old_subset and new_subset:
+                kind, relation = "type_changed", "equivalent"
+                breaks_backward = breaks_forward = False
+                reason = (
+                    f"type changed from {old_types} to "
+                    f"{new_types}, which accept the same "
+                    "values under the stated widening rules, "
+                    "so neither direction breaks")
+            elif old_subset:
+                kind, relation = "type_widened", "widened"
+                breaks_backward, breaks_forward = False, True
+                reason = (
+                    f"type widened from {old_types} to "
+                    f"{new_types} (a reader of the new "
+                    "schema accepts every old value, but "
+                    "data written under the new schema may "
+                    "carry a value a reader of the old "
+                    "schema rejects)")
+            elif new_subset:
+                kind, relation = "type_narrowed", "narrowed"
+                breaks_backward, breaks_forward = True, False
+                reason = (
+                    f"type narrowed from {old_types} to "
+                    f"{new_types} (data written under the "
+                    "old schema may carry a value a reader "
+                    "of the new schema now rejects)")
+            else:
+                kind = "type_changed"
+                relation = "incomparable"
+                breaks_backward = breaks_forward = True
+                reason = (
+                    f"type changed from {old_types} to "
+                    f"{new_types}, neither accepting the "
+                    "values of the other under the stated "
+                    "widening rules, so both directions "
+                    "break")
+            record(field, kind, breaks_backward, breaks_forward,
+                   reason, old_field, new_field,
+                   relation=relation)
+        if old_field["has_default"] != new_field["has_default"] \
+                or (old_field["has_default"]
+                    and repr(old_field["default"])
+                    != repr(new_field["default"])):
+            record(
+                field, "default_changed", False, False,
+                "default changed (no reader breaks, but a "
+                "reader filling an absent field now fills a "
+                "different value, and whether that value "
+                "means the same thing is not judged here)",
+                old_field, new_field)
+    for field, new_field in new_fields.items():
+        if field in old_fields:
+            continue
+        breaks_backward = new_field["required"] \
+            and not new_field["has_default"]
+        if breaks_backward:
+            reason = (
+                "required field added without a default "
+                "(data written under the old schema lacks "
+                "it, and a reader of the new schema "
+                "requires it; a rename looks exactly like "
+                "this addition beside a removal, and no "
+                "alias is guessed)")
+        elif new_field["required"]:
+            reason = (
+                "required field added with a default "
+                "stated, so a reader of the new schema "
+                "fills it when old data lacks it")
+        else:
+            reason = (
+                "optional field added (a reader of the "
+                "new schema accepts its absence in old "
+                "data)")
+        if reject:
+            reason += (
+                "; data written under the new schema "
+                "carries the field, which a reader of the "
+                "old schema rejects as unknown")
+        record(field, "field_added", breaks_backward, reject,
+               reason, None, new_field)
+    return changes
+
+
+def _evolution_summary(old_fields, new_fields, changes,
+                       compatibility, unknown_fields):
+    backward_breaking = sum(
+        1 for change in changes if change["breaks_backward"])
+    forward_breaking = sum(
+        1 for change in changes if change["breaks_forward"])
+    backward_compatible = backward_breaking == 0
+    forward_compatible = forward_breaking == 0
+    compatible = {
+        "backward": backward_compatible,
+        "forward": forward_compatible,
+        "full": backward_compatible and forward_compatible,
+    }[compatibility]
+    return {
+        "fields_old": len(old_fields),
+        "fields_new": len(new_fields),
+        "fields_compared": len(set(old_fields)
+                               | set(new_fields)),
+        "added": sum(1 for change in changes
+                     if change["kind"] == "field_added"),
+        "removed": sum(1 for change in changes
+                       if change["kind"] == "field_removed"),
+        "changed_fields": len({change["field"]
+                               for change in changes}),
+        "changes": changes,
+        "change_count": len(changes),
+        "backward_breaking": backward_breaking,
+        "forward_breaking": forward_breaking,
+        "backward_compatible": backward_compatible,
+        "forward_compatible": forward_compatible,
+        "compatible": compatible,
+        "compatibility": compatibility,
+        "unknown_fields": unknown_fields,
+    }
+
+
+def _evolution_verdict(old, new, compatibility, unknown_fields):
+    """(ok, counterexample, summary). Shared by the predicate,
+    the direct checker, and the contract factory so all three
+    mean exactly the same thing by compatible. The
+    counterexample names every change that breaks the stated
+    direction, each with its field, not only the first."""
+    old_fields, new_fields = _validate_evolution_args(
+        old, new, compatibility, unknown_fields)
+    changes = _evolution_changes(
+        old_fields, new_fields, unknown_fields)
+    summary = _evolution_summary(
+        old_fields, new_fields, changes, compatibility,
+        unknown_fields)
+    if summary["compatible"]:
+        return True, None, summary
+    breaking = [
+        change for change in changes
+        if (compatibility in ("backward", "full")
+            and change["breaks_backward"])
+        or (compatibility in ("forward", "full")
+            and change["breaks_forward"])]
+    counterexample = {
+        "reason": (
+            f"schema evolution breaks {compatibility} "
+            f"compatibility in {len(breaking)} change(s): "
+            + "; ".join(
+                f"{change['field']} ({change['kind']})"
+                for change in breaking)),
+        "field": breaking[0]["field"],
+        "breaking_changes": breaking,
+        "changes": changes,
+        "backward_compatible":
+            summary["backward_compatible"],
+        "forward_compatible": summary["forward_compatible"],
+        "compatibility": compatibility,
+        "unknown_fields": unknown_fields,
+        "fields_old": summary["fields_old"],
+        "fields_new": summary["fields_new"],
+        "change_count": summary["change_count"],
+    }
+    return False, counterexample, summary
+
+
+def schema_evolution_stats(old, new, compatibility="full",
+                           unknown_fields="ignore"):
+    """Exact schema evolution arithmetic without a verdict:
+    the field counts on each side and compared, the added,
+    removed, and changed field counts, every change with its
+    field, kind, the directions it breaks, and why, and the
+    backward and forward breaking counts with both
+    compatibility answers, so a change that breaks only the
+    direction nobody stated is still visible. Raises
+    ValueError for a bad schema statement; a breaking change
+    is arithmetic here, not an exception."""
+    old_fields, new_fields = _validate_evolution_args(
+        old, new, compatibility, unknown_fields)
+    changes = _evolution_changes(
+        old_fields, new_fields, unknown_fields)
+    return _evolution_summary(
+        old_fields, new_fields, changes, compatibility,
+        unknown_fields)
+
+
+def schema_evolution_ok(old, new, compatibility="full",
+                        unknown_fields="ignore"):
+    """Predicate form: (True, None) when the new schema is
+    compatible with the old in the stated direction, else
+    (False, counterexample) naming every breaking change with
+    its field.
+
+    Backward compatibility means a reader of the new schema
+    can read data written under the old schema. Forward
+    compatibility means a reader of the old schema can read
+    data written under the new schema. ``compatibility`` states
+    which direction is required: "backward", "forward", or
+    "full" for both, the default. Both answers are always
+    computed and carried in the stats and the counterexample,
+    so stating one direction never hides the other.
+
+    A schema is a dict of field name to field statement. A bare
+    type, type name, or tuple of them is a required field,
+    nullable only when the null type is stated, as in
+    ``schema_holds``. A dict states ``type`` and, as needed,
+    ``required`` (default True; False means the field may be
+    absent), ``nullable`` (default False; True means the field
+    may be present as null, which is a different statement
+    from absent), and ``default``, the value a reader fills
+    when data written under the other version lacks the field.
+    Types are stated as type objects or names from a closed
+    set: bool, int, float, decimal, str, bytes, date, datetime,
+    any, and null. A type outside the set raises ValueError
+    instead of being guessed at.
+
+    The rules, stated exactly. An added optional field breaks
+    neither direction. An added required field breaks backward
+    unless the new schema states a default a reader can fill.
+    A removed optional field breaks neither direction. A
+    removed required field breaks forward unless the old
+    schema states a default. Making an optional field required
+    breaks backward, and making a required field optional
+    breaks forward, each rescued by a default on the side that
+    must fill the absence. Tightening nullable to
+    non-nullable breaks backward, since old data may carry
+    null; loosening it breaks forward, since new data may.
+    Type widening breaks forward and type narrowing breaks
+    backward. The widening lattice is the whole of it: a type
+    widens to itself and to any, and int widens to float and
+    to decimal; nothing else widens, so a bool is not an int, a
+    float and a decimal accept neither values of the other, a
+    date is not a datetime, and str and bytes do not widen to
+    each other. A union widens member by member, so int to a
+    union of int and str widens, and a union of int and float
+    to float accepts the same values and breaks neither
+    direction. A type change neither widening nor narrowing,
+    int to str say, breaks both. A renamed field is a removal
+    beside an addition and is reported as exactly that, with
+    no alias guessed from similar names or matching types:
+    renaming a required field breaks both directions, and
+    renaming an optional field breaks neither, because values
+    under the old name are simply no longer read, which the
+    change list still names.
+
+    A changed default on a retained field breaks neither
+    direction and is still named, since a reader filling an
+    absent field now fills a different value.
+
+    Readers are assumed to ignore fields they do not know,
+    which is what makes an added field forward compatible.
+    ``unknown_fields="reject"`` states strict readers instead:
+    an added field then also breaks forward and a removed
+    field also breaks backward, since data from the other
+    version carries a field the reader refuses.
+
+    Compatible is not thereby correct. The same field name
+    with the same type can change meaning, unit, or allowed
+    values between versions, a default can be the wrong value
+    to fill, an int widened to float cannot represent every
+    large int exactly, and nothing here states that writers
+    actually write what either schema says. The check judges
+    the two statements given, and no other version."""
+    ok, counterexample, _ = _evolution_verdict(
+        old, new, compatibility, unknown_fields)
+    return ok, counterexample
+
+
+def schema_evolution_contract(old, compatibility="full",
+                              unknown_fields="ignore",
+                              name="schema_evolution"):
+    """Contract for fn(old_schema, ...) -> new_schema, where
+    the returned schema stays compatible with the stated old
+    schema in the stated direction: a migration step that adds
+    an optional field, or a required field with a default, and
+    never removes, renames, narrows, or tightens its way into
+    breaking a reader still on the previous version. The old
+    schema is snapshotted when the contract is built, so later
+    mutation cannot rewrite it, and a statement that
+    contradicts itself raises ValueError there instead of
+    failing every check later. The result is judged against
+    the stated old schema whatever the function was handed.
+    Compatibility alone accepts a migration that adds only
+    optional fields and quietly stops writing a required one
+    it kept on paper, or changes what a field means under the
+    same name and type, so pair it with a statement about the
+    fields the migration is supposed to carry; the worked
+    example does exactly that."""
+    _validate_evolution_args(
+        old, old, compatibility, unknown_fields)
+    snapshot = copy.deepcopy(old)
+
+    def requires(*args):
+        return not args or isinstance(args[0], dict)
+
+    def ensures(*args):
+        result = args[-1]
+        if not isinstance(result, dict):
+            return False
+        try:
+            ok, _ = schema_evolution_ok(
+                snapshot, result,
+                compatibility=compatibility,
+                unknown_fields=unknown_fields)
+        except ValueError:
+            return False
+        return ok
+
+    return Contract(requires=requires, ensures=ensures,
+                    name=name)
+
+
+def check_schema_evolution(old, new, compatibility="full",
+                           unknown_fields="ignore") -> Report:
+    """Exact schema evolution check over two schema statements
+    you already have. The notes carry the field, added,
+    removed, and change counts with the backward and forward
+    breaking counts, and the counterexample names every
+    breaking change with its field. Verdict TESTED is exact
+    over these two statements and silent about every other
+    version, same as the other direct checkers. The case count
+    is the number of distinct fields compared."""
+    ok, counterexample, summary = _evolution_verdict(
+        old, new, compatibility, unknown_fields)
+    report = _direct_report(
+        "check_schema_evolution", ok, counterexample,
+        summary["fields_compared"],
+        "exact over the two schema statements given; "
+        "compatible is not thereby correct (a field can "
+        "change meaning, unit, or allowed values under the "
+        "same name and type, a default can be the wrong "
+        "value to fill, and an int widened to float cannot "
+        "represent every large int exactly), and no other "
+        "version is covered")
+    report.notes.append(
+        f"schema_evolution: fields_old={summary['fields_old']} "
+        f"fields_new={summary['fields_new']} "
+        f"fields_compared={summary['fields_compared']} "
+        f"added={summary['added']} "
+        f"removed={summary['removed']} "
+        f"changed_fields={summary['changed_fields']} "
+        f"changes={summary['change_count']} "
+        f"backward_breaking={summary['backward_breaking']} "
+        f"forward_breaking={summary['forward_breaking']} "
+        f"backward_compatible="
+        f"{summary['backward_compatible']} "
+        f"forward_compatible={summary['forward_compatible']} "
+        f"compatibility={compatibility} "
+        f"unknown_fields={unknown_fields}")
+    if summary["fields_compared"] == 0:
+        report.notes.append(
+            "schema_evolution: no fields on either side, so "
+            "compatibility carries no evidence here")
     return report

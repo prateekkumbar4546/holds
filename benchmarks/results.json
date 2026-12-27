@@ -1,6 +1,6 @@
 {
-  "caught": 42,
-  "total": 42,
+  "caught": 45,
+  "total": 45,
   "variants": [
     {
       "variant": "cap rounds up",
@@ -994,6 +994,213 @@
         "groups": 1,
         "comparisons": 4,
         "violations": 1
+      }
+    },
+    {
+      "variant": "schema adds required, no default",
+      "detected": true,
+      "verdict": "FAILED",
+      "cases_run": 6,
+      "counterexample": {
+        "reason": "schema evolution breaks full compatibility in 1 change(s): currency (field_added)",
+        "field": "currency",
+        "breaking_changes": [
+          {
+            "field": "currency",
+            "kind": "field_added",
+            "breaks_backward": true,
+            "breaks_forward": false,
+            "reason": "required field added without a default (data written under the old schema lacks it, and a reader of the new schema requires it; a rename looks exactly like this addition beside a removal, and no alias is guessed)",
+            "old": null,
+            "new": {
+              "types": [
+                "str"
+              ],
+              "required": true,
+              "nullable": false,
+              "has_default": false
+            }
+          }
+        ],
+        "changes": [
+          {
+            "field": "currency",
+            "kind": "field_added",
+            "breaks_backward": true,
+            "breaks_forward": false,
+            "reason": "required field added without a default (data written under the old schema lacks it, and a reader of the new schema requires it; a rename looks exactly like this addition beside a removal, and no alias is guessed)",
+            "old": null,
+            "new": {
+              "types": [
+                "str"
+              ],
+              "required": true,
+              "nullable": false,
+              "has_default": false
+            }
+          }
+        ],
+        "backward_compatible": false,
+        "forward_compatible": true,
+        "compatibility": "full",
+        "unknown_fields": "ignore",
+        "fields_old": 5,
+        "fields_new": 6,
+        "change_count": 1
+      }
+    },
+    {
+      "variant": "schema renames required field",
+      "detected": true,
+      "verdict": "FAILED",
+      "cases_run": 6,
+      "counterexample": {
+        "reason": "schema evolution breaks full compatibility in 2 change(s): status (field_removed); order_status (field_added)",
+        "field": "status",
+        "breaking_changes": [
+          {
+            "field": "status",
+            "kind": "field_removed",
+            "breaks_backward": false,
+            "breaks_forward": true,
+            "reason": "required field removed (a reader of the old schema requires it and data written under the new schema no longer carries it; a rename looks exactly like this removal beside an addition, and no alias is guessed)",
+            "old": {
+              "types": [
+                "str"
+              ],
+              "required": true,
+              "nullable": false,
+              "has_default": false
+            },
+            "new": null
+          },
+          {
+            "field": "order_status",
+            "kind": "field_added",
+            "breaks_backward": true,
+            "breaks_forward": false,
+            "reason": "required field added without a default (data written under the old schema lacks it, and a reader of the new schema requires it; a rename looks exactly like this addition beside a removal, and no alias is guessed)",
+            "old": null,
+            "new": {
+              "types": [
+                "str"
+              ],
+              "required": true,
+              "nullable": false,
+              "has_default": false
+            }
+          }
+        ],
+        "changes": [
+          {
+            "field": "status",
+            "kind": "field_removed",
+            "breaks_backward": false,
+            "breaks_forward": true,
+            "reason": "required field removed (a reader of the old schema requires it and data written under the new schema no longer carries it; a rename looks exactly like this removal beside an addition, and no alias is guessed)",
+            "old": {
+              "types": [
+                "str"
+              ],
+              "required": true,
+              "nullable": false,
+              "has_default": false
+            },
+            "new": null
+          },
+          {
+            "field": "order_status",
+            "kind": "field_added",
+            "breaks_backward": true,
+            "breaks_forward": false,
+            "reason": "required field added without a default (data written under the old schema lacks it, and a reader of the new schema requires it; a rename looks exactly like this addition beside a removal, and no alias is guessed)",
+            "old": null,
+            "new": {
+              "types": [
+                "str"
+              ],
+              "required": true,
+              "nullable": false,
+              "has_default": false
+            }
+          }
+        ],
+        "backward_compatible": false,
+        "forward_compatible": false,
+        "compatibility": "full",
+        "unknown_fields": "ignore",
+        "fields_old": 5,
+        "fields_new": 5,
+        "change_count": 2
+      }
+    },
+    {
+      "variant": "schema narrows a type",
+      "detected": true,
+      "verdict": "FAILED",
+      "cases_run": 5,
+      "counterexample": {
+        "reason": "schema evolution breaks full compatibility in 1 change(s): discount_pct (type_narrowed)",
+        "field": "discount_pct",
+        "breaking_changes": [
+          {
+            "field": "discount_pct",
+            "kind": "type_narrowed",
+            "breaks_backward": true,
+            "breaks_forward": false,
+            "reason": "type narrowed from float to int (data written under the old schema may carry a value a reader of the new schema now rejects)",
+            "old": {
+              "types": [
+                "float"
+              ],
+              "required": false,
+              "nullable": true,
+              "has_default": false
+            },
+            "new": {
+              "types": [
+                "int"
+              ],
+              "required": false,
+              "nullable": true,
+              "has_default": false
+            },
+            "relation": "narrowed"
+          }
+        ],
+        "changes": [
+          {
+            "field": "discount_pct",
+            "kind": "type_narrowed",
+            "breaks_backward": true,
+            "breaks_forward": false,
+            "reason": "type narrowed from float to int (data written under the old schema may carry a value a reader of the new schema now rejects)",
+            "old": {
+              "types": [
+                "float"
+              ],
+              "required": false,
+              "nullable": true,
+              "has_default": false
+            },
+            "new": {
+              "types": [
+                "int"
+              ],
+              "required": false,
+              "nullable": true,
+              "has_default": false
+            },
+            "relation": "narrowed"
+          }
+        ],
+        "backward_compatible": false,
+        "forward_compatible": true,
+        "compatibility": "full",
+        "unknown_fields": "ignore",
+        "fields_old": 5,
+        "fields_new": 5,
+        "change_count": 1
       }
     }
   ]
