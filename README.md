@@ -89,7 +89,7 @@ It is deliberately honest about limits:
 4. CSV field round trip: quoting then decoding is identity,
    including commas, quotes, and line breaks.
 
-`examples/dataframe_contracts.py` adds seventeen dataframe shaped
+`examples/dataframe_contracts.py` adds eighteen dataframe shaped
 components over plain dict rows: group split (no group on both
 sides), time split (train strictly before the cutoff), feature
 selection (no target, no forbidden columns, nothing dropped), a
@@ -113,11 +113,14 @@ advances and the remaining quota drains, store
 heartbeats published only while every expected store keeps
 its stated cadence across the stated hour, and an order
 schema migration published only while readers on either
-version can read orders written under the other.
+version can read orders written under the other, and
+orders priced from a price history as of the order day,
+each carrying the latest price effective at or before it
+and at most 30 days old.
 
 ## Seeded-bug benchmark
 
-`benchmarks/seeded_bugs.py` runs forty-five plausible but wrong
+`benchmarks/seeded_bugs.py` runs forty-eight plausible but wrong
 implementations against the same contracts: rounding the wrong
 way, float money math, sorting away the median anchor, dropping a
 chunk boundary, a batch shifted by a unit change, order ids cast
@@ -132,9 +135,10 @@ or leaving a coverage gap, meter counters reset or jumping
 by a unit change, heartbeats stalling and recovering or
 published twice by a retry or a store never reporting, a
 schema migration adding a required field with no default or
-renaming a required field or narrowing a type, and
-similar.
-Current result: 45 of 45 caught, each with a concrete
+renaming a required field or narrowing a type, an as-of
+join picking a future price or the earliest price or a
+price past its tolerance, and similar.
+Current result: 48 of 48 caught, each with a concrete
 counterexample. Results in `benchmarks/results.json`.
 
 One honest note from building it: the first quantile contract
@@ -537,6 +541,49 @@ over plain dict rows, no dataframe library needed:
   changing what it states; the worked example pairs it with
   carried-field conservation.
 
+- As-of join: each left row is matched to the right row the
+  stated direction picks for its key, the latest at or
+  before it, the earliest at or after it, or the nearest
+  with ties breaking to the earlier row, inside a stated
+  tolerance, so a future row picked by a backward join, an
+  older row picked while a newer eligible row exists, and
+  a match past its tolerance fail naming the left row, the
+  expected matched time, and the actual one. Point in time
+  checks the timestamp a joined row carries and join
+  cardinality checks fanout; neither checks the picked row
+  is the eligible row it should be, and a stale pick still
+  looks point in time correct. `allow_exact_matches=False`
+  refuses a right row sitting exactly at the left time.
+  Tolerance is the largest match distance allowed, boundary
+  included, in the units of the times; the best eligible
+  row beyond it means no match, and the joined row must
+  carry a null matched time and null values, while
+  `require_match=True` states every left row must match.
+  The joined output carries one row per left row, in order,
+  with the left fields untouched, so a dropped, duplicated,
+  reordered, or edited left row fails as a conservation
+  failure, the matched value must come from the chosen
+  right row, and right rows tied at the chosen time
+  carrying different values fail as ambiguous, since which
+  one a rerun picks is unstated. Key values compare by
+  repr, so 1, True, 1.0, and "1" are four different keys,
+  a key containing None matches nothing, SQL style, and a
+  NaN key fails on either side. Times are numbers in exact
+  rational arithmetic or dates and datetimes; a null time,
+  bool, string, NaN, or infinity fails with the side and
+  row named instead of being skipped, mixed kinds fail as
+  incomparable, and an empty left table fails as no
+  evidence unless allow_empty states otherwise. A correct
+  match is not thereby a correct value, since the chosen
+  right row can carry a wrong payload this check faithfully
+  copies, and a right table missing the row that should
+  have matched makes the older row the latest eligible
+  one; the report note says so. In the seeded eval behind
+  the tests, 300 seeded random table pairs joined correctly
+  pass 300 of 300, and a forward join picking the next row
+  instead is detected in 242 of 242 cases where its output
+  differs from the correct join.
+
 Each invariant is a predicate (`is_separated`, `schema_holds`,
 `leakage_free`, `unique_keys`, `point_in_time_ok`,
 `join_cardinality`, `dedupe_ok`, `idempotent_ok`,
@@ -544,7 +591,7 @@ Each invariant is a predicate (`is_separated`, `schema_holds`,
 `reconciliation_ok`, `freshness_ok`, `domain_ok`,
 `ordering_ok`, `implication_ok`, `interval_ok`,
 `monotonic_ok`, `cadence_ok`,
-`schema_evolution_ok`), a contract
+`schema_evolution_ok`, `as_of_join_ok`), a contract
 factory for `check()`
 (`separation_contract`, `schema_contract`, `leakage_contract`,
 `unique_contract`, `point_in_time_contract`, `join_contract`,
@@ -554,7 +601,8 @@ factory for `check()`
 `freshness_contract`, `domain_contract`,
 `ordering_contract`, `implication_contract`,
 `interval_contract`, `monotonic_contract`,
-`cadence_contract`, `schema_evolution_contract`),
+`cadence_contract`, `schema_evolution_contract`,
+`as_of_join_contract`),
 and a direct checker for data you already have
 (`check_separation`, `check_schema`, `check_leakage`,
 `check_unique`, `check_point_in_time`, `check_join`,
@@ -563,15 +611,15 @@ and a direct checker for data you already have
 `check_freshness`, `check_domain`, `check_ordering`,
 `check_implication`, `check_interval`,
 `check_monotonic`, `check_cadence`,
-`check_schema_evolution`).
+`check_schema_evolution`, `check_as_of_join`).
 `drift_stats` gives the
 per-column PSI, bin
 shares, and quantile shifts without a verdict, the way
 `join_stats`, `aggregation_stats`, `foreign_key_stats`,
 `reconciliation_stats`, `freshness_stats`, `domain_stats`,
 `ordering_stats`, `implication_stats`,
-`interval_stats`, `monotonic_stats`, `cadence_stats`, and
-`schema_evolution_stats` give their
+`interval_stats`, `monotonic_stats`, `cadence_stats`,
+`schema_evolution_stats`, and `as_of_join_stats` give their
 arithmetic.
 Direct checks return verdict TESTED with the row count: exact
 over these rows, silent about tomorrow's.
@@ -823,6 +871,36 @@ breaks, and both compatibility answers without a verdict, so
 a change that breaks only the direction nobody stated is
 still visible.
 
+The as-of join check, on orders priced from a price history
+where the first order carries the next price instead of the
+latest eligible one (real output, with `PRICE_ORDERS` and
+`PRICE_HISTORY` holding the worked example tables and
+`joined_future` carrying the day 120 price on the day 100
+order):
+
+```console
+>>> check_as_of_join(PRICE_ORDERS, PRICE_HISTORY,
+...                  joined_future, "product", "day",
+...                  "effective_day",
+...                  value_cols="price_cents",
+...                  tolerance=30).counterexample["reason"]
+'matched row is from the future (a backward as-of join picked a right row after the left row, so every feature built on it leaks)'
+>>> check_as_of_join(PRICE_ORDERS, PRICE_HISTORY, joined,
+...                  "product", "day", "effective_day",
+...                  value_cols="price_cents",
+...                  tolerance=30).summary()
+'check_as_of_join: TESTED cases=8'
+```
+
+The future price is a real price for the right product, and
+the counterexample still names the expected match at day 90
+beside the actual day 120. `as_of_join_stats` gives the
+expected matched and unmatched counts, exact, missed, wrong,
+future, beyond tolerance, and ambiguous match counts, and
+the smallest and largest match distances without a verdict,
+so a match distance approaching its tolerance is visible
+before it crosses.
+
 And the transformed-target check, on a feature that is the
 target doubled under a new name (real output):
 
@@ -904,7 +982,7 @@ If you use this software, please cite it:
 @software{holds2026,
   author = {Kumbar, Prateek Kumar},
   title = {holds: contracts for Python data code},
-  version = {0.18.0},
+  version = {0.19.0},
   year = {2026},
   url = {https://github.com/prateekkumbar4546/holds}
 }

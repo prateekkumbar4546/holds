@@ -1,5 +1,83 @@
 # Changelog
 
+## 0.19.0
+
+- As-of join contracts in `holds.frames`: `as_of_join_ok`,
+  `as_of_join_contract`, and `check_as_of_join` verify that
+  a joined table is exactly the stated as-of join of a left
+  table against a right table, each left row matched to the
+  right row the stated direction picks for its key. Point
+  in time checks the timestamp a joined row carries and
+  join cardinality checks fanout; neither checks the picked
+  row is the eligible row it should be, so a future row
+  picked by a backward join, an older row picked while a
+  newer eligible row exists, and a match past its tolerance
+  passed both and fail here, naming the left row, its key,
+  the expected matched time and right row, and the actual
+  one. `direction="backward"` states the latest right row
+  at or before the left row, `"forward"` the earliest at
+  or after it, and `"nearest"` the closest either way with
+  ties breaking to the earlier row, stated rather than
+  left to sort order. `allow_exact_matches=False` refuses a
+  right row sitting exactly at the left time. `tolerance`
+  states the largest match distance allowed, boundary
+  included, in the units of the times (a number for
+  numeric times, a timedelta for datetimes); the best
+  eligible row beyond it means no match, and the joined
+  row must carry a null matched time and null values,
+  while `require_match=True` states every left row must
+  match. `on` names the key columns on the left and
+  `right_on` the matching columns on the right when they
+  differ, composite keys included. The joined output
+  carries one row per left row, in order, with the left
+  fields untouched apart from the stated matched time
+  column and value columns, so a dropped, duplicated,
+  reordered, or edited left row fails as a conservation
+  failure, the matched value must come from the chosen
+  right row, an unmatched row carrying a value fails, and
+  right rows tied at the chosen time carrying different
+  values fail as ambiguous, since which one a rerun picks
+  is unstated. Key values compare by repr, so 1, True,
+  1.0, and "1" are four different keys, a key containing
+  None matches nothing, SQL style, and a NaN key fails on
+  either side. Times are numbers compared in exact
+  rational arithmetic or dates and datetimes; a null time,
+  bool, string, NaN, or infinity fails with the side and
+  row named instead of being skipped, mixed kinds fail as
+  incomparable, and an empty left table fails as no
+  evidence unless `allow_empty=True` states otherwise. A
+  statement that contradicts itself, such as an unknown
+  direction, a zero tolerance beside exact matches
+  refused, or a matched time column that would overwrite
+  a left column, raises ValueError instead of failing
+  every join. `as_of_join_stats` reports the left, right,
+  and joined row counts, distinct left keys, expected
+  matched and unmatched rows, exact, missed, wrong,
+  future, beyond tolerance, and ambiguous match counts,
+  duplicate chosen times, null key rows per side, and the
+  smallest and largest expected match distances without a
+  verdict. A correct match is not thereby a correct value,
+  since the chosen right row can carry a wrong payload
+  this check faithfully copies, and a right table missing
+  the row that should have matched makes the older row
+  the latest eligible one; the report note says so.
+  `as_of_join_contract` snapshots the statement when the
+  contract is built, so later mutation cannot rewrite it.
+- Worked example: orders priced from a price history as of
+  the order day, each carrying the latest price effective
+  at or before it and at most 30 days old, nulls where no
+  price is that fresh, in
+  `examples/dataframe_contracts.py`.
+- Seeded-bug benchmark: three as-of join faults added
+  (future price picked, earliest price instead of latest
+  eligible, tolerance ignored), 48 of 48 caught. Seeded
+  random eval in the tests: 300 seeded table pairs joined
+  correctly pass 300 of 300, and a forward join picking
+  the next row instead is detected in 242 of 242 cases
+  where its output differs from the correct join.
+- Tests: 460 total (43 new as-of join tests), 4 SMT tests
+  skip when z3-solver is absent.
+
 ## 0.18.0
 
 - Schema evolution contracts in `holds.frames`:

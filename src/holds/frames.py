@@ -110,6 +110,17 @@ when they slip:
   change is named with its field, because a schema that merely
   looks like the last one is how a deploy breaks every reader
   still running the previous version.
+- as-of join: each left row is matched to the right row the
+  stated direction picks for its key, the latest at or before
+  it, the earliest at or after it, or the nearest with ties
+  to the earlier row, inside a stated tolerance, with the
+  left rows conserved in order and the matched value taken
+  from the chosen row. Point in time checks the timestamp a
+  joined row carries and join cardinality checks fanout;
+  neither checks the picked row is the eligible row it
+  should be, so a future row, a stale row picked while a
+  newer eligible row exists, and a match past its tolerance
+  pass both and fail here.
 - deduplication and idempotency: a dedupe keeps exactly the
   stated occurrence of each key, in order, with its payload
   untouched, and no distinct row dropped or invented. A pipeline
@@ -7570,4 +7581,869 @@ def check_schema_evolution(old, new, compatibility="full",
         report.notes.append(
             "schema_evolution: no fields on either side, so "
             "compatibility carries no evidence here")
+    return report
+
+
+# --- as-of join -------------------------------------------------------
+# Point in time checks the timestamp a joined row carries, and join
+# cardinality checks that a join does not fan out. Neither checks
+# that the row an as-of join picked is the row it should have
+# picked: the latest right row at or before each left row, for the
+# same key, inside a stated tolerance. Picking the next row instead
+# leaks the future into every feature built on it. Picking an older
+# row than the latest eligible one serves a stale value that still
+# looks point-in-time correct. Picking past the tolerance dresses a
+# value nobody would still trust as a match. This family recomputes
+# the expected match for every left row from the two input tables
+# and judges the joined output against it, row by row, with the
+# left rows conserved in order so a dropped or duplicated left row
+# cannot hide behind correct matches on the survivors.
+
+_AS_OF_DIRECTIONS = ("backward", "forward", "nearest")
+
+
+def _validate_as_of_args(on, left_time, right_time, right_on,
+                         value_cols, matched_time_col, direction,
+                         tolerance, allow_exact_matches,
+                         require_match, allow_empty):
+    """(left key cols, right key cols, value cols, matched time
+    column), or ValueError. A statement that contradicts itself
+    (an unknown direction, a zero tolerance beside exact matches
+    refused, a matched time column that would overwrite the left
+    time) raises here instead of failing every join."""
+    cols = _key_cols(on)
+    if not all(col for col in cols):
+        raise ValueError(
+            "on must be a column name or a non-empty sequence "
+            "of column names")
+    if len(set(cols)) != len(cols):
+        raise ValueError("key columns must not repeat")
+    right_cols = cols if right_on is None else _key_cols(right_on)
+    if not all(col for col in right_cols):
+        raise ValueError(
+            "right_on must be a column name or a non-empty "
+            "sequence of column names")
+    if len(set(right_cols)) != len(right_cols):
+        raise ValueError("right key columns must not repeat")
+    if len(right_cols) != len(cols):
+        raise ValueError(
+            f"on states {len(cols)} key columns and right_on "
+            f"states {len(right_cols)}; state one right column "
+            "per left column")
+    for label, col in (("left_time", left_time),
+                       ("right_time", right_time)):
+        if not isinstance(col, str) or not col:
+            raise ValueError(
+                f"{label} must be a column name, got {col!r}")
+    if left_time in cols:
+        raise ValueError(
+            f"left_time {left_time!r} is also a key column")
+    if right_time in right_cols:
+        raise ValueError(
+            f"right_time {right_time!r} is also a right key "
+            "column")
+    matched_col = (right_time if matched_time_col is None
+                   else matched_time_col)
+    if not isinstance(matched_col, str) or not matched_col:
+        raise ValueError(
+            "matched_time_col must be a column name, got "
+            f"{matched_time_col!r}")
+    if matched_col == left_time or matched_col in cols:
+        raise ValueError(
+            f"matched_time_col {matched_col!r} would overwrite "
+            "a left column in the joined output; state the "
+            "column the joined rows carry the matched right "
+            "time under")
+    if value_cols is None:
+        values = []
+    elif isinstance(value_cols, str):
+        values = [value_cols]
+    elif isinstance(value_cols, (bytes, dict)) or not hasattr(
+            value_cols, "__iter__"):
+        raise ValueError(
+            "value_cols must be a column name or a sequence "
+            "of column names")
+    else:
+        values = list(value_cols)
+    if not all(isinstance(col, str) and col for col in values):
+        raise ValueError(
+            "value_cols must be a column name or a sequence "
+            "of column names")
+    if len(set(values)) != len(values):
+        raise ValueError("value columns must not repeat")
+    stated = set(cols) | set(right_cols) | {
+        left_time, right_time, matched_col}
+    clash = [col for col in values if col in stated]
+    if clash:
+        raise ValueError(
+            f"value column {clash[0]!r} is also a stated key "
+            "or time column; state the payload columns the "
+            "joined rows carry from the right table")
+    if direction not in _AS_OF_DIRECTIONS:
+        raise ValueError(
+            f"direction must be one of {_AS_OF_DIRECTIONS}, "
+            f"got {direction!r}")
+    _validate_duration("tolerance", tolerance, allow_none=True)
+    for label, flag in (
+            ("allow_exact_matches", allow_exact_matches),
+            ("require_match", require_match),
+            ("allow_empty", allow_empty)):
+        if not isinstance(flag, bool):
+            raise ValueError(
+                f"{label} must be True or False, got {flag!r}")
+    if tolerance is not None and not allow_exact_matches:
+        try:
+            zero = tolerance == tolerance * 0
+        except TypeError:
+            zero = False
+        if zero:
+            raise ValueError(
+                "a zero tolerance beside "
+                "allow_exact_matches=False contradicts "
+                "itself: only an exact match sits within "
+                "zero distance, and exact matches are refused")
+    return cols, right_cols, values, matched_col
+
+
+def _as_of_scan(left, right, joined, cols, right_cols, values,
+                left_time, right_time, matched_col, direction,
+                tolerance, allow_exact_matches, require_match):
+    """(stats, first malformed counterexample). Every left row is
+    judged even after a violation, so counts describe the whole
+    join, and a malformed row anywhere is reported before any
+    match violation: shape first, then values."""
+    stats = {
+        "left_rows": len(left), "right_rows": len(right),
+        "joined_rows": len(joined), "keys": 0,
+        "matched_rows": 0, "unmatched_rows": 0,
+        "exact_matches": 0, "missed_matches": 0,
+        "wrong_matches": 0, "future_matches": 0,
+        "beyond_tolerance": 0, "ambiguous_matches": 0,
+        "duplicate_chosen_rows": 0,
+        "null_key_left_rows": 0, "null_key_right_rows": 0,
+        "violations": 0, "first_violation": None,
+        "smallest_distance": None, "largest_distance": None,
+        "distances_comparable": True,
+    }
+    stated = {"direction": direction,
+              "tolerance": repr(tolerance),
+              "allow_exact_matches": allow_exact_matches,
+              "require_match": require_match}
+    violations = []
+    malformed = None
+
+    def note_malformed(entry):
+        nonlocal malformed
+        if malformed is None:
+            malformed = entry
+
+    # Index the right table by match key. A null key matches
+    # nothing, SQL style, as in join_cardinality. A NaN key and
+    # a null or unorderable right time are violations, because a
+    # right row that can never be judged eligible is not evidence
+    # the join picked correctly around it.
+    index = {}
+    for i, row in enumerate(right):
+        if not isinstance(row, dict):
+            note_malformed({"reason": "right row is not a dict",
+                            "side": "right", "row": i})
+            continue
+        missing = [col for col in right_cols + [right_time]
+                   + values if col not in row]
+        if missing:
+            note_malformed({
+                "reason": "right row missing column",
+                "side": "right", "row": i,
+                "column": missing[0]})
+            continue
+        base = {"side": "right", "row": i,
+                "key": {col: repr(row[col])
+                        for col in right_cols},
+                "right_time_column": right_time,
+                "right_time": repr(row[right_time]),
+                "stated": dict(stated)}
+        if any(isinstance(row[col], float)
+               and math.isnan(row[col]) for col in right_cols):
+            violations.append({
+                "reason": "right key value is NaN, which "
+                          "matches no left key an as-of join "
+                          "can state",
+                **base})
+            continue
+        key = _match_key(row, right_cols)
+        if key is None:
+            stats["null_key_right_rows"] += 1
+            continue
+        raw = row[right_time]
+        if raw is None:
+            violations.append({
+                "reason": "right time is null (a row with no "
+                          "stated time can be neither the "
+                          "latest eligible row nor safely "
+                          "ignored)",
+                "column": right_time, "value": repr(raw),
+                **base})
+            continue
+        value, problem = _ordering_value(raw)
+        if problem is not None:
+            violations.append({"reason": problem,
+                               "column": right_time,
+                               "value": repr(raw), **base})
+            continue
+        index.setdefault(key, []).append({
+            "row": i, "time": value, "time_raw": raw,
+            "payload": tuple(repr(row[col]) for col in values),
+        })
+
+    if len(joined) != len(left):
+        violations.append({
+            "reason": "joined row count differs from the left "
+                      "row count (an as-of join keeps one "
+                      "output row per left row, so a dropped, "
+                      "duplicated, or invented row is a "
+                      "conservation failure however correct "
+                      "the surviving matches look)",
+            "side": "joined", "row": None,
+            "left_rows": len(left),
+            "joined_rows": len(joined),
+            "stated": dict(stated)})
+
+    seen_keys = set()
+    for i, row in enumerate(left):
+        if not isinstance(row, dict):
+            note_malformed({"reason": "left row is not a dict",
+                            "side": "left", "row": i})
+            continue
+        missing = [col for col in cols + [left_time]
+                   if col not in row]
+        if missing:
+            note_malformed({
+                "reason": "left row missing column",
+                "side": "left", "row": i,
+                "column": missing[0]})
+            continue
+        out = joined[i] if i < len(joined) else None
+        if out is not None:
+            if not isinstance(out, dict):
+                note_malformed({
+                    "reason": "joined row is not a dict",
+                    "side": "joined", "row": i})
+                continue
+            missing = [col for col in [matched_col] + values
+                       if col not in out]
+            if missing:
+                note_malformed({
+                    "reason": "joined row missing column",
+                    "side": "joined", "row": i,
+                    "column": missing[0]})
+                continue
+        key_dict = {col: repr(row[col]) for col in cols}
+        base = {"side": "left", "row": i, "key": key_dict,
+                "left_time_column": left_time,
+                "left_time": repr(row[left_time]),
+                "right_time_column": right_time,
+                "matched_time_column": matched_col,
+                "stated": dict(stated)}
+        if any(isinstance(row[col], float)
+               and math.isnan(row[col]) for col in cols):
+            violations.append({
+                "reason": "left key value is NaN, which "
+                          "matches no right key an as-of join "
+                          "can state",
+                **base})
+            continue
+        raw_left = row[left_time]
+        if raw_left is None:
+            violations.append({
+                "reason": "left time is null (an event with "
+                          "no stated time has no latest "
+                          "eligible row)",
+                "column": left_time, "value": repr(raw_left),
+                **base})
+            continue
+        left_value, problem = _ordering_value(raw_left)
+        if problem is not None:
+            violations.append({"reason": problem,
+                               "column": left_time,
+                               "value": repr(raw_left), **base})
+            continue
+        key = _match_key(row, cols)
+        if key is None:
+            stats["null_key_left_rows"] += 1
+        else:
+            seen_keys.add(key)
+        candidates = [] if key is None else index.get(key, [])
+
+        # The expected match: eligible right rows for this key,
+        # judged by the stated direction. Nearest ties break to
+        # the earlier row, stated here rather than left to sort
+        # order. Tolerance then decides whether the best
+        # eligible row is close enough to count as a match.
+        expected = None
+        expected_distance = None
+        nearest_eligible = None
+        incomparable = False
+        for cand in candidates:
+            try:
+                delta = cand["time"] - left_value
+                distance = delta if delta >= delta * 0 \
+                    else -delta
+            except TypeError:
+                incomparable = True
+                break
+            exact = delta == delta * 0
+            if direction == "backward":
+                eligible = delta < delta * 0 or (
+                    exact and allow_exact_matches)
+            elif direction == "forward":
+                eligible = delta > delta * 0 or (
+                    exact and allow_exact_matches)
+            else:
+                eligible = allow_exact_matches or not exact
+            if not eligible:
+                continue
+            cand = {**cand, "delta": delta,
+                    "distance": distance, "exact": exact}
+            if nearest_eligible is None or _as_of_better(
+                    cand, nearest_eligible, direction):
+                nearest_eligible = cand
+        if incomparable:
+            violations.append({
+                "reason": "left and right times for the key "
+                          "cannot be compared (mixed kinds, "
+                          "such as a number beside a datetime, "
+                          "or aware beside naive datetimes)",
+                **base})
+            continue
+        if nearest_eligible is not None:
+            exceeds = (False if tolerance is None
+                       else _exceeds(
+                           nearest_eligible["distance"],
+                           tolerance))
+            if exceeds is None:
+                violations.append({
+                    "reason": "match distance cannot be "
+                              "compared with the stated "
+                              "tolerance (state tolerance in "
+                              "the units of the times: a "
+                              "number for numeric times, a "
+                              "timedelta for datetimes)",
+                    "expected_time": repr(
+                        nearest_eligible["time_raw"]),
+                    **base})
+                continue
+            if not exceeds:
+                expected = nearest_eligible
+                expected_distance = expected["distance"]
+        chosen = [cand for cand in candidates
+                  if expected is not None
+                  and cand["time"] == expected["time"]]
+        if expected is not None:
+            stats["matched_rows"] += 1
+            if expected["exact"]:
+                stats["exact_matches"] += 1
+            if len(chosen) > 1:
+                stats["duplicate_chosen_rows"] += 1
+            if stats["distances_comparable"]:
+                try:
+                    if stats["smallest_distance"] is None \
+                            or expected_distance \
+                            < stats["smallest_distance"]:
+                        stats["smallest_distance"] = \
+                            expected_distance
+                    if stats["largest_distance"] is None \
+                            or expected_distance \
+                            > stats["largest_distance"]:
+                        stats["largest_distance"] = \
+                            expected_distance
+                except TypeError:
+                    stats["smallest_distance"] = None
+                    stats["largest_distance"] = None
+                    stats["distances_comparable"] = False
+        else:
+            stats["unmatched_rows"] += 1
+
+        if out is None:
+            continue
+        # Left conservation: the joined row carries this left
+        # row, in this position, with its fields untouched
+        # apart from the stated matched time and value columns.
+        for col in row:
+            if col == matched_col or col in values:
+                continue
+            if col not in out or repr(out[col]) \
+                    != repr(row[col]):
+                violations.append({
+                    "reason": "left row is not conserved in "
+                              "the joined output (a field "
+                              "changed, vanished, or the rows "
+                              "were reordered)",
+                    "column": col,
+                    "expected": repr(row[col]),
+                    "actual": (repr(out[col])
+                               if col in out else None),
+                    **base})
+                break
+        actual_raw = out[matched_col]
+        expected_fields = {
+            "expected_time": (None if expected is None
+                              else repr(expected["time_raw"])),
+            "expected_right_row": (None if expected is None
+                                   else expected["row"]),
+            "actual_time": repr(actual_raw),
+            "distance": (None if expected_distance is None
+                         else _as_of_gap(expected_distance)),
+        }
+        if expected is not None and values:
+            payloads = {cand["payload"] for cand in chosen}
+            if len(payloads) > 1:
+                stats["ambiguous_matches"] += 1
+                violations.append({
+                    "reason": "right rows at the chosen time "
+                              "for the key carry different "
+                              "values, so the match is "
+                              "ambiguous (which row the join "
+                              "picks is unstated, and a rerun "
+                              "may pick the other)",
+                    "chosen_right_rows": [cand["row"]
+                                          for cand in chosen],
+                    **expected_fields, **base})
+                continue
+        if actual_raw is None:
+            carried = [col for col in values
+                       if out[col] is not None]
+            if carried:
+                violations.append({
+                    "reason": "unmatched joined row carries "
+                              "a value (a null matched time "
+                              "beside a payload reads as a "
+                              "match nobody can audit)",
+                    "column": carried[0],
+                    "actual": repr(out[carried[0]]),
+                    **expected_fields, **base})
+            elif expected is not None:
+                stats["missed_matches"] += 1
+                violations.append({
+                    "reason": "row left unmatched although "
+                              "an eligible right row exists "
+                              "within the stated tolerance",
+                    **expected_fields, **base})
+            elif require_match:
+                violations.append({
+                    "reason": "row has no eligible match and "
+                              "require_match is stated",
+                    "nearest_eligible_time": (
+                        None if nearest_eligible is None
+                        else repr(
+                            nearest_eligible["time_raw"])),
+                    "nearest_eligible_distance": (
+                        None if nearest_eligible is None
+                        else _as_of_gap(
+                            nearest_eligible["distance"])),
+                    **expected_fields, **base})
+            continue
+        actual_value, problem = _ordering_value(actual_raw)
+        if problem is not None:
+            violations.append({
+                "reason": "matched time " + problem,
+                "column": matched_col,
+                "value": repr(actual_raw),
+                **expected_fields, **base})
+            continue
+        try:
+            actual_delta = actual_value - left_value
+            actual_distance = actual_delta \
+                if actual_delta >= actual_delta * 0 \
+                else -actual_delta
+            same_time = expected is not None \
+                and actual_value == expected["time"]
+        except TypeError:
+            violations.append({
+                "reason": "matched time cannot be compared "
+                          "with the left time (mixed kinds, "
+                          "such as a number beside a "
+                          "datetime)",
+                **expected_fields, **base})
+            continue
+        if not same_time:
+            stats["wrong_matches"] += 1
+            future = direction == "backward" \
+                and actual_delta > actual_delta * 0
+            past = direction == "forward" \
+                and actual_delta < actual_delta * 0
+            exact_refused = not allow_exact_matches \
+                and actual_delta == actual_delta * 0
+            too_far = tolerance is not None and _exceeds(
+                actual_distance, tolerance)
+            if future:
+                stats["future_matches"] += 1
+                reason = ("matched row is from the future "
+                          "(a backward as-of join picked a "
+                          "right row after the left row, so "
+                          "every feature built on it leaks)")
+            elif past:
+                stats["future_matches"] += 1
+                reason = ("matched row is from the past "
+                          "(a forward as-of join picked a "
+                          "right row before the left row)")
+            elif exact_refused:
+                reason = ("matched row sits exactly at the "
+                          "left time and exact matches are "
+                          "refused")
+            elif expected is None and too_far:
+                stats["beyond_tolerance"] += 1
+                reason = ("matched row is beyond the stated "
+                          "tolerance (the best eligible row "
+                          "is too far away to count as a "
+                          "match, so the row should carry "
+                          "no match)")
+            elif expected is None:
+                reason = ("row matched although no eligible "
+                          "right row exists for the key")
+            elif direction == "backward":
+                reason = ("matched row is not the latest "
+                          "eligible right row (an older row "
+                          "was picked while a newer eligible "
+                          "row exists, so the value is stale "
+                          "while still looking point in "
+                          "time correct)")
+            elif direction == "forward":
+                reason = ("matched row is not the earliest "
+                          "eligible right row (a later row "
+                          "was picked while an earlier "
+                          "eligible row exists)")
+            else:
+                reason = ("matched row is not the nearest "
+                          "eligible right row (nearest ties "
+                          "break to the earlier row)")
+            violations.append({
+                "reason": reason,
+                "actual_distance": _as_of_gap(actual_distance),
+                **expected_fields, **base})
+            continue
+        if values:
+            actual_payload = tuple(repr(out[col])
+                                   for col in values)
+            if actual_payload != expected["payload"]:
+                violations.append({
+                    "reason": "matched value does not come "
+                              "from the chosen right row "
+                              "(the time is right and the "
+                              "payload is from another row, "
+                              "a stale copy, or a transform "
+                              "nobody stated)",
+                    "expected_values": {
+                        col: value for col, value
+                        in zip(values, expected["payload"])},
+                    "actual_values": {
+                        col: repr(out[col]) for col in values},
+                    **expected_fields, **base})
+    stats["keys"] = len(seen_keys)
+    stats["violations"] = len(violations)
+    if violations:
+        stats["first_violation"] = min(
+            enumerate(violations),
+            key=lambda pair: (pair[1]["row"] is None,
+                              pair[1]["row"] or 0,
+                              pair[0]))[1]
+    return stats, malformed
+
+
+def _as_of_better(cand, best, direction):
+    """True when cand beats best under the stated direction.
+    Backward takes the latest eligible time, forward the
+    earliest, nearest the smallest distance with ties to the
+    earlier row. Deltas share a kind by construction, since
+    both were subtracted from the same left time."""
+    if direction == "backward":
+        return cand["time"] > best["time"]
+    if direction == "forward":
+        return cand["time"] < best["time"]
+    if cand["distance"] != best["distance"]:
+        return cand["distance"] < best["distance"]
+    return cand["time"] < best["time"]
+
+
+def _as_of_gap(distance):
+    return (str(distance) if isinstance(distance, Fraction)
+            else repr(distance))
+
+
+def _as_of_summary(stats):
+    return {key: value for key, value in stats.items()
+            if key != "first_violation"} | {
+            "first_violation_row": (
+                None if stats["first_violation"] is None
+                else stats["first_violation"]["row"])}
+
+
+def as_of_join_stats(left, right, joined, on, left_time,
+                     right_time, right_on=None, value_cols=(),
+                     matched_time_col=None,
+                     direction="backward", tolerance=None,
+                     allow_exact_matches=True,
+                     require_match=False):
+    """Exact as-of join arithmetic over the two input tables and
+    the joined output, computed without a verdict: left, right,
+    and joined row counts, distinct left keys, expected matched
+    and unmatched rows, exact matches, missed and wrong matches
+    with future and beyond tolerance counts, ambiguous chosen
+    times, null key rows per side, and the smallest and largest
+    expected match distances (exact Fractions for numeric
+    times, timedeltas for datetimes), so a match distance
+    approaching its stated tolerance is visible before it
+    crosses. When distances of different kinds appear they have
+    no smallest or largest, both read None, and
+    ``distances_comparable`` is False. Raises ValueError for a
+    bad as-of statement or malformed rows; use
+    ``as_of_join_ok`` when malformed rows should be a FAILED
+    verdict instead."""
+    cols, right_cols, values, matched_col = \
+        _validate_as_of_args(
+            on, left_time, right_time, right_on, value_cols,
+            matched_time_col, direction, tolerance,
+            allow_exact_matches, require_match, False)
+    left, right, joined = list(left), list(right), list(joined)
+    stats, malformed = _as_of_scan(
+        left, right, joined, cols, right_cols, values,
+        left_time, right_time, matched_col, direction,
+        tolerance, allow_exact_matches, require_match)
+    if malformed is not None:
+        raise ValueError(
+            f"{malformed['reason']} at {malformed['side']} "
+            f"row {malformed['row']}")
+    return _as_of_summary(stats)
+
+
+def _as_of_verdict(left, right, joined, cols, right_cols,
+                   values, left_time, right_time, matched_col,
+                   direction, tolerance, allow_exact_matches,
+                   require_match, allow_empty):
+    """(ok, counterexample, summary). Shared by the predicate,
+    the direct checker, and the contract factory so all three
+    mean exactly the same thing by an as-of join."""
+    left, right, joined = list(left), list(right), list(joined)
+    stats, malformed = _as_of_scan(
+        left, right, joined, cols, right_cols, values,
+        left_time, right_time, matched_col, direction,
+        tolerance, allow_exact_matches, require_match)
+    if malformed is not None:
+        return False, malformed, None
+    summary = _as_of_summary(stats)
+    evidence = {"left_rows": len(left),
+                "right_rows": len(right),
+                "joined_rows": len(joined),
+                "matched_rows": stats["matched_rows"],
+                "unmatched_rows": stats["unmatched_rows"],
+                "violations": stats["violations"]}
+    if not left and not allow_empty:
+        return False, {
+            "reason": "no left rows: an empty join carries "
+                      "no evidence that matches are picked "
+                      "correctly (state allow_empty=True "
+                      "when an empty left table is "
+                      "legitimate)",
+            **evidence}, summary
+    if stats["first_violation"] is not None:
+        return False, {**stats["first_violation"],
+                       **evidence}, summary
+    return True, None, summary
+
+
+def as_of_join_ok(left, right, joined, on, left_time, right_time,
+                  right_on=None, value_cols=(),
+                  matched_time_col=None, direction="backward",
+                  tolerance=None, allow_exact_matches=True,
+                  require_match=False, allow_empty=False):
+    """Predicate form: (True, None) when ``joined`` is exactly
+    the stated as-of join of ``left`` against ``right``, else
+    (False, counterexample) naming the left row, its key, the
+    expected matched time, and the actual one, with the whole
+    join violation count.
+
+    An as-of join attaches to each left row one right row for
+    the same key, chosen by time. ``direction="backward"``
+    states the latest right row at or before the left row,
+    ``"forward"`` the earliest at or after it, and
+    ``"nearest"`` the closest either way, with ties breaking
+    to the earlier row. Point in time checks the timestamp a
+    joined row carries and join cardinality checks fanout;
+    neither checks the picked row is the eligible row it
+    should be, so a future row picked by a backward join, an
+    older row picked while a newer eligible row exists, and a
+    row picked past its tolerance all pass those checks and
+    fail this one. ``allow_exact_matches=False`` refuses a
+    right row sitting exactly at the left time.
+    ``tolerance`` states the largest match distance allowed,
+    boundary included, in the units of the times (a number
+    for numeric times, a timedelta for datetimes); the best
+    eligible row beyond it means no match, and the joined row
+    must carry a null matched time and null values.
+    ``require_match=True`` states every left row must match,
+    so a row with no eligible right row fails instead of
+    carrying nulls.
+
+    ``on`` names the key columns on the left and ``right_on``
+    the matching columns on the right when they differ.
+    ``joined`` carries one row per left row, in order, with
+    the left fields untouched, the matched right time under
+    ``matched_time_col`` (the right time column by default),
+    and the payload under ``value_cols``; a dropped,
+    duplicated, reordered, or edited left row fails as a
+    conservation failure. The matched value must come from
+    the chosen right row, and right rows tied at the chosen
+    time carrying different values fail as ambiguous, since
+    which one a rerun picks is unstated. Key values compare
+    by repr, so 1, True, 1.0, and "1" are four different
+    keys, a key containing None matches nothing, SQL style,
+    and a NaN key fails on either side. Times are numbers
+    compared in exact rational arithmetic or dates and
+    datetimes; a null time, a bool, string, NaN, or infinity
+    fails with the side and row named instead of being
+    skipped, mixed kinds fail as incomparable, and an empty
+    left table fails as no evidence unless ``allow_empty``
+    states otherwise. A correct match is not thereby a
+    correct value, since the chosen right row can carry a
+    wrong payload that this check faithfully copies, and a
+    right table missing the row that should have matched
+    makes the older row the latest eligible one; the report
+    note says so."""
+    cols, right_cols, values, matched_col = \
+        _validate_as_of_args(
+            on, left_time, right_time, right_on, value_cols,
+            matched_time_col, direction, tolerance,
+            allow_exact_matches, require_match, allow_empty)
+    ok, counterexample, _ = _as_of_verdict(
+        left, right, joined, cols, right_cols, values,
+        left_time, right_time, matched_col, direction,
+        tolerance, allow_exact_matches, require_match,
+        allow_empty)
+    return ok, counterexample
+
+
+def as_of_join_contract(on, left_time, right_time, right_on=None,
+                        value_cols=(), matched_time_col=None,
+                        direction="backward", tolerance=None,
+                        allow_exact_matches=True,
+                        require_match=False, allow_empty=False,
+                        name="as_of_join"):
+    """Contract for fn(left, right) -> joined, where the output
+    is exactly the stated as-of join: one row per left row in
+    order, each carrying the eligible right row the stated
+    direction and tolerance pick, or nulls where none is
+    eligible. The statement is snapshotted when the contract
+    is built, so later mutation cannot rewrite it, and a
+    self-contradicting statement raises ValueError there
+    instead of failing every check later. Both inputs must be
+    dict rows carrying the stated columns; that precondition
+    is what lets check() shrink a counterexample without
+    shrinking it into a malformed batch that fails for the
+    wrong reason. The contract judges the joined output
+    against the two tables the function was handed, so
+    dropping a left row, picking a future or stale row, and
+    matching past the tolerance all fail here without a
+    separate conservation statement."""
+    cols, right_cols, values, matched_col = \
+        _validate_as_of_args(
+            on, left_time, right_time, right_on, value_cols,
+            matched_time_col, direction, tolerance,
+            allow_exact_matches, require_match, allow_empty)
+    snapshot = copy.deepcopy(
+        (cols, left_time, right_time, right_cols, values,
+         matched_col, direction, tolerance,
+         allow_exact_matches, require_match, allow_empty))
+    left_required = cols + [left_time]
+    right_required = right_cols + [right_time] + values
+
+    def requires(left, right, *rest):
+        return (
+            isinstance(left, list) and isinstance(right, list)
+            and all(isinstance(row, dict) and all(
+                col in row for col in left_required)
+                for row in left)
+            and all(isinstance(row, dict) and all(
+                col in row for col in right_required)
+                for row in right))
+
+    def ensures(*args):
+        result = args[-1]
+        if not isinstance(result, list) or len(args) < 3:
+            return False
+        (stated_cols, stated_left_time, stated_right_time,
+         stated_right_cols, stated_values, stated_matched,
+         stated_direction, stated_tolerance, stated_exact,
+         stated_require, stated_empty) = snapshot
+        ok, _ = as_of_join_ok(
+            args[0], args[1], result, stated_cols,
+            stated_left_time, stated_right_time,
+            right_on=stated_right_cols,
+            value_cols=stated_values,
+            matched_time_col=stated_matched,
+            direction=stated_direction,
+            tolerance=stated_tolerance,
+            allow_exact_matches=stated_exact,
+            require_match=stated_require,
+            allow_empty=stated_empty)
+        return ok
+
+    return Contract(requires=requires, ensures=ensures,
+                    name=name)
+
+
+def check_as_of_join(left, right, joined, on, left_time,
+                     right_time, right_on=None, value_cols=(),
+                     matched_time_col=None,
+                     direction="backward", tolerance=None,
+                     allow_exact_matches=True,
+                     require_match=False,
+                     allow_empty=False) -> Report:
+    """Exact as-of join check over tables you already have. The
+    notes carry the left, right, and joined row counts, the
+    expected matched and unmatched counts, exact, missed,
+    wrong, future, beyond tolerance, and ambiguous match
+    counts, and name a join where no left row matched as
+    carrying no evidence about match choice. Verdict TESTED
+    is exact over these rows and silent about the next batch,
+    same as the other direct checkers. The case count is the
+    left plus right rows, as in check_join."""
+    cols, right_cols, values, matched_col = \
+        _validate_as_of_args(
+            on, left_time, right_time, right_on, value_cols,
+            matched_time_col, direction, tolerance,
+            allow_exact_matches, require_match, allow_empty)
+    left, right, joined = list(left), list(right), list(joined)
+    ok, counterexample, summary = _as_of_verdict(
+        left, right, joined, cols, right_cols, values,
+        left_time, right_time, matched_col, direction,
+        tolerance, allow_exact_matches, require_match,
+        allow_empty)
+    report = _direct_report(
+        "check_as_of_join", ok, counterexample,
+        len(left) + len(right),
+        "exact over the rows given; a correct match is not "
+        "thereby a correct value (the chosen right row can "
+        "carry a wrong payload this check faithfully copies, "
+        "and a right table missing the row that should have "
+        "matched makes the older row the latest eligible "
+        "one), and future rows are not covered")
+    if summary is not None:
+        report.notes.append(
+            f"as_of_join: left_rows={summary['left_rows']} "
+            f"right_rows={summary['right_rows']} "
+            f"joined_rows={summary['joined_rows']} "
+            f"keys={summary['keys']} "
+            f"matched_rows={summary['matched_rows']} "
+            f"unmatched_rows={summary['unmatched_rows']} "
+            f"exact_matches={summary['exact_matches']} "
+            f"missed_matches={summary['missed_matches']} "
+            f"wrong_matches={summary['wrong_matches']} "
+            f"future_matches={summary['future_matches']} "
+            f"beyond_tolerance={summary['beyond_tolerance']} "
+            f"ambiguous_matches="
+            f"{summary['ambiguous_matches']} "
+            f"violations={summary['violations']}")
+        if summary["matched_rows"] == 0 and left:
+            report.notes.append(
+                "as_of_join: no left row matched, so match "
+                "choice carries no evidence here")
     return report

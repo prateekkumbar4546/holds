@@ -112,6 +112,10 @@ from .frames import (
     cadence_stats,
     check_cadence,
     check_schema_evolution,
+    as_of_join_contract,
+    as_of_join_ok,
+    as_of_join_stats,
+    check_as_of_join,
     schema_evolution_contract,
     schema_evolution_ok,
     schema_evolution_stats,
@@ -135,7 +139,7 @@ from .frames import (
     separation_contract,
 )
 
-__version__ = "0.18.0"
+__version__ = "0.19.0"
 __all__ = [
     "Contract",
     "ContractViolation",
@@ -218,6 +222,10 @@ __all__ = [
     "schema_evolution_ok",
     "schema_evolution_contract",
     "check_schema_evolution",
+    "as_of_join_stats",
+    "as_of_join_ok",
+    "as_of_join_contract",
+    "check_as_of_join",
     "join_cardinality",
     "join_contract",
     "check_join",

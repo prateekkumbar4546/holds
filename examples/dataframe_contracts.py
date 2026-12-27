@@ -2,8 +2,9 @@
 deduplication, aggregation, distribution drift, referential
 integrity, reconciliation, freshness, value domains,
 ordering, cross-field implication, intervals, monotonic
-sequences, and cadence over plain dict rows, plus schema
-evolution between two stated schema versions, checked with
+sequences, and cadence over plain dict rows, schema
+evolution between two stated schema versions, and as-of
+joins matched to the latest eligible row, checked with
 holds.frames.
 
 The split functions are ordinary code. The contract next to each
@@ -12,7 +13,8 @@ across the split, and no target among the features.
 """
 import zlib
 
-from holds import (aggregation_contract, cadence_contract,
+from holds import (aggregation_contract, as_of_join_contract,
+                   cadence_contract,
                    contract, dedupe_contract, domain_contract,
                    drift_contract,
                    foreign_key_contract, freshness_contract,
@@ -744,3 +746,67 @@ def publish_order_schema(old_schema: dict):
     return {field: (dict(spec) if isinstance(spec, dict)
                     else spec)
             for field, spec in ORDER_SCHEMA_V2.items()}
+
+
+
+# Orders priced from a price history, in days. Each order
+# carries the latest price for its product effective at or
+# before the order day, at most 30 days old; an order with no
+# price that fresh carries nulls instead of a stale price
+# dressed as a match. Picking the next price instead leaks a
+# future price into the order, and picking the earliest price
+# serves a stale one that still looks point in time correct;
+# the seeded-bug benchmark runs both, plus a join that
+# ignores the tolerance.
+PRICE_ORDERS = [
+    {"order_id": 1, "product": "a", "day": 100},
+    {"order_id": 2, "product": "a", "day": 10},
+    {"order_id": 3, "product": "b", "day": 50},
+    {"order_id": 4, "product": "c", "day": 5},
+]
+PRICE_HISTORY = [
+    {"product": "a", "effective_day": 0, "price_cents": 500},
+    {"product": "a", "effective_day": 90, "price_cents": 700},
+    {"product": "a", "effective_day": 120, "price_cents": 900},
+    {"product": "b", "effective_day": 40, "price_cents": 300},
+]
+
+_price_orders = as_of_join_contract(
+    "product", "day", "effective_day",
+    value_cols="price_cents", tolerance=30,
+    name="price_orders")
+
+
+@contract(requires=_price_orders.requires,
+          ensures=_price_orders.ensures,
+          name="price_orders")
+def price_orders(orders: list, prices: list):
+    """Price each order from the price history as of its day:
+    the latest price for the product effective at or before
+    the order, at most 30 days old, nulls where no price is
+    that fresh. The contract recomputes the expected match
+    from both tables, so a future price, a stale price picked
+    while a newer eligible one exists, a price past the
+    tolerance, a dropped order, and a payload copied from
+    another row all fail naming the order and the expected
+    match. A correct match is not thereby a correct price,
+    since the chosen history row can carry a wrong amount
+    this join faithfully copies."""
+    out = []
+    for order in orders:
+        eligible = [
+            row for row in prices
+            if row["product"] == order["product"]
+            and row["effective_day"] <= order["day"]
+            and order["day"] - row["effective_day"] <= 30]
+        chosen = max(eligible,
+                     key=lambda row: row["effective_day"],
+                     default=None)
+        out.append({
+            **order,
+            "effective_day": (None if chosen is None
+                              else chosen["effective_day"]),
+            "price_cents": (None if chosen is None
+                            else chosen["price_cents"]),
+        })
+    return out

@@ -1,6 +1,6 @@
 {
-  "caught": 45,
-  "total": 45,
+  "caught": 48,
+  "total": 48,
   "variants": [
     {
       "variant": "cap rounds up",
@@ -1201,6 +1201,111 @@
         "fields_old": 5,
         "fields_new": 5,
         "change_count": 1
+      }
+    },
+    {
+      "variant": "prices from the future",
+      "detected": true,
+      "verdict": "FAILED",
+      "cases_run": 9,
+      "counterexample": {
+        "reason": "matched row is from the future (a backward as-of join picked a right row after the left row, so every feature built on it leaks)",
+        "actual_distance": "20",
+        "expected_time": "90",
+        "expected_right_row": 1,
+        "actual_time": "120",
+        "distance": "10",
+        "side": "left",
+        "row": 0,
+        "key": {
+          "product": "'a'"
+        },
+        "left_time_column": "day",
+        "left_time": "100",
+        "right_time_column": "effective_day",
+        "matched_time_column": "effective_day",
+        "stated": {
+          "direction": "backward",
+          "tolerance": "30",
+          "allow_exact_matches": true,
+          "require_match": false
+        },
+        "left_rows": 5,
+        "right_rows": 4,
+        "joined_rows": 5,
+        "matched_rows": 3,
+        "unmatched_rows": 2,
+        "violations": 3
+      }
+    },
+    {
+      "variant": "prices earliest, not latest",
+      "detected": true,
+      "verdict": "FAILED",
+      "cases_run": 9,
+      "counterexample": {
+        "reason": "matched row is not the latest eligible right row (an older row was picked while a newer eligible row exists, so the value is stale while still looking point in time correct)",
+        "actual_distance": "100",
+        "expected_time": "90",
+        "expected_right_row": 1,
+        "actual_time": "0",
+        "distance": "10",
+        "side": "left",
+        "row": 0,
+        "key": {
+          "product": "'a'"
+        },
+        "left_time_column": "day",
+        "left_time": "100",
+        "right_time_column": "effective_day",
+        "matched_time_column": "effective_day",
+        "stated": {
+          "direction": "backward",
+          "tolerance": "30",
+          "allow_exact_matches": true,
+          "require_match": false
+        },
+        "left_rows": 5,
+        "right_rows": 4,
+        "joined_rows": 5,
+        "matched_rows": 3,
+        "unmatched_rows": 2,
+        "violations": 2
+      }
+    },
+    {
+      "variant": "prices ignore tolerance",
+      "detected": true,
+      "verdict": "FAILED",
+      "cases_run": 9,
+      "counterexample": {
+        "reason": "matched row is beyond the stated tolerance (the best eligible row is too far away to count as a match, so the row should carry no match)",
+        "actual_distance": "80",
+        "expected_time": null,
+        "expected_right_row": null,
+        "actual_time": "120",
+        "distance": null,
+        "side": "left",
+        "row": 4,
+        "key": {
+          "product": "'a'"
+        },
+        "left_time_column": "day",
+        "left_time": "200",
+        "right_time_column": "effective_day",
+        "matched_time_column": "effective_day",
+        "stated": {
+          "direction": "backward",
+          "tolerance": "30",
+          "allow_exact_matches": true,
+          "require_match": false
+        },
+        "left_rows": 5,
+        "right_rows": 4,
+        "joined_rows": 5,
+        "matched_rows": 3,
+        "unmatched_rows": 2,
+        "violations": 1
       }
     }
   ]

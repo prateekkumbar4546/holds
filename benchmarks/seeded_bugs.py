@@ -1,7 +1,7 @@
 """Seeded-bug benchmark: can contract checking catch plausible but
 wrong implementations?
 
-Forty-five buggy variants: twelve of the case-study components,
+Forty-eight buggy variants: twelve of the case-study components,
 each the kind of mistake a fast implementation makes (rounding
 the wrong way, sorting away the median anchor, dropping a chunk
 boundary row, and so on), three batch transforms that drift
@@ -24,7 +24,10 @@ recover, publish a retry twice, or drop a store entirely
 while the latest row still looks fresh, and three schema
 migrations that add a required field with no default, rename
 a required field, or narrow a type while the new schema still
-looks like the last one. Each
+looks like the last one, and three as-of joins that pick a
+future price, the earliest price instead of the latest
+eligible one, or a price past its stated tolerance while
+every joined timestamp stays plausible on its own. Each
 variant is checked against the same contract as the correct
 version. Detection means a concrete counterexample was found.
 
@@ -39,7 +42,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..",
                                 "examples"))
 
-from holds import (Contract, check, check_cadence,
+from holds import (Contract, check, check_as_of_join,
+                   check_cadence,
                    check_domain,
                    check_drift,
                    check_foreign_key, check_freshness,
@@ -57,6 +61,8 @@ from dataframe_contracts import (CHECKOUT_RULES, CHECKOUTS,
                                  METER_VALUES,
                                  METERS, ORDERS,
                                  ORDER_SCHEMA_V1,
+                                 PRICE_HISTORY,
+                                 PRICE_ORDERS,
                                  PRICES,
                                  READING_SPEC, READINGS,
                                  REFERENCE_MINUTES,
@@ -69,6 +75,7 @@ from dataframe_contracts import (CHECKOUT_RULES, CHECKOUTS,
                                  publish_checkouts,
                                  publish_heartbeats,
                                  publish_meters,
+                                 price_orders,
                                  publish_order_schema,
                                  publish_readings,
                                  publish_shipments)
@@ -87,6 +94,7 @@ PRICES_CONTRACT = publish_prices.__contract__
 METERS_CONTRACT = publish_meters.__contract__
 HEARTBEATS_CONTRACT = publish_heartbeats.__contract__
 ORDER_SCHEMA_CONTRACT = publish_order_schema.__contract__
+PRICE_ORDERS_CONTRACT = price_orders.__contract__
 
 
 def cap_rounds_up(equity, bps):
@@ -495,6 +503,95 @@ def schema_evolution_report(transform):
         transform(dict(ORDER_SCHEMA_V1)))
 
 
+def _price_pick(orders, prices, pick, tolerance=30,
+                latest=True):
+    out = []
+    for order in orders:
+        eligible = [
+            row for row in prices
+            if row["product"] == order["product"]
+            and pick(order, row)
+            and (tolerance is None
+                 or abs(order["day"] - row["effective_day"])
+                 <= tolerance)]
+        choose = max if latest else min
+        chosen = choose(
+            eligible,
+            key=lambda row: row["effective_day"],
+            default=None)
+        out.append({
+            **order,
+            "effective_day": (None if chosen is None
+                              else chosen["effective_day"]),
+            "price_cents": (None if chosen is None
+                            else chosen["price_cents"]),
+        })
+    return out
+
+
+def _future(order, row):
+    return row["effective_day"] >= order["day"]
+
+
+def prices_from_the_future(orders, prices):
+    # A forward join where a backward one was stated: each
+    # order carries the next price, which nobody knew on the
+    # order day.
+    return _price_pick(orders, prices, _future,
+                       latest=False)
+
+
+def prices_earliest_not_latest(orders, prices):
+    # The first price ever effective for the product, stale
+    # while a newer eligible price exists.
+    out = []
+    for order in orders:
+        eligible = [
+            row for row in prices
+            if row["product"] == order["product"]
+            and row["effective_day"] <= order["day"]]
+        chosen = min(eligible,
+                     key=lambda row: row["effective_day"],
+                     default=None)
+        out.append({
+            **order,
+            "effective_day": (None if chosen is None
+                              else chosen["effective_day"]),
+            "price_cents": (None if chosen is None
+                            else chosen["price_cents"]),
+        })
+    return out
+
+
+def prices_ignore_tolerance(orders, prices):
+    # The latest price however old, so an order long after
+    # the last price change still carries that price as a
+    # match instead of nulls.
+    return _price_pick(
+        orders, prices,
+        lambda order, row: row["effective_day"]
+        <= order["day"],
+        tolerance=None)
+
+
+# One order long after the last price change, so ignoring
+# the tolerance has a row to get wrong.
+AS_OF_ORDERS = PRICE_ORDERS + [
+    {"order_id": 5, "product": "a", "day": 200}]
+
+
+def as_of_report(transform):
+    # As-of faults are checked directly against both tables,
+    # so the counterexample names the order and the expected
+    # match instead of a shrunk input pair.
+    orders = [dict(row) for row in AS_OF_ORDERS]
+    prices = [dict(row) for row in PRICE_HISTORY]
+    return check_as_of_join(
+        orders, prices, transform(orders, prices),
+        "product", "day", "effective_day",
+        value_cols="price_cents", tolerance=30)
+
+
 VARIANTS = [
     ("cap rounds up", cap_rounds_up, CAP,
      lambda: prove_bounded(cap_rounds_up,
@@ -654,6 +751,15 @@ VARIANTS = [
      schema_narrows_discount, ORDER_SCHEMA_CONTRACT,
      lambda: schema_evolution_report(
          schema_narrows_discount)),
+    ("prices from the future", prices_from_the_future,
+     PRICE_ORDERS_CONTRACT,
+     lambda: as_of_report(prices_from_the_future)),
+    ("prices earliest, not latest",
+     prices_earliest_not_latest, PRICE_ORDERS_CONTRACT,
+     lambda: as_of_report(prices_earliest_not_latest)),
+    ("prices ignore tolerance", prices_ignore_tolerance,
+     PRICE_ORDERS_CONTRACT,
+     lambda: as_of_report(prices_ignore_tolerance)),
 ]
 
 
