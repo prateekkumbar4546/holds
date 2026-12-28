@@ -1,4 +1,5 @@
 import os
+import random
 import sys
 import unittest
 
@@ -7,7 +8,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..",
                                 "examples"))
 
 from holds import (Contract, ContractViolation, Verdict, check,
-                   contract, floats, ints, prove_bounded)
+                   bools, contract, floats, ints, prove_bounded, strings)
 from case_studies import (cap_value_cents, chunk_rows,
                           csv_round_trip, repair_quantiles)
 
@@ -139,6 +140,61 @@ class TestReport(unittest.TestCase):
         data = json.loads(report.to_json())
         self.assertEqual(data["verdict"], "PROVED_BOUNDED")
         self.assertIn("domain_size", data)
+
+
+class TestTextAndFlagGenerators(unittest.TestCase):
+    def test_bools_are_booleans_and_seeded(self):
+        gen = bools()
+        first, second = random.Random(42), random.Random(42)
+        values = [gen(first) for _ in range(100)]
+        self.assertTrue(all(type(value) is bool for value in values))
+        self.assertEqual(set(values), {False, True})
+        self.assertEqual(values, [gen(second) for _ in range(100)])
+
+    def test_strings_respect_length_and_alphabet(self):
+        for max_len, alphabet in ((1, "ab"), (8, "xyz"), (5, "é猫")):
+            with self.subTest(max_len=max_len, alphabet=alphabet):
+                gen = strings(max_len, alphabet)
+                first, second = random.Random(42), random.Random(42)
+                values = [gen(first) for _ in range(500)]
+                self.assertTrue(all(type(value) is str for value in values))
+                self.assertTrue(all(len(value) <= max_len and
+                                    set(value) <= set(alphabet)
+                                    for value in values))
+                self.assertIn("", values)
+                self.assertTrue(any(len(value) == max_len
+                                    for value in values))
+                self.assertEqual(values, [gen(second) for _ in range(500)])
+
+    def test_default_strings_and_short_length_bias(self):
+        gen = strings()
+        rng = random.Random(17)
+        values = [gen(rng) for _ in range(2000)]
+        self.assertTrue(all(len(value) <= 8 and
+                            set(value) <= set("abcdefghijklmnopqrstuvwxyz")
+                            for value in values))
+        # Seeded draws favor very short lengths over uniform 0..8.
+        self.assertGreater(sum(len(value) <= 2 for value in values), 800)
+
+    def test_empty_and_negative_bounds(self):
+        rng = random.Random(0)
+        self.assertEqual(strings(max_len=0)(rng), "")
+        self.assertEqual(strings(alphabet="")(rng), "")
+        with self.assertRaises(ValueError):
+            strings(max_len=-1)
+
+    def test_generated_string_counterexample_shrinks(self):
+        @contract(ensures=lambda s, r: r == s)
+        def truncate(s):
+            return s[:2]
+
+        gen = strings(max_len=8, alphabet="a")
+        self.assertGreater(len(gen(random.Random(0))), 3)
+        report = check(truncate, [gen], cases=50, seed=0)
+        self.assertEqual(report.verdict, Verdict.FAILED)
+        self.assertEqual(report.seed, 0)
+        self.assertEqual(report.counterexample["args"], "('aaa',)")
+        self.assertEqual(report.counterexample["result"], "'aa'")
 
 
 class TestFloatsRange(unittest.TestCase):
