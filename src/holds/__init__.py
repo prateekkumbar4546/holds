@@ -42,7 +42,16 @@ fresh latest row), over plain dict rows, and schema
 evolution between two stated schema versions (backward,
 forward, or full compatibility, with every breaking change
 named by field and a rename reported as the removal and
-addition it is).
+addition it is), as-of joins (each left row matched to the
+right row the stated direction picks for its key, so a
+future row, a stale pick, and a match past its tolerance
+fail naming the left row), and rolling windows (an output
+column is exactly the stated aggregate over the previous
+stated number of rows of its group, the current row
+included only when stated and warm-up rows null until
+enough history exists, so a centered or lookahead window,
+an off by one window, and history leaking across a group
+boundary fail naming the row).
 
 Standard library only. Runs on a laptop.
 """
@@ -116,6 +125,10 @@ from .frames import (
     as_of_join_ok,
     as_of_join_stats,
     check_as_of_join,
+    rolling_contract,
+    rolling_ok,
+    rolling_stats,
+    check_rolling,
     schema_evolution_contract,
     schema_evolution_ok,
     schema_evolution_stats,
@@ -139,7 +152,7 @@ from .frames import (
     separation_contract,
 )
 
-__version__ = "0.19.0"
+__version__ = "0.20.0"
 __all__ = [
     "Contract",
     "ContractViolation",
@@ -226,6 +239,10 @@ __all__ = [
     "as_of_join_ok",
     "as_of_join_contract",
     "check_as_of_join",
+    "rolling_stats",
+    "rolling_ok",
+    "rolling_contract",
+    "check_rolling",
     "join_cardinality",
     "join_contract",
     "check_join",

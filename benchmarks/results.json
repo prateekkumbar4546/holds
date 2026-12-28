@@ -1,6 +1,6 @@
 {
-  "caught": 48,
-  "total": 48,
+  "caught": 51,
+  "total": 51,
   "variants": [
     {
       "variant": "cap rounds up",
@@ -1306,6 +1306,101 @@
         "matched_rows": 3,
         "unmatched_rows": 2,
         "violations": 1
+      }
+    },
+    {
+      "variant": "sales window centered",
+      "detected": true,
+      "verdict": "FAILED",
+      "cases_run": 9,
+      "counterexample": {
+        "reason": "rolling output is not null during warm-up (the window holds fewer than the stated min_periods observations, so a partial window or a filled zero is dressed as a full history; state a smaller min_periods when a partial window is legitimate)",
+        "row": 1,
+        "group": {
+          "store": "'a'"
+        },
+        "value_column": "amount_cents",
+        "output_column": "prev3_cents",
+        "window_rows": [
+          0
+        ],
+        "actual": "6000",
+        "stated": {
+          "window": 3,
+          "op": "sum",
+          "include_current": false,
+          "min_periods": 3,
+          "nulls": "skip"
+        },
+        "observations": 1,
+        "expected": null,
+        "rows": 9,
+        "groups": 2,
+        "computed_rows": 3,
+        "warmup_rows": 6,
+        "violations": 7
+      }
+    },
+    {
+      "variant": "sales history ignores store",
+      "detected": true,
+      "verdict": "FAILED",
+      "cases_run": 9,
+      "counterexample": {
+        "reason": "rolling output is not null during warm-up (the window holds fewer than the stated min_periods observations, so a partial window or a filled zero is dressed as a full history; state a smaller min_periods when a partial window is legitimate)",
+        "row": 5,
+        "group": {
+          "store": "'b'"
+        },
+        "value_column": "amount_cents",
+        "output_column": "prev3_cents",
+        "window_rows": [],
+        "actual": "12000",
+        "stated": {
+          "window": 3,
+          "op": "sum",
+          "include_current": false,
+          "min_periods": 3,
+          "nulls": "skip"
+        },
+        "observations": 0,
+        "expected": null,
+        "rows": 9,
+        "groups": 2,
+        "computed_rows": 3,
+        "warmup_rows": 6,
+        "violations": 3
+      }
+    },
+    {
+      "variant": "sales warm-up filled zero",
+      "detected": true,
+      "verdict": "FAILED",
+      "cases_run": 9,
+      "counterexample": {
+        "reason": "rolling output is not null during warm-up (the window holds fewer than the stated min_periods observations, so a partial window or a filled zero is dressed as a full history; state a smaller min_periods when a partial window is legitimate)",
+        "row": 0,
+        "group": {
+          "store": "'a'"
+        },
+        "value_column": "amount_cents",
+        "output_column": "prev3_cents",
+        "window_rows": [],
+        "actual": "0",
+        "stated": {
+          "window": 3,
+          "op": "sum",
+          "include_current": false,
+          "min_periods": 3,
+          "nulls": "skip"
+        },
+        "observations": 0,
+        "expected": null,
+        "rows": 9,
+        "groups": 2,
+        "computed_rows": 3,
+        "warmup_rows": 6,
+        "violations": 6
       }
     }
   ]

@@ -1,5 +1,80 @@
 # Changelog
 
+## 0.20.0
+
+- Rolling window contracts in `holds.frames`: `rolling_ok`,
+  `rolling_contract`, and `check_rolling` verify that an
+  output column is exactly the stated aggregate (sum,
+  count, mean, min, max) over the previous stated number
+  of rows of the same group in row order, recomputed in
+  exact rational arithmetic. Point in time checks when a
+  feature was observed and as-of join checks which past
+  row it was copied from; neither recomputes the window a
+  rolling feature claims to summarize, so a centered or
+  lookahead window, a window one row too wide or too
+  narrow, and history leaking across a group boundary
+  passed both and fail here, naming the row, its group,
+  the window rows, and the expected output beside the
+  actual one. The current row is included only when
+  `include_current=True` states so, excluded by default,
+  so folding the current row into its own history fails
+  against the stated window. `min_periods` states how
+  many contributing observations a window must hold before
+  the output may be a number, the full window by default;
+  below it the output must be null, so a warm-up row
+  filled with zero or a partial mean fails, and a null
+  past the warm-up fails the other way. `nulls="skip"`
+  states that a null value occupies a window slot without
+  contributing, counting toward neither the aggregate nor
+  `min_periods`, and count counts the non-null values in
+  the window; `nulls="fail"` states that any null value
+  fails with its row named, and rows whose window holds
+  such a value are counted unjudged rather than judged
+  against a window nobody stated. Rows are judged in the
+  order given and never reordered, so row order is the
+  statement. `group_cols` names whose history it is, with
+  the whole table one group when none is stated; group
+  values compare by repr, so 1, True, 1.0, and "1" are
+  four different groups, a None group is a group like any
+  other, and a NaN group value fails. Float outputs may
+  differ by a stated relative tolerance (default 1e-9),
+  because a mean like 5/3 has no exact float form, and
+  int outputs must be exact. A bool, string, NaN, or
+  infinity fails under either null policy instead of
+  being skipped, a missing column fails however the
+  values look, and an empty batch fails as no evidence
+  unless `allow_empty=True` states otherwise. A statement
+  that contradicts itself, such as a window of no rows, a
+  `min_periods` above the window, or an output column
+  that would overwrite the value or a group column,
+  raises ValueError instead of failing every batch.
+  `rolling_stats` reports the group count, computed,
+  warm-up, and unjudged row counts, null input count,
+  mismatch, warm-up violation, missing output, null
+  violation, and invalid value counts, and the largest
+  absolute difference from the recomputed window as an
+  exact Fraction, without a verdict. A correct window is
+  not thereby a correct feature, since the values
+  summarized can be wrong, the rows can arrive in the
+  wrong order, and history before the first row given is
+  outside what these rows can settle; the report note
+  says so. `rolling_contract` snapshots the statement
+  when the contract is built, so later mutation cannot
+  rewrite it.
+- Worked example: daily store sales carrying the previous
+  three days as a feature, current day excluded and
+  warm-up days null, paired with input conservation, in
+  `examples/dataframe_contracts.py`.
+- Seeded-bug benchmark: three rolling faults added
+  (centered window, history ignoring the store, warm-up
+  filled with zero), 51 of 51 caught. Seeded random eval
+  in the tests: 300 seeded tables computed correctly pass
+  300 of 300, and a variant folding the current row into
+  the window is detected in 246 of 246 cases where its
+  output differs from the correct one.
+- Tests: 488 total (28 new rolling tests), 4 SMT tests
+  skip when z3-solver is absent.
+
 ## 0.19.0
 
 - As-of join contracts in `holds.frames`: `as_of_join_ok`,

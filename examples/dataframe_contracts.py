@@ -3,9 +3,10 @@ deduplication, aggregation, distribution drift, referential
 integrity, reconciliation, freshness, value domains,
 ordering, cross-field implication, intervals, monotonic
 sequences, and cadence over plain dict rows, schema
-evolution between two stated schema versions, and as-of
-joins matched to the latest eligible row, checked with
-holds.frames.
+evolution between two stated schema versions, as-of
+joins matched to the latest eligible row, and rolling
+windows over the stated previous rows of each group,
+checked with holds.frames.
 
 The split functions are ordinary code. The contract next to each
 one is the part a reviewer reads: no id, group, or time leakage
@@ -21,7 +22,7 @@ from holds import (aggregation_contract, as_of_join_contract,
                    implication_contract, interval_contract,
                    is_separated, monotonic_contract,
                    join_contract, leakage_free,
-                   ordering_contract,
+                   ordering_contract, rolling_contract,
                    reconciliation_contract,
                    schema_evolution_contract,
                    separation_contract)
@@ -809,4 +810,70 @@ def price_orders(orders: list, prices: list):
             "price_cents": (None if chosen is None
                             else chosen["price_cents"]),
         })
+    return out
+
+
+
+# Daily store sales, in cents. The feature is the sum of the
+# previous three days for the same store, current day
+# excluded, null until three days of history exist. A
+# centered window trains on tomorrow, a window that ignores
+# the store gives a new store the last store's history, and
+# a warm-up filled with zero dresses no history as a full
+# one; the seeded-bug benchmark runs all three.
+SALES_DAYS = (
+    [{"store": "a", "day": day, "amount_cents": amount}
+     for day, amount in enumerate(
+         (1000, 2000, 3000, 4000, 5000))]
+    + [{"store": "b", "day": day, "amount_cents": amount}
+       for day, amount in enumerate(
+           (10000, 20000, 30000, 40000))])
+
+_trailing_sales = rolling_contract(
+    "amount_cents", "prev3_cents", 3, op="sum",
+    group_cols="store", name="add_trailing_sales")
+
+
+def _add_trailing_sales_ensures(rows, result):
+    # Rolling alone judges the output against the values
+    # the output itself carries, so a step that rewrites
+    # the amounts and summarizes the rewrite would pass.
+    # Conservation is the other half: the input rows come
+    # back in order with their fields untouched, beside
+    # the one stated feature column.
+    if not isinstance(result, list) \
+            or len(result) != len(rows):
+        return False
+    if any({key: row[key] for key in rows[0]} != rows[i]
+           for i, row in enumerate(result)):
+        return False
+    return _trailing_sales.ensures(rows, result)
+
+
+@contract(requires=_trailing_sales.requires,
+          ensures=_add_trailing_sales_ensures,
+          name="add_trailing_sales")
+def add_trailing_sales(rows: list):
+    """Add each store's previous three days of sales as a
+    feature, current day excluded and warm-up days null.
+    The same feature computed with a centered window, with
+    the current day folded in, one day too wide, or with
+    history borrowed across stores still looks plausible on
+    every row and scores better offline than it can ever
+    score live. The contract recomputes every window from
+    the stated history and fails naming the row, the window
+    rows, and the expected sum beside the actual one. A
+    correct window is not thereby a correct feature, since
+    the amounts summarized can be wrong and the rows can
+    arrive out of day order, and the contract also requires
+    the input rows back untouched beside the feature,
+    because rolling alone would accept a rewrite of the
+    amounts it summarizes."""
+    history = {}
+    out = []
+    for row in rows:
+        seen = history.setdefault(row["store"], [])
+        out.append({**row, "prev3_cents": (
+            sum(seen[-3:]) if len(seen) >= 3 else None)})
+        seen.append(row["amount_cents"])
     return out

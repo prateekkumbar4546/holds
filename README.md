@@ -89,7 +89,7 @@ It is deliberately honest about limits:
 4. CSV field round trip: quoting then decoding is identity,
    including commas, quotes, and line breaks.
 
-`examples/dataframe_contracts.py` adds eighteen dataframe shaped
+`examples/dataframe_contracts.py` adds nineteen dataframe shaped
 components over plain dict rows: group split (no group on both
 sides), time split (train strictly before the cutoff), feature
 selection (no target, no forbidden columns, nothing dropped), a
@@ -116,11 +116,13 @@ schema migration published only while readers on either
 version can read orders written under the other, and
 orders priced from a price history as of the order day,
 each carrying the latest price effective at or before it
-and at most 30 days old.
+and at most 30 days old, and daily store sales carrying
+the previous three days as a feature, current day excluded
+and warm-up days null.
 
 ## Seeded-bug benchmark
 
-`benchmarks/seeded_bugs.py` runs forty-eight plausible but wrong
+`benchmarks/seeded_bugs.py` runs fifty-one plausible but wrong
 implementations against the same contracts: rounding the wrong
 way, float money math, sorting away the median anchor, dropping a
 chunk boundary, a batch shifted by a unit change, order ids cast
@@ -137,8 +139,10 @@ published twice by a retry or a store never reporting, a
 schema migration adding a required field with no default or
 renaming a required field or narrowing a type, an as-of
 join picking a future price or the earliest price or a
-price past its tolerance, and similar.
-Current result: 48 of 48 caught, each with a concrete
+price past its tolerance, a rolling feature centering its
+window on the current day or borrowing history across
+stores or filling its warm-up with zero, and similar.
+Current result: 51 of 51 caught, each with a concrete
 counterexample. Results in `benchmarks/results.json`.
 
 One honest note from building it: the first quantile contract
@@ -583,6 +587,48 @@ over plain dict rows, no dataframe library needed:
   pass 300 of 300, and a forward join picking the next row
   instead is detected in 242 of 242 cases where its output
   differs from the correct join.
+- Rolling window: an output column is exactly the stated
+  aggregate (sum, count, mean, min, max) over the previous
+  stated number of rows of the same group in row order, so a
+  centered or lookahead window, a window one row too wide or
+  too narrow, and history leaking across a group boundary
+  fail naming the row, the window rows, and the expected
+  output beside the actual one. Point in time checks when a
+  feature was observed and as-of join checks which past row
+  it was copied from; neither recomputes the window a
+  rolling feature claims to summarize, and every wrong
+  window still produces plausible numbers on every row. The
+  current row is included only when `include_current=True`
+  states so, excluded by default. `min_periods` states how
+  many contributing observations a window must hold before
+  the output may be a number, the full window by default;
+  below it the output must be null, so a warm-up row filled
+  with zero or a partial mean fails, and a null past the
+  warm-up fails the other way. `nulls="skip"` states that a
+  null value occupies a window slot without contributing,
+  counting toward neither the aggregate nor `min_periods`,
+  and count counts the non-null values in the window;
+  `nulls="fail"` states that any null value fails with its
+  row named. Rows are judged in the order given and never
+  reordered, so sort by the event time first. Group values
+  compare by repr, so 1, True, 1.0, and "1" are four
+  different groups, a None group is a group like any other,
+  and a NaN group value fails. Arithmetic is exact rational
+  arithmetic; float outputs get a stated relative tolerance
+  (default 1e-9) because a mean like 5/3 has no exact float
+  form, and int outputs must be exact. A bool, string, NaN,
+  or infinity fails under either null policy instead of
+  being skipped, and an empty batch fails as no evidence
+  unless allow_empty states otherwise. A correct window is
+  not thereby a correct feature, since the values
+  summarized can be wrong, the rows can arrive in the wrong
+  order, and history before the first row given is outside
+  what these rows can settle; the report note says so. In
+  the seeded eval behind the tests, 300 seeded random
+  tables computed correctly pass 300 of 300, and a variant
+  folding the current row into the window is detected in
+  246 of 246 cases where its output differs from the
+  correct one.
 
 Each invariant is a predicate (`is_separated`, `schema_holds`,
 `leakage_free`, `unique_keys`, `point_in_time_ok`,
@@ -591,7 +637,7 @@ Each invariant is a predicate (`is_separated`, `schema_holds`,
 `reconciliation_ok`, `freshness_ok`, `domain_ok`,
 `ordering_ok`, `implication_ok`, `interval_ok`,
 `monotonic_ok`, `cadence_ok`,
-`schema_evolution_ok`, `as_of_join_ok`), a contract
+`schema_evolution_ok`, `as_of_join_ok`, `rolling_ok`), a contract
 factory for `check()`
 (`separation_contract`, `schema_contract`, `leakage_contract`,
 `unique_contract`, `point_in_time_contract`, `join_contract`,
@@ -602,7 +648,7 @@ factory for `check()`
 `ordering_contract`, `implication_contract`,
 `interval_contract`, `monotonic_contract`,
 `cadence_contract`, `schema_evolution_contract`,
-`as_of_join_contract`),
+`as_of_join_contract`, `rolling_contract`),
 and a direct checker for data you already have
 (`check_separation`, `check_schema`, `check_leakage`,
 `check_unique`, `check_point_in_time`, `check_join`,
@@ -611,7 +657,8 @@ and a direct checker for data you already have
 `check_freshness`, `check_domain`, `check_ordering`,
 `check_implication`, `check_interval`,
 `check_monotonic`, `check_cadence`,
-`check_schema_evolution`, `check_as_of_join`).
+`check_schema_evolution`, `check_as_of_join`,
+`check_rolling`).
 `drift_stats` gives the
 per-column PSI, bin
 shares, and quantile shifts without a verdict, the way
@@ -619,7 +666,8 @@ shares, and quantile shifts without a verdict, the way
 `reconciliation_stats`, `freshness_stats`, `domain_stats`,
 `ordering_stats`, `implication_stats`,
 `interval_stats`, `monotonic_stats`, `cadence_stats`,
-`schema_evolution_stats`, and `as_of_join_stats` give their
+`schema_evolution_stats`, `as_of_join_stats`, and
+`rolling_stats` give their
 arithmetic.
 Direct checks return verdict TESTED with the row count: exact
 over these rows, silent about tomorrow's.
@@ -901,6 +949,30 @@ the smallest and largest match distances without a verdict,
 so a match distance approaching its tolerance is visible
 before it crosses.
 
+The rolling check, on daily store sales whose previous three
+days feature was computed with a centered window, so day 3
+carries days 2 to 4 instead of days 0 to 2 (real output, with
+`SALES_DAYS` holding the worked example rows and `featured`
+carrying the correct feature):
+
+```console
+>>> check_rolling(centered, "amount_cents", "prev3_cents",
+...               3, group_cols="store").summary()
+"check_rolling: FAILED cases=9 counterexample={'reason': 'rolling output does not recompute from the stated window (a window including the current row, a centered or lookahead window, an off by one window, or history leaking across a group boundary all land here)', 'row': 3, 'group': {'store': \"'a'\"}, 'value_column': 'amount_cents', 'output_column': 'prev3_cents', 'window_rows': [0, 1, 2], 'actual': '9000', 'stated': {'window': 3, 'op': 'sum', 'include_current': False, 'min_periods': 3, 'nulls': 'skip'}, 'observations': 3, 'expected': '6000', 'rows': 9, 'groups': 2, 'computed_rows': 3, 'warmup_rows': 6, 'violations': 1}"
+>>> check_rolling(featured, "amount_cents", "prev3_cents",
+...               3, group_cols="store").summary()
+'check_rolling: TESTED cases=9'
+```
+
+The centered sum is a real three day sum for the right store,
+and the counterexample still names the window rows that
+should have produced it. `rolling_stats` gives the computed,
+warm-up, and unjudged row counts, the mismatch, warm-up
+violation, and missing output counts, and the largest
+absolute difference from the recomputed window, without a
+verdict, so a window drifting off by a little is visible
+before it is off by a lot.
+
 And the transformed-target check, on a feature that is the
 target doubled under a new name (real output):
 
@@ -982,7 +1054,7 @@ If you use this software, please cite it:
 @software{holds2026,
   author = {Kumbar, Prateek Kumar},
   title = {holds: contracts for Python data code},
-  version = {0.19.0},
+  version = {0.20.0},
   year = {2026},
   url = {https://github.com/prateekkumbar4546/holds}
 }

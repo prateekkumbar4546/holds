@@ -1,7 +1,7 @@
 """Seeded-bug benchmark: can contract checking catch plausible but
 wrong implementations?
 
-Forty-eight buggy variants: twelve of the case-study components,
+Fifty-one buggy variants: twelve of the case-study components,
 each the kind of mistake a fast implementation makes (rounding
 the wrong way, sorting away the median anchor, dropping a chunk
 boundary row, and so on), three batch transforms that drift
@@ -27,7 +27,11 @@ a required field, or narrow a type while the new schema still
 looks like the last one, and three as-of joins that pick a
 future price, the earliest price instead of the latest
 eligible one, or a price past its stated tolerance while
-every joined timestamp stays plausible on its own. Each
+every joined timestamp stays plausible on its own, and
+three rolling features that center the window on the
+current day, borrow history across stores, or fill the
+warm-up with zero while every value stays plausible on
+its own. Each
 variant is checked against the same contract as the correct
 version. Detection means a concrete counterexample was found.
 
@@ -49,7 +53,7 @@ from holds import (Contract, check, check_as_of_join,
                    check_foreign_key, check_freshness,
                    check_implication, check_interval,
                    check_monotonic, check_ordering,
-                   check_reconciliation,
+                   check_reconciliation, check_rolling,
                    check_schema_evolution, ints,
                    lists_of_ints,
                    prove_bounded)
@@ -66,7 +70,9 @@ from dataframe_contracts import (CHECKOUT_RULES, CHECKOUTS,
                                  PRICES,
                                  READING_SPEC, READINGS,
                                  REFERENCE_MINUTES,
+                                 SALES_DAYS,
                                  SHIPMENT_CHAIN, SHIPMENTS,
+                                 add_trailing_sales,
                                  load_orders,
                                  publish_events,
                                  publish_minutes,
@@ -95,6 +101,7 @@ METERS_CONTRACT = publish_meters.__contract__
 HEARTBEATS_CONTRACT = publish_heartbeats.__contract__
 ORDER_SCHEMA_CONTRACT = publish_order_schema.__contract__
 PRICE_ORDERS_CONTRACT = price_orders.__contract__
+SALES_CONTRACT = add_trailing_sales.__contract__
 
 
 def cap_rounds_up(equity, bps):
@@ -592,6 +599,57 @@ def as_of_report(transform):
         value_cols="price_cents", tolerance=30)
 
 
+def sales_centered_window(rows):
+    # Yesterday, today, and tomorrow summed, so the feature
+    # trains on a day that has not happened at serving
+    # time. Every value is a real three day sum.
+    by_store = {}
+    for row in rows:
+        by_store.setdefault(row["store"], []).append(row)
+    out = []
+    for row in rows:
+        group = by_store[row["store"]]
+        pos = group.index(row)
+        window = group[max(0, pos - 1):pos + 2]
+        out.append({**row, "prev3_cents": (
+            sum(entry["amount_cents"] for entry in window)
+            if len(window) == 3 else None)})
+    return out
+
+
+def sales_history_ignores_store(rows):
+    # One history for the whole table, so store b warms up
+    # on store a's last days instead of its own.
+    history = []
+    out = []
+    for row in rows:
+        out.append({**row, "prev3_cents": (
+            sum(history[-3:]) if len(history) >= 3
+            else None)})
+        history.append(row["amount_cents"])
+    return out
+
+
+def sales_warmup_filled_zero(rows):
+    # The correct window, with warm-up nulls filled with
+    # zero so no history reads as a full history of no
+    # sales.
+    return [{**row, "prev3_cents": (
+        0 if row["prev3_cents"] is None
+        else row["prev3_cents"])}
+        for row in add_trailing_sales(rows)]
+
+
+def rolling_report(transform):
+    # Rolling faults are checked directly against the rows,
+    # so the counterexample names the row and the expected
+    # window instead of a shrunk input.
+    rows = [dict(row) for row in SALES_DAYS]
+    return check_rolling(
+        transform(rows), "amount_cents", "prev3_cents", 3,
+        op="sum", group_cols="store")
+
+
 VARIANTS = [
     ("cap rounds up", cap_rounds_up, CAP,
      lambda: prove_bounded(cap_rounds_up,
@@ -760,6 +818,15 @@ VARIANTS = [
     ("prices ignore tolerance", prices_ignore_tolerance,
      PRICE_ORDERS_CONTRACT,
      lambda: as_of_report(prices_ignore_tolerance)),
+    ("sales window centered", sales_centered_window,
+     SALES_CONTRACT,
+     lambda: rolling_report(sales_centered_window)),
+    ("sales history ignores store",
+     sales_history_ignores_store, SALES_CONTRACT,
+     lambda: rolling_report(sales_history_ignores_store)),
+    ("sales warm-up filled zero",
+     sales_warmup_filled_zero, SALES_CONTRACT,
+     lambda: rolling_report(sales_warmup_filled_zero)),
 ]
 
 

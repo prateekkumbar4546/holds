@@ -121,6 +121,17 @@ when they slip:
   should be, so a future row, a stale row picked while a
   newer eligible row exists, and a match past its tolerance
   pass both and fail here.
+- rolling window: an output column is exactly the stated
+  aggregate (sum, count, mean, min, max) over the previous
+  stated number of rows of the same group in row order, the
+  current row included only when stated, null through the
+  warm-up until the stated minimum observations exist, with
+  null inputs skipped or failed as stated. A centered or
+  lookahead window trains on the outcome it predicts, an off
+  by one window still looks plausible on every row, and
+  history leaking across a group boundary gives a new group
+  the last group's past; recomputing every window is the
+  check that names the row where they part.
 - deduplication and idempotency: a dedupe keeps exactly the
   stated occurrence of each key, in order, with its payload
   untouched, and no distinct row dropped or invented. A pipeline
@@ -8446,4 +8457,540 @@ def check_as_of_join(left, right, joined, on, left_time,
             report.notes.append(
                 "as_of_join: no left row matched, so match "
                 "choice carries no evidence here")
+    return report
+
+
+# --- rolling window ---------------------------------------------------
+# Point in time checks when a feature was observed, and as-of join
+# checks which past row a feature was copied from. Neither checks
+# a rolling feature against the rows it claims to summarize. A
+# window that includes the current row, or centers on it, trains
+# on the outcome it predicts. A window one row too wide or too
+# narrow still produces plausible numbers on every row. History
+# that leaks across a group boundary gives a new store the last
+# store's past. A warm-up row filled with zero or a partial mean
+# dresses no history as a full one. This family recomputes the
+# stated aggregate over the stated window for every row, in row
+# order within each group, and judges the output column against
+# it, so the window that was actually used has to be the window
+# that was stated.
+
+_ROLLING_NULLS = ("skip", "fail")
+
+
+def _validate_rolling_args(value_col, output_col, window, op,
+                           group_cols, include_current,
+                           min_periods, nulls, rel_tol,
+                           allow_empty):
+    """(group columns, stated min_periods), or ValueError. A
+    statement that contradicts itself (a window of no rows, a
+    min_periods above the window, an output column that would
+    overwrite the value or a group column) raises here instead
+    of failing every batch."""
+    for label, col in (("value_col", value_col),
+                       ("output_col", output_col)):
+        if not isinstance(col, str) or not col:
+            raise ValueError(
+                f"{label} must be a column name, got {col!r}")
+    if value_col == output_col:
+        raise ValueError(
+            f"output_col {output_col!r} is also the value "
+            "column; state the column the rolling result is "
+            "carried under, beside the values it summarizes")
+    if op not in _AGGREGATE_OPS:
+        raise ValueError(
+            f"op must be one of {_AGGREGATE_OPS}, got {op!r}")
+    if isinstance(window, bool) \
+            or not isinstance(window, int) or window < 1:
+        raise ValueError(
+            f"window must be a positive row count, "
+            f"got {window!r}")
+    cols = []
+    if group_cols is not None:
+        if isinstance(group_cols, str):
+            cols = [group_cols]
+        elif isinstance(group_cols, (bytes, dict)) \
+                or not hasattr(group_cols, "__iter__"):
+            raise ValueError(
+                "group_cols must be a column name or a "
+                "non-empty sequence of column names")
+        else:
+            cols = list(group_cols)
+        if not cols or not all(
+                isinstance(col, str) and col for col in cols):
+            raise ValueError(
+                "group_cols must be a column name or a "
+                "non-empty sequence of column names")
+        if len(set(cols)) != len(cols):
+            raise ValueError("group columns must not repeat")
+        for col in (value_col, output_col):
+            if col in cols:
+                raise ValueError(
+                    f"group column {col!r} is also the value "
+                    "or output column")
+    for label, flag in (("include_current", include_current),
+                        ("allow_empty", allow_empty)):
+        if not isinstance(flag, bool):
+            raise ValueError(
+                f"{label} must be True or False, got {flag!r}")
+    if min_periods is None:
+        stated_min = window
+    elif isinstance(min_periods, bool) \
+            or not isinstance(min_periods, int) \
+            or min_periods < 1:
+        raise ValueError(
+            "min_periods must be a positive observation "
+            f"count or None for the full window, "
+            f"got {min_periods!r}")
+    elif min_periods > window:
+        raise ValueError(
+            f"min_periods {min_periods} is above window "
+            f"{window}; no window can hold that many "
+            "observations, so every output would be null")
+    else:
+        stated_min = min_periods
+    if nulls not in _ROLLING_NULLS:
+        raise ValueError(
+            f"nulls must be one of {_ROLLING_NULLS}, "
+            f"got {nulls!r}")
+    if isinstance(rel_tol, bool) \
+            or _as_fraction(rel_tol) is None or rel_tol < 0:
+        raise ValueError("rel_tol must be a finite number >= 0")
+    return cols, stated_min
+
+
+def _rolling_expected(values, op):
+    """Exact Fraction aggregate of the contributing values.
+    Count counts the contributing observations themselves,
+    which under nulls="skip" is the non-null values in the
+    window, as in aggregation."""
+    if op == "count":
+        return Fraction(len(values))
+    if op == "sum":
+        return sum(values, Fraction(0))
+    if op == "mean":
+        return sum(values, Fraction(0)) / len(values)
+    if op == "min":
+        return min(values)
+    return max(values)
+
+
+def _rolling_scan(rows, value_col, output_col, window, op,
+                  cols, include_current, min_periods, nulls,
+                  rel_tol):
+    """(stats, first malformed counterexample). Every row is
+    scanned even after a violation, so counts describe the
+    whole batch, and a malformed row anywhere is reported
+    before any window violation: shape first, then values.
+    A row whose window holds a value that cannot contribute
+    (an invalid value, or a null under nulls="fail") is
+    counted unjudged rather than judged against a window
+    nobody stated."""
+    stats = {
+        "rows": len(rows), "groups": 0,
+        "computed_rows": 0, "warmup_rows": 0,
+        "unjudged_rows": 0, "null_inputs": 0,
+        "mismatches": 0, "warmup_violations": 0,
+        "missing_outputs": 0, "null_violations": 0,
+        "invalid_values": 0,
+        "violations": 0, "first_violation": None,
+        "largest_abs_difference": None,
+    }
+    stated = {"window": window, "op": op,
+              "include_current": include_current,
+              "min_periods": min_periods, "nulls": nulls}
+    violations = []
+    groups = {}
+    malformed = None
+    for i, row in enumerate(rows):
+        if not isinstance(row, dict):
+            if malformed is None:
+                malformed = {"reason": "row is not a dict",
+                             "row": i}
+            continue
+        missing = [col for col in cols + [value_col,
+                                          output_col]
+                   if col not in row]
+        if missing:
+            if malformed is None:
+                malformed = {"reason": "missing column",
+                             "row": i, "column": missing[0]}
+            continue
+        group = {col: repr(row[col]) for col in cols}
+        base = {"row": i, "group": group,
+                "value_column": value_col,
+                "output_column": output_col,
+                "stated": dict(stated)}
+        if any(isinstance(row[col], float)
+               and math.isnan(row[col]) for col in cols):
+            violations.append({
+                "reason": "group value is NaN, which names "
+                          "no group a rolling window can "
+                          "belong to",
+                **base})
+            stats["unjudged_rows"] += 1
+            continue
+        raw = row[value_col]
+        value = None
+        bad = False
+        if raw is None:
+            stats["null_inputs"] += 1
+            if nulls == "fail":
+                stats["null_violations"] += 1
+                violations.append({
+                    "reason": "value is null and the stated "
+                              "null policy is fail (clean or "
+                              "impute first, or state "
+                              "nulls=\"skip\" so nulls occupy "
+                              "a window slot without "
+                              "contributing)",
+                    "column": value_col, "value": repr(raw),
+                    **base})
+                bad = True
+        else:
+            value = _as_fraction(raw)
+            if value is None:
+                stats["invalid_values"] += 1
+                violations.append({
+                    "reason": "value is not a finite number "
+                              "(a bool, string, NaN, or "
+                              "infinity is not skipped the "
+                              "way a stated null is)",
+                    "column": value_col, "value": repr(raw),
+                    **base})
+                bad = True
+        key = tuple(repr(row[col]) for col in cols)
+        groups.setdefault(key, []).append({
+            "row": i, "group": group, "value": value,
+            "bad": bad, "actual": row[output_col],
+        })
+    stats["groups"] = len(groups)
+    for items in groups.values():
+        for pos, item in enumerate(items):
+            end = pos + 1 if include_current else pos
+            window_items = items[max(0, end - window):end]
+            base = {
+                "row": item["row"], "group": item["group"],
+                "value_column": value_col,
+                "output_column": output_col,
+                "window_rows": [entry["row"]
+                                for entry in window_items],
+                "actual": repr(item["actual"]),
+                "stated": dict(stated),
+            }
+            if any(entry["bad"] for entry in window_items):
+                stats["unjudged_rows"] += 1
+                continue
+            values = [entry["value"] for entry in window_items
+                      if entry["value"] is not None]
+            base["observations"] = len(values)
+            if len(values) < min_periods:
+                stats["warmup_rows"] += 1
+                base["expected"] = None
+                if item["actual"] is not None:
+                    stats["warmup_violations"] += 1
+                    violations.append({
+                        "reason": "rolling output is not "
+                                  "null during warm-up "
+                                  "(the window holds fewer "
+                                  "than the stated "
+                                  "min_periods observations, "
+                                  "so a partial window or a "
+                                  "filled zero is dressed as "
+                                  "a full history; state a "
+                                  "smaller min_periods when "
+                                  "a partial window is "
+                                  "legitimate)",
+                        **base})
+                continue
+            stats["computed_rows"] += 1
+            expected = _rolling_expected(values, op)
+            base["expected"] = _expected_repr(expected)
+            if item["actual"] is None:
+                stats["missing_outputs"] += 1
+                violations.append({
+                    "reason": "rolling output is null where "
+                              "the stated window holds "
+                              "enough history to compute "
+                              "(warm-up nulls past the "
+                              "warm-up, or a window stated "
+                              "wider than the one computed)",
+                    **base})
+            elif not _measure_matches(expected, item["actual"],
+                                      rel_tol):
+                stats["mismatches"] += 1
+                actual = _as_fraction(item["actual"])
+                if actual is not None:
+                    difference = abs(actual - expected)
+                    if stats["largest_abs_difference"] is None \
+                            or difference > stats[
+                                "largest_abs_difference"]:
+                        stats["largest_abs_difference"] = \
+                            difference
+                violations.append({
+                    "reason": "rolling output does not "
+                              "recompute from the stated "
+                              "window (a window including "
+                              "the current row, a centered "
+                              "or lookahead window, an off "
+                              "by one window, or history "
+                              "leaking across a group "
+                              "boundary all land here)",
+                    **base})
+    stats["violations"] = len(violations)
+    if violations:
+        stats["first_violation"] = min(
+            enumerate(violations),
+            key=lambda pair: (pair[1]["row"], pair[0]))[1]
+    return stats, malformed
+
+
+def _rolling_summary(stats):
+    return {key: value for key, value in stats.items()
+            if key != "first_violation"} | {
+            "first_violation_row": (
+                None if stats["first_violation"] is None
+                else stats["first_violation"]["row"])}
+
+
+def rolling_stats(rows, value_col, output_col, window,
+                  op="sum", group_cols=None,
+                  include_current=False, min_periods=None,
+                  nulls="skip", rel_tol=1e-9):
+    """Exact rolling arithmetic over rows of dicts, computed
+    without a verdict: the group count, computed, warm-up,
+    and unjudged row counts, null input count, mismatch,
+    warm-up violation, missing output, null violation, and
+    invalid value counts with the first violating row, and
+    the largest absolute difference between an output and
+    its recomputed window as an exact Fraction, so a window
+    drifting off by a little is visible before it is off by
+    a lot. Raises ValueError for a bad rolling statement or
+    malformed rows; use ``rolling_ok`` when malformed rows
+    should be a FAILED verdict instead."""
+    cols, stated_min = _validate_rolling_args(
+        value_col, output_col, window, op, group_cols,
+        include_current, min_periods, nulls, rel_tol, False)
+    rows = list(rows)
+    stats, malformed = _rolling_scan(
+        rows, value_col, output_col, window, op, cols,
+        include_current, stated_min, nulls, rel_tol)
+    if malformed is not None:
+        raise ValueError(
+            f"{malformed['reason']} at row {malformed['row']}")
+    return _rolling_summary(stats)
+
+
+def _rolling_verdict(rows, value_col, output_col, window, op,
+                     cols, include_current, min_periods,
+                     nulls, rel_tol, allow_empty):
+    """(ok, counterexample, summary). Shared by the
+    predicate, the direct checker, and the contract factory
+    so all three mean exactly the same thing by rolling."""
+    rows = list(rows)
+    stats, malformed = _rolling_scan(
+        rows, value_col, output_col, window, op, cols,
+        include_current, min_periods, nulls, rel_tol)
+    if malformed is not None:
+        return False, malformed, None
+    summary = _rolling_summary(stats)
+    evidence = {"rows": len(rows), "groups": stats["groups"],
+                "computed_rows": stats["computed_rows"],
+                "warmup_rows": stats["warmup_rows"],
+                "violations": stats["violations"]}
+    if not rows and not allow_empty:
+        return False, {
+            "reason": "no rows: an empty batch carries no "
+                      "evidence that the rolling output "
+                      "summarizes the stated window (state "
+                      "allow_empty=True when an empty batch "
+                      "is legitimate)",
+            **evidence}, summary
+    if stats["first_violation"] is not None:
+        return False, {**stats["first_violation"],
+                       **evidence}, summary
+    return True, None, summary
+
+
+def rolling_ok(rows, value_col, output_col, window, op="sum",
+               group_cols=None, include_current=False,
+               min_periods=None, nulls="skip", rel_tol=1e-9,
+               allow_empty=False):
+    """Predicate form: (True, None) when every row's
+    ``output_col`` is exactly the stated rolling aggregate
+    of ``value_col``, else (False, counterexample) naming
+    the row, its group, the window rows, and the expected
+    and actual outputs, with the whole batch violation
+    count.
+
+    The window is the previous ``window`` rows of the same
+    group in row order, or the current row and the
+    ``window - 1`` before it when ``include_current=True``
+    states so. The default excludes the current row, so a
+    feature computed with a centered window, a lookahead
+    window, or the current row folded in fails against the
+    stated history, and so does a window one row too wide
+    or too narrow and history leaking across a group
+    boundary. Rows are judged in the order given and never
+    reordered: sort by the event time first, because row
+    order is the statement. ``group_cols`` is a column name
+    or sequence of names naming whose history it is (a
+    store, a customer, a device); with none stated, the
+    whole table is one group. Group values compare by
+    repr, so 1, True, 1.0, and "1" are four different
+    groups, a None group is a group like any other, and a
+    NaN group value fails. ``op`` is one of sum, count,
+    mean, min, max, recomputed in exact rational
+    arithmetic; float outputs may differ by ``rel_tol``
+    relative, because a mean like 5/3 has no exact float
+    form, and int outputs must be exact, as in aggregation.
+
+    ``min_periods`` states how many contributing
+    observations a window must hold before the output may
+    be a number, the full window by default. Below it the
+    output must be null, so a warm-up row filled with zero
+    or a partial mean fails; state a smaller
+    ``min_periods`` when a partial window is legitimate,
+    and a null past the warm-up fails the other way.
+    ``nulls="skip"`` states that a null value occupies a
+    window slot without contributing, so it counts toward
+    neither the aggregate nor ``min_periods``, and count
+    counts the non-null values in the window.
+    ``nulls="fail"`` states that any null value fails with
+    its row named. A bool, string, NaN, or infinity fails
+    under either policy instead of being skipped, and a
+    missing column fails however the values look. An empty
+    batch fails as no evidence unless ``allow_empty=True``
+    states that empty is legitimate here, and a batch
+    where every row is warm-up carries no computed output,
+    which the stats and report name. A correct window is
+    not thereby a correct feature: the values summarized
+    can be wrong, the rows can be in the wrong order
+    before they arrive, and history before the first row
+    given is outside what these rows can settle."""
+    cols, stated_min = _validate_rolling_args(
+        value_col, output_col, window, op, group_cols,
+        include_current, min_periods, nulls, rel_tol,
+        allow_empty)
+    ok, counterexample, _ = _rolling_verdict(
+        rows, value_col, output_col, window, op, cols,
+        include_current, stated_min, nulls, rel_tol,
+        allow_empty)
+    return ok, counterexample
+
+
+def rolling_contract(value_col, output_col, window, op="sum",
+                     group_cols=None, include_current=False,
+                     min_periods=None, nulls="skip",
+                     rel_tol=1e-9, allow_empty=False,
+                     name="rolling"):
+    """Contract for fn(rows, ...) -> rows, where the output
+    carries the stated rolling aggregate of ``value_col``
+    under ``output_col``: a feature step whose trailing
+    window excludes the current row unless stated, warms up
+    null, and never borrows history across a group. The
+    statement is snapshotted when the contract is built, so
+    later mutation cannot rewrite it, and a
+    self-contradicting statement raises ValueError there
+    instead of failing every check later. The input batch
+    must be dict rows carrying the group and value columns;
+    that precondition is what lets check() shrink a
+    counterexample without shrinking it into a malformed
+    batch that fails for the wrong reason. The output is
+    judged against the values the output itself carries,
+    so a step that rewrites the value column and summarizes
+    the rewrite passes here; pair it with a conservation
+    statement about the input when the function is supposed
+    to pass values through, as the worked example does."""
+    cols, stated_min = _validate_rolling_args(
+        value_col, output_col, window, op, group_cols,
+        include_current, min_periods, nulls, rel_tol,
+        allow_empty)
+    # Snapshot the normalized statement, not the raw
+    # arguments, so a generator stated for group columns is
+    # consumed once here and cannot be exhausted before a
+    # later check.
+    snapshot = copy.deepcopy(
+        (value_col, output_col, window, op, cols or None,
+         include_current, stated_min, nulls, rel_tol,
+         allow_empty))
+    required = cols + [value_col]
+
+    def requires(rows, *rest):
+        if not isinstance(rows, list):
+            return False
+        return all(isinstance(row, dict)
+                   and all(col in row for col in required)
+                   for row in rows)
+
+    def ensures(*args):
+        result = args[-1]
+        if not isinstance(result, list):
+            return False
+        (stated_value, stated_output, stated_window,
+         stated_op, stated_groups, stated_current,
+         stated_min_periods, stated_nulls, stated_tol,
+         stated_empty) = snapshot
+        ok, _ = rolling_ok(
+            result, stated_value, stated_output,
+            stated_window, op=stated_op,
+            group_cols=stated_groups,
+            include_current=stated_current,
+            min_periods=stated_min_periods,
+            nulls=stated_nulls, rel_tol=stated_tol,
+            allow_empty=stated_empty)
+        return ok
+
+    return Contract(requires=requires, ensures=ensures,
+                    name=name)
+
+
+def check_rolling(rows, value_col, output_col, window,
+                  op="sum", group_cols=None,
+                  include_current=False, min_periods=None,
+                  nulls="skip", rel_tol=1e-9,
+                  allow_empty=False) -> Report:
+    """Exact rolling check over rows you already have. The
+    notes carry the group, computed, warm-up, and unjudged
+    row counts, the null input, mismatch, warm-up
+    violation, and missing output counts, and name a batch
+    with no computed row as carrying no evidence about the
+    window. Verdict TESTED is exact over these rows and
+    silent about the next batch, same as the other direct
+    checkers."""
+    cols, stated_min = _validate_rolling_args(
+        value_col, output_col, window, op, group_cols,
+        include_current, min_periods, nulls, rel_tol,
+        allow_empty)
+    rows = list(rows)
+    ok, counterexample, summary = _rolling_verdict(
+        rows, value_col, output_col, window, op, cols,
+        include_current, stated_min, nulls, rel_tol,
+        allow_empty)
+    report = _direct_report(
+        "check_rolling", ok, counterexample, len(rows),
+        "exact over the rows given; a correct window is not "
+        "thereby a correct feature (the values summarized "
+        "can be wrong, the rows can arrive in the wrong "
+        "order, and history before the first row given is "
+        "outside what these rows can settle), and future "
+        "rows are not covered")
+    if summary is not None:
+        report.notes.append(
+            f"rolling: rows={summary['rows']} "
+            f"groups={summary['groups']} "
+            f"computed_rows={summary['computed_rows']} "
+            f"warmup_rows={summary['warmup_rows']} "
+            f"unjudged_rows={summary['unjudged_rows']} "
+            f"null_inputs={summary['null_inputs']} "
+            f"mismatches={summary['mismatches']} "
+            f"warmup_violations="
+            f"{summary['warmup_violations']} "
+            f"missing_outputs={summary['missing_outputs']} "
+            f"violations={summary['violations']}")
+        if summary["computed_rows"] == 0 and rows:
+            report.notes.append(
+                "rolling: no row holds enough history to "
+                "compute, so the window carries no "
+                "evidence here")
     return report
