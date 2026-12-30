@@ -1,5 +1,65 @@
 # Changelog
 
+## 0.22.0
+
+- Categorical drift contracts in `holds.frames`:
+  `category_drift_ok`, `category_drift_contract`, and
+  `check_category_drift` compare the category shares of a
+  current batch against a reference batch, column by
+  column. Numeric drift judges numbers against a reference
+  and domain contracts judge values against a stated
+  allowed list; neither compares the shares of two
+  batches, so an upstream rename inventing a label no
+  encoder was fitted on, a filter retiring a segment whose
+  reports then read zero instead of missing, and a mix
+  that walked with no label new or missing passed both and
+  fail here, naming the column and the evidence. The
+  bounds are the unseen share of the current batch (zero
+  by default, so one renamed label fails, with the unseen
+  categories, their shares, and the row each first arrived
+  on), the vanished share of the reference batch when a
+  bound is stated (opt-in, because a rare category
+  missing from a small batch can be ordinary sampling),
+  and total variation distance between the two mixes, the
+  share of the batch that would have to change category
+  to restore the reference mix. A value exactly at a bound
+  passes, compared in exact rational arithmetic, and
+  batches below `min_rows` fail as insufficient evidence
+  instead of passing quietly. Category values compare by
+  repr, so 1, True, 1.0, and "1" are four different
+  categories and an upstream cast is a rename; None is a
+  category like any other, so a null surge is mix shift
+  rather than skipped rows, and NaN, infinity, or a
+  container value fails with the side, row, and column
+  named. A bound outside 0 to 1 raises ValueError instead
+  of stating nothing. `category_drift_stats` reports the
+  per-category counts and shares on both sides, the
+  unseen and vanished categories, both fractions, total
+  variation, and the category whose share moved most,
+  without a verdict. The bounds are the contract, not a
+  significance test, and the check is univariate per
+  column, so combinations changing while each column
+  keeps its mix, and whether the reference was the right
+  reference, are outside what these rows can settle; the
+  report note says so. `category_drift_contract`
+  snapshots the reference when the contract is built, so
+  later mutation cannot rewrite it.
+- Worked example: a payment mix published only while its
+  categories stay within stated bounds of a reference
+  batch, in `examples/dataframe_contracts.py`.
+- Seeded-bug benchmark: three categorical drift faults
+  added (method renamed upstream, method dropped, mix
+  walked toward one method), 57 of 57 caught. Seeded
+  random eval in the tests: 300 seeded reference batches
+  with the same category counts shuffled pass 300 of 300,
+  a renamed label is detected in 300 of 300 cases, and a
+  mix shift moving half of every other label into the
+  first is detected in 300 of 300 cases where its output
+  differs from the clean batch, against a stated total
+  variation bound of 0.1 in that eval.
+- Tests: 525 total (18 new categorical drift tests), 4
+  SMT tests skip when z3-solver is absent.
+
 ## 0.21.0
 
 - Lag feature contracts in `holds.frames`: `lag_ok`,

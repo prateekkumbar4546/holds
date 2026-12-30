@@ -56,7 +56,13 @@ column is exactly the value from the stated number of rows
 earlier in the same group, warm-up rows null, so a forgotten
 shift copying the current row, a shift the wrong way copying
 a future row, and history leaking across a group boundary
-fail naming the source row).
+fail naming the source row), and categorical drift (a
+category column stays within stated bounds of a reference
+batch: unseen categories as a share of the current batch,
+vanished categories as a share of the reference when stated,
+and total variation distance between the two mixes, so an
+upstream rename, a retired segment, and a mix that walked
+with no label new or missing fail naming the column).
 
 Standard library only. Runs on a laptop.
 """
@@ -138,6 +144,10 @@ from .frames import (
     lag_ok,
     lag_stats,
     check_lag,
+    category_drift_contract,
+    category_drift_ok,
+    category_drift_stats,
+    check_category_drift,
     schema_evolution_contract,
     schema_evolution_ok,
     schema_evolution_stats,
@@ -161,7 +171,7 @@ from .frames import (
     separation_contract,
 )
 
-__version__ = "0.21.0"
+__version__ = "0.22.0"
 __all__ = [
     "Contract",
     "ContractViolation",
@@ -256,6 +266,10 @@ __all__ = [
     "lag_ok",
     "lag_contract",
     "check_lag",
+    "category_drift_contract",
+    "category_drift_ok",
+    "category_drift_stats",
+    "check_category_drift",
     "join_cardinality",
     "join_contract",
     "check_join",

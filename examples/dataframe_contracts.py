@@ -5,8 +5,10 @@ ordering, cross-field implication, intervals, monotonic
 sequences, and cadence over plain dict rows, schema
 evolution between two stated schema versions, as-of
 joins matched to the latest eligible row, and rolling
-windows over the stated previous rows of each group,
-checked with holds.frames.
+windows over the stated previous rows of each group, and a
+payment mix published only while its categories stay within
+stated bounds of a reference batch, checked with
+holds.frames.
 
 The split functions are ordinary code. The contract next to each
 one is the part a reviewer reads: no id, group, or time leakage
@@ -15,7 +17,7 @@ across the split, and no target among the features.
 import zlib
 
 from holds import (aggregation_contract, as_of_join_contract,
-                   cadence_contract,
+                   cadence_contract, category_drift_contract,
                    contract, dedupe_contract, domain_contract,
                    drift_contract,
                    foreign_key_contract, freshness_contract,
@@ -926,3 +928,37 @@ def add_prev_day_sales(rows: list):
             seen[-1] if seen else None)})
         seen.append(row["amount_cents"])
     return out
+
+
+# A reference batch of payment methods, stated once: half
+# card, then cash, then wallet. The category drift contract
+# snapshots it, so the bounds below are against these rows
+# even if this list is reused later. Numeric drift cannot
+# judge this column and a domain list cannot compare two
+# batches, so a rename, a retired method, and a mix that
+# walked would pass both.
+REFERENCE_PAYMENTS = [{"pay": method} for method in (
+    ["card"] * 50 + ["cash"] * 30 + ["wallet"] * 20)]
+
+_payments = category_drift_contract(
+    REFERENCE_PAYMENTS, "pay", max_unseen_fraction=0.0,
+    max_vanished_fraction=0.05, max_total_variation=0.25,
+    name="publish_payments")
+
+
+@contract(requires=_payments.requires,
+          ensures=_payments.ensures,
+          name="publish_payments")
+def publish_payments(rows: list):
+    """Publish the payment method column of a scored batch.
+    The schema can stay perfect while the labels move: an
+    upstream rename invents a method no encoder was fitted
+    on, a filter retires wallet and its segment reports
+    read zero instead of missing, or the mix walks toward
+    card with no label new or missing. The contract states
+    how far this batch may sit from the reference batch,
+    in unseen share, vanished share, and total variation
+    distance, and fails with the column and the evidence
+    when it moves further. The bounds are the contract,
+    not a significance test."""
+    return [{"pay": row["pay"]} for row in rows]

@@ -89,7 +89,7 @@ It is deliberately honest about limits:
 4. CSV field round trip: quoting then decoding is identity,
    including commas, quotes, and line breaks.
 
-`examples/dataframe_contracts.py` adds nineteen dataframe shaped
+`examples/dataframe_contracts.py` adds twenty dataframe shaped
 components over plain dict rows: group split (no group on both
 sides), time split (train strictly before the cutoff), feature
 selection (no target, no forbidden columns, nothing dropped), a
@@ -119,11 +119,13 @@ each carrying the latest price effective at or before it
 and at most 30 days old, daily store sales carrying
 the previous three days as a feature, current day excluded
 and warm-up days null, and daily store sales carrying the
-previous day as a feature, first day per store null.
+previous day as a feature, first day per store null, and a
+payment mix published only while its categories stay within
+stated bounds of a reference batch.
 
 ## Seeded-bug benchmark
 
-`benchmarks/seeded_bugs.py` runs fifty-four plausible but wrong
+`benchmarks/seeded_bugs.py` runs fifty-seven plausible but wrong
 implementations against the same contracts: rounding the wrong
 way, float money math, sorting away the median anchor, dropping a
 chunk boundary, a batch shifted by a unit change, order ids cast
@@ -144,8 +146,10 @@ price past its tolerance, a rolling feature centering its
 window on the current day or borrowing history across
 stores or filling its warm-up with zero, a lag feature
 forgetting its shift or borrowing yesterday across stores
-or filling its warm-up with zero, and similar.
-Current result: 54 of 54 caught, each with a concrete
+or filling its warm-up with zero, a payment batch renaming
+a method upstream or dropping a method entirely or letting
+the mix walk toward one method, and similar.
+Current result: 57 of 57 caught, each with a concrete
 counterexample. Results in `benchmarks/results.json`.
 
 One honest note from building it: the first quantile contract
@@ -659,6 +663,38 @@ over plain dict rows, no dataframe library needed:
   correctly pass 300 of 300, and a forgotten shift is
   detected in 290 of 290 cases where its output differs
   from the correct one.
+- Categorical drift: a category column in a current batch
+  stays within stated bounds of a reference batch, so an
+  upstream rename inventing a label, a filter retiring a
+  segment, and a mix that walked with no label new or
+  missing fail naming the column and the evidence. Numeric
+  drift judges numbers against a reference and domain
+  contracts judge values against a stated allowed list;
+  neither compares the category shares of two batches. The
+  bounds are the unseen share of the current batch (zero by
+  default, so one renamed label fails), the vanished share
+  of the reference when stated (opt-in, because a rare
+  category missing from a small batch can be ordinary
+  sampling), and total variation distance between the two
+  mixes, the share of the batch that would have to change
+  category to restore the reference mix. A value exactly at
+  a bound passes, compared in exact rational arithmetic,
+  and batches below `min_rows` fail as insufficient
+  evidence. Category values compare by repr, so 1, True,
+  1.0, and "1" are four different categories and an
+  upstream cast is a rename; None is a category like any
+  other, so a null surge is mix shift, and NaN or a
+  container fails. The bounds are the contract, not a
+  significance test, and the check is univariate per
+  column, so combinations changing while each column keeps
+  its mix are outside what it can settle; the report note
+  says so. In the seeded eval behind the tests, 300 seeded
+  reference batches with the same category counts shuffled
+  pass 300 of 300, a renamed label is detected in 300 of
+  300 cases, and a mix shift moving half of every other
+  label into the first is detected in 300 of 300 cases
+  where its output differs from the clean batch, against a
+  stated total variation bound of 0.1 in that eval.
 
 Each invariant is a predicate (`is_separated`, `schema_holds`,
 `leakage_free`, `unique_keys`, `point_in_time_ok`,
@@ -668,7 +704,7 @@ Each invariant is a predicate (`is_separated`, `schema_holds`,
 `ordering_ok`, `implication_ok`, `interval_ok`,
 `monotonic_ok`, `cadence_ok`,
 `schema_evolution_ok`, `as_of_join_ok`, `rolling_ok`,
-`lag_ok`), a contract
+`lag_ok`, `category_drift_ok`), a contract
 factory for `check()`
 (`separation_contract`, `schema_contract`, `leakage_contract`,
 `unique_contract`, `point_in_time_contract`, `join_contract`,
@@ -679,7 +715,8 @@ factory for `check()`
 `ordering_contract`, `implication_contract`,
 `interval_contract`, `monotonic_contract`,
 `cadence_contract`, `schema_evolution_contract`,
-`as_of_join_contract`, `rolling_contract`, `lag_contract`),
+`as_of_join_contract`, `rolling_contract`, `lag_contract`,
+`category_drift_contract`),
 and a direct checker for data you already have
 (`check_separation`, `check_schema`, `check_leakage`,
 `check_unique`, `check_point_in_time`, `check_join`,
@@ -689,7 +726,7 @@ and a direct checker for data you already have
 `check_implication`, `check_interval`,
 `check_monotonic`, `check_cadence`,
 `check_schema_evolution`, `check_as_of_join`,
-`check_rolling`, `check_lag`).
+`check_rolling`, `check_lag`, `check_category_drift`).
 `drift_stats` gives the
 per-column PSI, bin
 shares, and quantile shifts without a verdict, the way
@@ -698,7 +735,8 @@ shares, and quantile shifts without a verdict, the way
 `ordering_stats`, `implication_stats`,
 `interval_stats`, `monotonic_stats`, `cadence_stats`,
 `schema_evolution_stats`, `as_of_join_stats`,
-`rolling_stats`, and `lag_stats` give their
+`rolling_stats`, `lag_stats`, and `category_drift_stats`
+give their
 arithmetic.
 Direct checks return verdict TESTED with the row count: exact
 over these rows, silent about tomorrow's.
@@ -1025,6 +1063,31 @@ gives the computed, warm-up, and unjudged row counts, the
 null source, mismatch, warm-up violation, and missing
 output counts, without a verdict.
 
+The categorical drift check, on a payment batch whose
+wallet method was renamed upstream (real output, with
+`published` carrying the reference mix):
+
+```console
+>>> check_category_drift(REFERENCE_PAYMENTS, renamed, "pay",
+...                      max_unseen_fraction=0.0,
+...                      max_vanished_fraction=0.05,
+...                      max_total_variation=0.25).summary()
+"check_category_drift: FAILED cases=200 counterexample={'reason': 'categorical drift: unseen categories above the stated maximum share of the current batch (an upstream rename or a new code no encoder was fitted on lands here)', 'column': 'pay', 'reference_rows': 100, 'current_rows': 100, 'reference_categories': 3, 'current_categories': 3, 'unseen_fraction': '0.2', 'vanished_fraction': '0.2', 'total_variation': '0.2', 'max_unseen_fraction': '0.0', 'unseen_categories': [{'category': "'WALLET'", 'current_count': 20, 'current_share': 0.2, 'first_row': 80}], 'unseen_category_count': 1}"
+>>> check_category_drift(REFERENCE_PAYMENTS, published, "pay",
+...                      max_unseen_fraction=0.0,
+...                      max_vanished_fraction=0.05,
+...                      max_total_variation=0.25).summary()
+'check_category_drift: TESTED cases=200'
+```
+
+Every renamed value is a plausible string and the schema
+passes, and the counterexample still names the unseen
+label, its share, and the row it first arrived on.
+`category_drift_stats` gives the per-category counts and
+shares on both sides, the unseen and vanished categories,
+and the category whose share moved most, without a
+verdict.
+
 And the transformed-target check, on a feature that is the
 target doubled under a new name (real output):
 
@@ -1106,7 +1169,7 @@ If you use this software, please cite it:
 @software{holds2026,
   author = {Kumbar, Prateek Kumar},
   title = {holds: contracts for Python data code},
-  version = {0.21.0},
+  version = {0.22.0},
   year = {2026},
   url = {https://github.com/prateekkumbar4546/holds}
 }

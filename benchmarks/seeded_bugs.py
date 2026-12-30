@@ -1,7 +1,7 @@
 """Seeded-bug benchmark: can contract checking catch plausible but
 wrong implementations?
 
-Fifty-four buggy variants: twelve of the case-study components,
+Fifty-seven buggy variants: twelve of the case-study components,
 each the kind of mistake a fast implementation makes (rounding
 the wrong way, sorting away the median anchor, dropping a chunk
 boundary row, and so on), three batch transforms that drift
@@ -33,7 +33,10 @@ current day, borrow history across stores, or fill the
 warm-up with zero while every value stays plausible on
 its own, and three lag features that forget the shift and
 copy the current day, borrow yesterday across stores, or
-fill the warm-up with zero. Each
+fill the warm-up with zero, and three payment batches that
+rename a method upstream, drop a method entirely, or let
+the mix walk toward one method while every label stays
+plausible on its own. Each
 variant is checked against the same contract as the correct
 version. Detection means a concrete counterexample was found.
 
@@ -49,7 +52,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..",
                                 "examples"))
 
 from holds import (Contract, check, check_as_of_join,
-                   check_cadence,
+                   check_cadence, check_category_drift,
                    check_domain,
                    check_drift,
                    check_foreign_key, check_freshness,
@@ -71,6 +74,7 @@ from dataframe_contracts import (CHECKOUT_RULES, CHECKOUTS,
                                  PRICE_HISTORY,
                                  PRICE_ORDERS,
                                  PRICES,
+                                 REFERENCE_PAYMENTS,
                                  READING_SPEC, READINGS,
                                  REFERENCE_MINUTES,
                                  SALES_DAYS,
@@ -81,6 +85,7 @@ from dataframe_contracts import (CHECKOUT_RULES, CHECKOUTS,
                                  publish_events,
                                  publish_minutes,
                                  publish_orders,
+                                 publish_payments,
                                  publish_prices,
                                  publish_checkouts,
                                  publish_heartbeats,
@@ -107,6 +112,7 @@ ORDER_SCHEMA_CONTRACT = publish_order_schema.__contract__
 PRICE_ORDERS_CONTRACT = price_orders.__contract__
 SALES_CONTRACT = add_trailing_sales.__contract__
 PREV_DAY_CONTRACT = add_prev_day_sales.__contract__
+PAYMENTS_CONTRACT = publish_payments.__contract__
 
 
 def cap_rounds_up(equity, bps):
@@ -673,6 +679,46 @@ def sales_lag_warmup_filled_zero(rows):
         for row in add_prev_day_sales(rows)]
 
 
+def payments_method_renamed(rows):
+    # Wallet renamed upstream. Every value is a plausible
+    # string and the schema passes; no encoder fitted on
+    # the reference batch has a column for it.
+    return [{"pay": "WALLET" if row["pay"] == "wallet"
+             else row["pay"]} for row in rows]
+
+
+def payments_method_dropped(rows):
+    # A filter drops wallet entirely. The survivors keep
+    # plausible shares and its segment reports read zero
+    # instead of missing.
+    return [dict(row) for row in rows
+            if row["pay"] != "wallet"]
+
+
+def payments_mix_walked(rows):
+    # No label new, none missing: all but the first cash
+    # and wallet rows are relabelled card, so the mix
+    # walks while every label stays familiar.
+    seen = set()
+    out = []
+    for row in rows:
+        if row["pay"] != "card" and row["pay"] in seen:
+            out.append({"pay": "card"})
+        else:
+            seen.add(row["pay"])
+            out.append(dict(row))
+    return out
+
+
+def payments_report(transform):
+    rows = [dict(row) for row in REFERENCE_PAYMENTS]
+    return check_category_drift(
+        REFERENCE_PAYMENTS, transform(rows), "pay",
+        max_unseen_fraction=0.0,
+        max_vanished_fraction=0.05,
+        max_total_variation=0.25)
+
+
 def lag_report(transform):
     rows = [dict(row) for row in SALES_DAYS]
     return check_lag(
@@ -876,6 +922,15 @@ VARIANTS = [
     ("sales lag warm-up filled zero",
      sales_lag_warmup_filled_zero, PREV_DAY_CONTRACT,
      lambda: lag_report(sales_lag_warmup_filled_zero)),
+    ("payments method renamed",
+     payments_method_renamed, PAYMENTS_CONTRACT,
+     lambda: payments_report(payments_method_renamed)),
+    ("payments method dropped",
+     payments_method_dropped, PAYMENTS_CONTRACT,
+     lambda: payments_report(payments_method_dropped)),
+    ("payments mix walked",
+     payments_mix_walked, PAYMENTS_CONTRACT,
+     lambda: payments_report(payments_mix_walked)),
 ]
 
 

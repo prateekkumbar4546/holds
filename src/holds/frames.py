@@ -132,6 +132,16 @@ when they slip:
   history leaking across a group boundary gives a new group
   the last group's past; recomputing every window is the
   check that names the row where they part.
+- categorical drift: a category column in a current batch
+  stays within stated bounds of a reference batch, unseen
+  categories as a share of the current batch, vanished
+  categories as a share of the reference when stated, and
+  total variation distance between the two mixes. A rename
+  invents a label no encoder was fitted on, a filter retires
+  a segment whose reports then read zero instead of missing,
+  and a mix can walk with no label new or missing; domain
+  contracts judge a stated allowed list and numeric drift
+  judges numbers, so neither sees any of the three.
 - deduplication and idempotency: a dedupe keeps exactly the
   stated occurrence of each key, in order, with its payload
   untouched, and no distinct row dropped or invented. A pipeline
@@ -9394,4 +9404,482 @@ def check_lag(rows, value_col, output_col, periods=1,
                 "lag: no row holds enough history to "
                 "compute, so the lag carries no evidence "
                 "here")
+    return report
+
+
+# --- categorical drift ------------------------------------------------
+# Numeric drift has bins and quantiles. A category column has
+# neither, and it breaks in its own three ways. An upstream
+# rename ("card" becomes "CARD") invents a category no encoder
+# was fitted on, and a one-hot step quietly maps it to all
+# zeros. A filter or a retired code makes a category vanish,
+# and every segment report for it reads zero instead of
+# missing. Or the mix itself walks: no new label, no missing
+# label, but half the batch is suddenly one category. Domain
+# contracts judge values against a stated allowed list and
+# numeric drift judges numbers against a reference batch;
+# neither compares the category shares of two batches, so all
+# three pass both and fail here.
+#
+# The measures are exact fractions over the two batches given.
+# The unseen fraction is the share of current rows carrying a
+# category the reference never carried. The vanished fraction
+# is the share of reference rows carrying a category the
+# current batch no longer carries, checked only when a bound
+# is stated, because a rare category missing from a small
+# batch can be ordinary sampling. Total variation distance is
+# half the sum of absolute share changes over every category
+# on either side: the share of the batch that would have to
+# change category to restore the reference mix. It catches a
+# mix shift that invents and retires nothing. The bounds are
+# the contract, stated by whoever writes it; no significance
+# test is computed or implied, and a batch below min_rows
+# fails as insufficient evidence rather than passing quietly.
+#
+# Category values compare by repr, as group values do
+# elsewhere in this module, so 1, True, 1.0, and "1" are four
+# different categories and an upstream cast is a rename this
+# check can see. None is a category like any other, so a null
+# surge is mix shift, not skipped rows. NaN names no category
+# and fails, as do containers: a list or dict in a category
+# column is a shape bug, not a label. The check is univariate
+# per stated column; two columns can keep their own mixes
+# while their combinations change, and this check will not
+# see it. Whether the reference batch itself was the right
+# reference is a claim no row check can settle.
+
+def _validate_category_drift_args(columns, max_unseen_fraction,
+                                  max_vanished_fraction,
+                                  max_total_variation,
+                                  min_rows):
+    if isinstance(columns, str):
+        cols = [columns]
+    else:
+        if isinstance(columns, (bytes, dict)) \
+                or not hasattr(columns, "__iter__"):
+            raise ValueError(
+                "columns must be a column name or a "
+                "non-empty sequence of column names")
+        cols = list(columns)
+    if not cols or not all(isinstance(c, str) and c
+                           for c in cols):
+        raise ValueError("columns must be a column name or a "
+                         "non-empty sequence of column names")
+    if len(set(cols)) != len(cols):
+        raise ValueError("columns must not repeat a column")
+    for name, bound in (
+            ("max_unseen_fraction", max_unseen_fraction),
+            ("max_vanished_fraction", max_vanished_fraction),
+            ("max_total_variation", max_total_variation)):
+        if bound is None and name == "max_vanished_fraction":
+            continue
+        exact = _as_fraction(bound)
+        if exact is None or not 0 <= exact <= 1:
+            raise ValueError(
+                f"{name} must be a finite number between "
+                f"0 and 1, got {bound!r}; it is a share of "
+                "a batch, so a bound outside that range "
+                "states nothing")
+    if isinstance(min_rows, bool) \
+            or not isinstance(min_rows, int) or min_rows < 1:
+        raise ValueError("min_rows must be an int >= 1")
+    return cols
+
+
+def _category_problem(value):
+    """Why a value names no category, or None. Scalars only:
+    a string, int, bool, finite float, or None. Containers
+    are shape bugs, and NaN and infinity name no label a
+    later batch can repeat."""
+    if value is None or isinstance(value, (str, bool, int)):
+        return None
+    if isinstance(value, float):
+        if math.isfinite(value):
+            return None
+        return "category value is NaN or infinite, which " \
+               "names no category a later batch can repeat"
+    return "category value is not a scalar label (string, " \
+           "int, bool, finite float, or null)"
+
+
+def _category_counts(rows, cols, side):
+    """(counts, counterexample): counts maps each column to
+    {repr: {"count": n, "first_row": i}} in first-seen
+    order, so an unseen category names the row it first
+    arrived on."""
+    counts = {col: {} for col in cols}
+    for i, row in enumerate(rows):
+        if not isinstance(row, dict):
+            return None, {"reason": f"{side} row is not a dict",
+                          "row": i}
+        for col in cols:
+            if col not in row:
+                return None, {
+                    "reason": f"{side} row missing column",
+                    "row": i, "column": col}
+            problem = _category_problem(row[col])
+            if problem is not None:
+                return None, {
+                    "reason": f"{side} {problem}",
+                    "row": i, "column": col,
+                    "value": repr(row[col])}
+            key = repr(row[col])
+            entry = counts[col].setdefault(
+                key, {"count": 0, "first_row": i})
+            entry["count"] += 1
+    return counts, None
+
+
+def _column_category_drift(reference_counts, current_counts,
+                           reference_rows, current_rows):
+    """Exact shares and distances for one column. Fractions
+    stay exact until the stats dict turns them into floats;
+    the verdict compares the fractions, so a share exactly
+    at a stated bound passes on arithmetic, not on float
+    rounding."""
+    keys = list(reference_counts) + [
+        key for key in current_counts
+        if key not in reference_counts]
+    per_category = {}
+    unseen = []
+    vanished = []
+    unseen_rows = 0
+    vanished_rows = 0
+    variation = Fraction(0)
+    worst_key = None
+    worst_shift = Fraction(-1)
+    for key in keys:
+        ref_entry = reference_counts.get(key)
+        cur_entry = current_counts.get(key)
+        ref_count = 0 if ref_entry is None \
+            else ref_entry["count"]
+        cur_count = 0 if cur_entry is None \
+            else cur_entry["count"]
+        ref_share = Fraction(ref_count, reference_rows)
+        cur_share = Fraction(cur_count, current_rows)
+        shift = abs(cur_share - ref_share)
+        variation += shift
+        if shift > worst_shift:
+            worst_shift = shift
+            worst_key = key
+        per_category[key] = {
+            "reference_count": ref_count,
+            "current_count": cur_count,
+            "reference_share": float(ref_share),
+            "current_share": float(cur_share),
+            "share_shift": float(cur_share - ref_share),
+        }
+        if ref_entry is None:
+            unseen_rows += cur_count
+            unseen.append({
+                "category": key,
+                "current_count": cur_count,
+                "current_share": float(cur_share),
+                "first_row": cur_entry["first_row"],
+            })
+        if cur_entry is None:
+            vanished_rows += ref_count
+            vanished.append({
+                "category": key,
+                "reference_count": ref_count,
+                "reference_share": float(ref_share),
+                "first_row": ref_entry["first_row"],
+            })
+    # Largest first, so a capped counterexample still names
+    # the categories carrying the most rows.
+    unseen.sort(key=lambda e: (-e["current_count"],
+                               e["first_row"]))
+    vanished.sort(key=lambda e: (-e["reference_count"],
+                                 e["first_row"]))
+    return {
+        "reference_categories": len(reference_counts),
+        "current_categories": len(current_counts),
+        "unseen_categories": unseen,
+        "vanished_categories": vanished,
+        "unseen_fraction": float(
+            Fraction(unseen_rows, current_rows)),
+        "vanished_fraction": float(
+            Fraction(vanished_rows, reference_rows)),
+        "total_variation": float(variation / 2),
+        "max_share_shift_category": worst_key,
+        "max_share_shift": float(worst_shift),
+        "per_category": per_category,
+        "_unseen_exact": Fraction(unseen_rows, current_rows),
+        "_vanished_exact": Fraction(vanished_rows,
+                                    reference_rows),
+        "_variation_exact": variation / 2,
+    }
+
+
+def category_drift_stats(reference, current, columns):
+    """Exact categorical drift arithmetic over two batches
+    of dict rows, computed without a verdict: per stated
+    column, the category counts and shares on both sides,
+    the unseen categories with the current row each first
+    arrived on, the vanished categories, the unseen and
+    vanished fractions, total variation distance between
+    the two mixes, and the category whose share moved
+    most. Raises ValueError for bad arguments or malformed
+    rows; use ``category_drift_ok`` when malformed rows
+    should be a FAILED verdict instead of an exception."""
+    cols = _validate_category_drift_args(columns, 0.0, None,
+                                         0.0, 1)
+    reference, current = list(reference), list(current)
+    if not reference or not current:
+        raise ValueError("reference and current must both "
+                         "be non-empty")
+    extracted = {}
+    for rows, side in ((reference, "reference"),
+                       (current, "current")):
+        counts, bad = _category_counts(rows, cols, side)
+        if bad:
+            raise ValueError(
+                f"{bad['reason']} at row {bad['row']}")
+        extracted[side] = counts
+    stats = {}
+    for col in cols:
+        column = _column_category_drift(
+            extracted["reference"][col],
+            extracted["current"][col],
+            len(reference), len(current))
+        for exact in ("_unseen_exact", "_vanished_exact",
+                      "_variation_exact"):
+            del column[exact]
+        stats[col] = column
+    return {
+        "columns": cols,
+        "reference_rows": len(reference),
+        "current_rows": len(current),
+        "per_column": stats,
+    }
+
+
+def _category_drift_verdict(reference, current, columns,
+                            max_unseen_fraction,
+                            max_vanished_fraction,
+                            max_total_variation, min_rows):
+    """(ok, counterexample, stats). Shared by the predicate,
+    the direct checker, and the contract factory so all
+    three mean exactly the same thing by categorical drift
+    within bounds."""
+    cols = _validate_category_drift_args(
+        columns, max_unseen_fraction, max_vanished_fraction,
+        max_total_variation, min_rows)
+    reference, current = list(reference), list(current)
+    extracted = {}
+    for rows, side in ((reference, "reference"),
+                       (current, "current")):
+        counts, bad = _category_counts(rows, cols, side)
+        if bad:
+            return False, bad, None
+        extracted[side] = counts
+    if len(reference) < min_rows or len(current) < min_rows:
+        return False, {
+            "reason": "insufficient rows to measure "
+                      "categorical drift (below min_rows); "
+                      "a small batch passing would be "
+                      "noise, not evidence",
+            "reference_rows": len(reference),
+            "current_rows": len(current),
+            "min_rows": min_rows}, None
+    stats = category_drift_stats(reference, current, cols)
+    for col in cols:
+        column = _column_category_drift(
+            extracted["reference"][col],
+            extracted["current"][col],
+            len(reference), len(current))
+        evidence = {
+            "column": col,
+            "reference_rows": len(reference),
+            "current_rows": len(current),
+            "reference_categories":
+                column["reference_categories"],
+            "current_categories":
+                column["current_categories"],
+            "unseen_fraction": repr(
+                column["unseen_fraction"]),
+            "vanished_fraction": repr(
+                column["vanished_fraction"]),
+            "total_variation": repr(
+                column["total_variation"]),
+        }
+        if column["_unseen_exact"] > _as_fraction(
+                max_unseen_fraction):
+            return False, {
+                "reason": "categorical drift: unseen "
+                          "categories above the stated "
+                          "maximum share of the current "
+                          "batch (an upstream rename or a "
+                          "new code no encoder was fitted "
+                          "on lands here)",
+                **evidence,
+                "max_unseen_fraction": repr(
+                    max_unseen_fraction),
+                "unseen_categories":
+                    column["unseen_categories"][:10],
+                "unseen_category_count": len(
+                    column["unseen_categories"]),
+            }, stats
+        if max_vanished_fraction is not None \
+                and column["_vanished_exact"] \
+                > _as_fraction(max_vanished_fraction):
+            return False, {
+                "reason": "categorical drift: vanished "
+                          "categories above the stated "
+                          "maximum share of the reference "
+                          "batch (a filter dropping a "
+                          "segment or a retired code lands "
+                          "here, and its reports read zero "
+                          "instead of missing)",
+                **evidence,
+                "max_vanished_fraction": repr(
+                    max_vanished_fraction),
+                "vanished_categories":
+                    column["vanished_categories"][:10],
+                "vanished_category_count": len(
+                    column["vanished_categories"]),
+            }, stats
+        if column["_variation_exact"] > _as_fraction(
+                max_total_variation):
+            return False, {
+                "reason": "categorical drift: total "
+                          "variation distance between the "
+                          "category mixes above the stated "
+                          "maximum (the mix walked even "
+                          "though no label is new or "
+                          "missing)",
+                **evidence,
+                "max_total_variation": repr(
+                    max_total_variation),
+                "max_share_shift_category":
+                    column["max_share_shift_category"],
+                "max_share_shift": repr(
+                    column["max_share_shift"]),
+            }, stats
+    return True, None, stats
+
+
+def category_drift_ok(reference, current, columns,
+                      max_unseen_fraction=0.0,
+                      max_vanished_fraction=None,
+                      max_total_variation=0.25, min_rows=20):
+    """Predicate form: (True, None) when every stated
+    column of ``current`` stays within the stated distance
+    of ``reference``, else (False, counterexample) naming
+    the first column that moved and the evidence. Distance
+    is three stated bounds: the share of current rows
+    carrying a category the reference never carried, at
+    most ``max_unseen_fraction`` (zero by default, so one
+    renamed label fails); with ``max_vanished_fraction``
+    stated, the share of reference rows whose category the
+    current batch no longer carries; and total variation
+    distance between the two mixes, at most
+    ``max_total_variation``. A value exactly at a bound
+    passes, compared in exact rational arithmetic. Both
+    batches need at least ``min_rows`` rows or the verdict
+    is insufficient evidence, never a quiet pass. Category
+    values compare by repr, so 1, True, 1.0, and "1" are
+    four different categories, None is a category like any
+    other, and NaN or a container fails. The thresholds
+    are the contract: whoever writes them owns what counts
+    as too much drift for their data, and no significance
+    claim is made either way. The check is univariate per
+    column, so combinations changing while each column
+    keeps its mix are outside what it can settle."""
+    ok, counterexample, _ = _category_drift_verdict(
+        reference, current, columns, max_unseen_fraction,
+        max_vanished_fraction, max_total_variation, min_rows)
+    return ok, counterexample
+
+
+def category_drift_contract(reference, columns,
+                            max_unseen_fraction=0.0,
+                            max_vanished_fraction=None,
+                            max_total_variation=0.25,
+                            min_rows=20,
+                            name="category_drift"):
+    """Contract for fn(rows, ...) -> current rows, where
+    the output batch must stay within the stated
+    categorical drift bounds of the captured ``reference``
+    batch. The reference is snapshotted when the contract
+    is built, so later mutation of the caller's rows
+    cannot rewrite the contract, and a malformed or
+    too-small reference raises ValueError here instead of
+    failing every check later. The input batch must carry
+    the stated columns with scalar category values and at
+    least ``min_rows`` rows; that precondition is what
+    lets check() shrink a counterexample without shrinking
+    it into a small batch that fails for the wrong
+    reason."""
+    cols = _validate_category_drift_args(
+        columns, max_unseen_fraction, max_vanished_fraction,
+        max_total_variation, min_rows)
+    snapshot = copy.deepcopy(list(reference))
+    _, bad = _category_counts(snapshot, cols, "reference")
+    if bad:
+        raise ValueError(f"reference: {bad['reason']} at row "
+                         f"{bad['row']}")
+    if len(snapshot) < min_rows:
+        raise ValueError(
+            f"reference has {len(snapshot)} rows, below "
+            f"min_rows={min_rows}")
+    bounds = copy.deepcopy(
+        (max_unseen_fraction, max_vanished_fraction,
+         max_total_variation, min_rows))
+
+    def requires(rows, *rest):
+        if not isinstance(rows, list) \
+                or len(rows) < bounds[3]:
+            return False
+        _, bad = _category_counts(rows, cols, "current")
+        return bad is None
+
+    def ensures(*args):
+        result = args[-1]
+        if not isinstance(result, list):
+            return False
+        ok, _, _ = _category_drift_verdict(
+            snapshot, result, cols, bounds[0], bounds[1],
+            bounds[2], bounds[3])
+        return ok
+
+    return Contract(requires=requires, ensures=ensures,
+                    name=name)
+
+
+def check_category_drift(reference, current, columns,
+                         max_unseen_fraction=0.0,
+                         max_vanished_fraction=None,
+                         max_total_variation=0.25,
+                         min_rows=20) -> Report:
+    """Exact categorical drift check over two batches you
+    already have. The notes carry the unseen and vanished
+    fractions and the total variation of every stated
+    column, so a column approaching its bound is visible
+    before it crosses. Verdict TESTED is exact over these
+    two batches and silent about the next one, same as the
+    other direct checkers."""
+    reference, current = list(reference), list(current)
+    ok, counterexample, stats = _category_drift_verdict(
+        reference, current, columns, max_unseen_fraction,
+        max_vanished_fraction, max_total_variation, min_rows)
+    report = _direct_report(
+        "check_category_drift", ok, counterexample,
+        len(reference) + len(current),
+        "exact over the two batches given, univariate per "
+        "stated column; the bounds are the stated contract, "
+        "not a significance test, combinations across "
+        "columns, whether the reference was the right "
+        "reference, and future batches are not covered")
+    if stats is not None:
+        summary = ", ".join(
+            f"{col} unseen={column['unseen_fraction']} "
+            f"vanished={column['vanished_fraction']} "
+            f"total_variation="
+            f"{column['total_variation']}"
+            for col, column in stats["per_column"].items())
+        report.notes.append(
+            f"category drift on {stats['columns']}: "
+            f"reference_rows={stats['reference_rows']} "
+            f"current_rows={stats['current_rows']} {summary}")
     return report

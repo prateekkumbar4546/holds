@@ -1,6 +1,6 @@
 {
-  "caught": 54,
-  "total": 54,
+  "caught": 57,
+  "total": 57,
   "variants": [
     {
       "variant": "cap rounds up",
@@ -1479,6 +1479,80 @@
         "computed_rows": 7,
         "warmup_rows": 2,
         "violations": 2
+      }
+    },
+    {
+      "variant": "payments method renamed",
+      "detected": true,
+      "verdict": "FAILED",
+      "cases_run": 200,
+      "counterexample": {
+        "reason": "categorical drift: unseen categories above the stated maximum share of the current batch (an upstream rename or a new code no encoder was fitted on lands here)",
+        "column": "pay",
+        "reference_rows": 100,
+        "current_rows": 100,
+        "reference_categories": 3,
+        "current_categories": 3,
+        "unseen_fraction": "0.2",
+        "vanished_fraction": "0.2",
+        "total_variation": "0.2",
+        "max_unseen_fraction": "0.0",
+        "unseen_categories": [
+          {
+            "category": "'WALLET'",
+            "current_count": 20,
+            "current_share": 0.2,
+            "first_row": 80
+          }
+        ],
+        "unseen_category_count": 1
+      }
+    },
+    {
+      "variant": "payments method dropped",
+      "detected": true,
+      "verdict": "FAILED",
+      "cases_run": 180,
+      "counterexample": {
+        "reason": "categorical drift: vanished categories above the stated maximum share of the reference batch (a filter dropping a segment or a retired code lands here, and its reports read zero instead of missing)",
+        "column": "pay",
+        "reference_rows": 100,
+        "current_rows": 80,
+        "reference_categories": 3,
+        "current_categories": 2,
+        "unseen_fraction": "0.0",
+        "vanished_fraction": "0.2",
+        "total_variation": "0.2",
+        "max_vanished_fraction": "0.05",
+        "vanished_categories": [
+          {
+            "category": "'wallet'",
+            "reference_count": 20,
+            "reference_share": 0.2,
+            "first_row": 80
+          }
+        ],
+        "vanished_category_count": 1
+      }
+    },
+    {
+      "variant": "payments mix walked",
+      "detected": true,
+      "verdict": "FAILED",
+      "cases_run": 200,
+      "counterexample": {
+        "reason": "categorical drift: total variation distance between the category mixes above the stated maximum (the mix walked even though no label is new or missing)",
+        "column": "pay",
+        "reference_rows": 100,
+        "current_rows": 100,
+        "reference_categories": 3,
+        "current_categories": 3,
+        "unseen_fraction": "0.0",
+        "vanished_fraction": "0.0",
+        "total_variation": "0.48",
+        "max_total_variation": "0.25",
+        "max_share_shift_category": "'card'",
+        "max_share_shift": "0.48"
       }
     }
   ]
