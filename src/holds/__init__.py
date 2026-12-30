@@ -51,7 +51,12 @@ stated number of rows of its group, the current row
 included only when stated and warm-up rows null until
 enough history exists, so a centered or lookahead window,
 an off by one window, and history leaking across a group
-boundary fail naming the row).
+boundary fail naming the row), and lag features (an output
+column is exactly the value from the stated number of rows
+earlier in the same group, warm-up rows null, so a forgotten
+shift copying the current row, a shift the wrong way copying
+a future row, and history leaking across a group boundary
+fail naming the source row).
 
 Standard library only. Runs on a laptop.
 """
@@ -129,6 +134,10 @@ from .frames import (
     rolling_ok,
     rolling_stats,
     check_rolling,
+    lag_contract,
+    lag_ok,
+    lag_stats,
+    check_lag,
     schema_evolution_contract,
     schema_evolution_ok,
     schema_evolution_stats,
@@ -152,7 +161,7 @@ from .frames import (
     separation_contract,
 )
 
-__version__ = "0.20.0"
+__version__ = "0.21.0"
 __all__ = [
     "Contract",
     "ContractViolation",
@@ -243,6 +252,10 @@ __all__ = [
     "rolling_ok",
     "rolling_contract",
     "check_rolling",
+    "lag_stats",
+    "lag_ok",
+    "lag_contract",
+    "check_lag",
     "join_cardinality",
     "join_contract",
     "check_join",

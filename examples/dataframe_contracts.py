@@ -22,7 +22,8 @@ from holds import (aggregation_contract, as_of_join_contract,
                    implication_contract, interval_contract,
                    is_separated, monotonic_contract,
                    join_contract, leakage_free,
-                   ordering_contract, rolling_contract,
+                   lag_contract, ordering_contract,
+                   rolling_contract,
                    reconciliation_contract,
                    schema_evolution_contract,
                    separation_contract)
@@ -875,5 +876,53 @@ def add_trailing_sales(rows: list):
         seen = history.setdefault(row["store"], [])
         out.append({**row, "prev3_cents": (
             sum(seen[-3:]) if len(seen) >= 3 else None)})
+        seen.append(row["amount_cents"])
+    return out
+
+
+# The same daily store sales, carrying yesterday as a
+# feature. Forgetting the shift copies today, which is the
+# target wearing a feature name; shifting the wrong way
+# copies tomorrow; one shared history gives store b store
+# a's yesterday; and a warm-up filled with zero dresses no
+# history as a day of no sales. The seeded-bug benchmark
+# runs the first, third, and fourth.
+_prev_day_sales = lag_contract(
+    "amount_cents", "prev_day_cents", 1,
+    group_cols="store", name="add_prev_day_sales")
+
+
+def _add_prev_day_sales_ensures(rows, result):
+    # Lag alone judges the output against the values the
+    # output itself carries, so a step that rewrites the
+    # amounts and lags the rewrite would pass. Conservation
+    # is the other half, as in the rolling example above.
+    if not isinstance(result, list) \
+            or len(result) != len(rows):
+        return False
+    if any({key: row[key] for key in rows[i]} != rows[i]
+           for i, row in enumerate(result)):
+        return False
+    return _prev_day_sales.ensures(rows, result)
+
+
+@contract(requires=_prev_day_sales.requires,
+          ensures=_add_prev_day_sales_ensures,
+          name="add_prev_day_sales")
+def add_prev_day_sales(rows: list):
+    """Add each store's previous day of sales as a feature,
+    first day per store null. The contract recomputes the
+    source row for every output and fails naming the row,
+    the source row, and the expected copy beside the
+    actual one, so a forgotten shift, a shift the wrong
+    way, and history borrowed across stores fail instead
+    of scoring better offline than they can ever score
+    live."""
+    history = {}
+    out = []
+    for row in rows:
+        seen = history.setdefault(row["store"], [])
+        out.append({**row, "prev_day_cents": (
+            seen[-1] if seen else None)})
         seen.append(row["amount_cents"])
     return out

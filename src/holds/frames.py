@@ -8994,3 +8994,404 @@ def check_rolling(rows, value_col, output_col, window,
                 "compute, so the window carries no "
                 "evidence here")
     return report
+
+
+# --- lag feature ------------------------------------------------------
+# Rolling recomputes an aggregate over a stated window, but the
+# simplest history feature is a copy: yesterday's value carried
+# onto today's row. Forgetting the shift copies the current row,
+# which is the target wearing a feature name. Shifting the wrong
+# way copies tomorrow. Shifting across a group boundary gives a
+# new store the last store's yesterday, and filling the first row
+# with zero dresses no history as a real value. This family states
+# the distance and the group, then judges every output against
+# the exact source row it claims to copy.
+
+def _validate_lag_args(value_col, output_col, periods,
+                       group_cols, allow_empty):
+    """Group columns, or ValueError. A statement that
+    contradicts itself (a lag of no rows, which would copy
+    the current row by definition, or an output column that
+    would overwrite the value or a group column) raises here
+    instead of failing every batch."""
+    for label, col in (("value_col", value_col),
+                       ("output_col", output_col)):
+        if not isinstance(col, str) or not col:
+            raise ValueError(
+                f"{label} must be a column name, got {col!r}")
+    if value_col == output_col:
+        raise ValueError(
+            f"output_col {output_col!r} is also the value "
+            "column; state the column the lagged value is "
+            "carried under, beside the values it copies")
+    if isinstance(periods, bool) \
+            or not isinstance(periods, int) or periods < 1:
+        raise ValueError(
+            "periods must be a positive row count, "
+            f"got {periods!r}; a lag of zero rows copies "
+            "the current row, which is not history")
+    cols = []
+    if group_cols is not None:
+        if isinstance(group_cols, str):
+            cols = [group_cols]
+        elif isinstance(group_cols, (bytes, dict)) \
+                or not hasattr(group_cols, "__iter__"):
+            raise ValueError(
+                "group_cols must be a column name or a "
+                "non-empty sequence of column names")
+        else:
+            cols = list(group_cols)
+        if not cols or not all(
+                isinstance(col, str) and col for col in cols):
+            raise ValueError(
+                "group_cols must be a column name or a "
+                "non-empty sequence of column names")
+        if len(set(cols)) != len(cols):
+            raise ValueError("group columns must not repeat")
+        for col in (value_col, output_col):
+            if col in cols:
+                raise ValueError(
+                    f"group column {col!r} is also the value "
+                    "or output column")
+    if not isinstance(allow_empty, bool):
+        raise ValueError(
+            f"allow_empty must be True or False, "
+            f"got {allow_empty!r}")
+    return cols
+
+
+def _lag_same(expected, actual):
+    """Exact copy: same type and equal value, so 1, True,
+    1.0, and "1" are four different copied values, as group
+    values are four different groups."""
+    if type(expected) is not type(actual):
+        return False
+    try:
+        return bool(expected == actual)
+    except Exception:
+        return False
+
+
+def _lag_scan(rows, value_col, output_col, periods, cols):
+    """(stats, first malformed counterexample). Every row is
+    scanned even after a violation, so counts describe the
+    whole batch, and a malformed row anywhere is reported
+    before any lag violation: shape first, then values."""
+    stats = {
+        "rows": len(rows), "groups": 0,
+        "computed_rows": 0, "warmup_rows": 0,
+        "unjudged_rows": 0, "null_sources": 0,
+        "mismatches": 0, "warmup_violations": 0,
+        "missing_outputs": 0, "invalid_values": 0,
+        "violations": 0, "first_violation": None,
+    }
+    stated = {"periods": periods}
+    violations = []
+    groups = {}
+    malformed = None
+    for i, row in enumerate(rows):
+        if not isinstance(row, dict):
+            if malformed is None:
+                malformed = {"reason": "row is not a dict",
+                             "row": i}
+            continue
+        missing = [col for col in cols + [value_col,
+                                          output_col]
+                   if col not in row]
+        if missing:
+            if malformed is None:
+                malformed = {"reason": "missing column",
+                             "row": i, "column": missing[0]}
+            continue
+        group = {col: repr(row[col]) for col in cols}
+        base = {"row": i, "group": group,
+                "value_column": value_col,
+                "output_column": output_col,
+                "stated": dict(stated)}
+        if any(isinstance(row[col], float)
+               and math.isnan(row[col]) for col in cols):
+            violations.append({
+                "reason": "group value is NaN, which names "
+                          "no group a lag can belong to",
+                **base})
+            stats["unjudged_rows"] += 1
+            continue
+        raw = row[value_col]
+        bad = isinstance(raw, float) and math.isnan(raw)
+        if bad:
+            stats["invalid_values"] += 1
+            violations.append({
+                "reason": "value is NaN, which names no "
+                          "value a later row can copy "
+                          "(state null for a missing value, "
+                          "so warm-up and missing stay "
+                          "distinguishable)",
+                "column": value_col, "value": repr(raw),
+                **base})
+        if raw is None:
+            stats["null_sources"] += 1
+        key = tuple(repr(row[col]) for col in cols)
+        groups.setdefault(key, []).append({
+            "row": i, "group": group, "value": raw,
+            "bad": bad, "actual": row[output_col],
+        })
+    stats["groups"] = len(groups)
+    for items in groups.values():
+        for pos, item in enumerate(items):
+            source = (items[pos - periods]
+                      if pos >= periods else None)
+            base = {
+                "row": item["row"], "group": item["group"],
+                "value_column": value_col,
+                "output_column": output_col,
+                "source_row": (None if source is None
+                               else source["row"]),
+                "actual": repr(item["actual"]),
+                "stated": dict(stated),
+            }
+            if source is None:
+                stats["warmup_rows"] += 1
+                base["expected"] = None
+                if item["actual"] is not None:
+                    stats["warmup_violations"] += 1
+                    violations.append({
+                        "reason": "lag output is not null "
+                                  "during warm-up (the "
+                                  "group holds fewer than "
+                                  "the stated periods of "
+                                  "history, so a filled "
+                                  "zero or a value borrowed "
+                                  "from another group is "
+                                  "dressed as history)",
+                        **base})
+                continue
+            if source["bad"]:
+                stats["unjudged_rows"] += 1
+                continue
+            stats["computed_rows"] += 1
+            expected = source["value"]
+            base["expected"] = repr(expected)
+            if expected is not None \
+                    and item["actual"] is None:
+                stats["missing_outputs"] += 1
+                violations.append({
+                    "reason": "lag output is null where "
+                              "the stated source row holds "
+                              "a value (warm-up nulls past "
+                              "the warm-up, or a lag stated "
+                              "longer than the one "
+                              "computed)",
+                    **base})
+            elif not _lag_same(expected, item["actual"]):
+                stats["mismatches"] += 1
+                violations.append({
+                    "reason": "lag output is not an exact "
+                              "copy of the stated source "
+                              "row (a forgotten shift "
+                              "copies the current row, a "
+                              "shift the wrong way copies "
+                              "a future row, and history "
+                              "leaking across a group "
+                              "boundary all land here)",
+                    **base})
+    stats["violations"] = len(violations)
+    if violations:
+        stats["first_violation"] = min(
+            enumerate(violations),
+            key=lambda pair: (pair[1]["row"], pair[0]))[1]
+    return stats, malformed
+
+
+def _lag_summary(stats):
+    return {key: value for key, value in stats.items()
+            if key != "first_violation"} | {
+            "first_violation_row": (
+                None if stats["first_violation"] is None
+                else stats["first_violation"]["row"])}
+
+
+def lag_stats(rows, value_col, output_col, periods=1,
+              group_cols=None):
+    """Exact lag arithmetic over rows of dicts, computed
+    without a verdict: the group count, computed, warm-up,
+    and unjudged row counts, null source count, mismatch,
+    warm-up violation, missing output, and invalid value
+    counts with the first violating row. Raises ValueError
+    for a bad lag statement or malformed rows; use
+    ``lag_ok`` when malformed rows should be a FAILED
+    verdict instead."""
+    cols = _validate_lag_args(value_col, output_col, periods,
+                              group_cols, False)
+    rows = list(rows)
+    stats, malformed = _lag_scan(rows, value_col, output_col,
+                                 periods, cols)
+    if malformed is not None:
+        raise ValueError(
+            f"{malformed['reason']} at row {malformed['row']}")
+    return _lag_summary(stats)
+
+
+def _lag_verdict(rows, value_col, output_col, periods, cols,
+                 allow_empty):
+    """(ok, counterexample, summary). Shared by the
+    predicate, the direct checker, and the contract factory
+    so all three mean exactly the same thing by lag."""
+    rows = list(rows)
+    stats, malformed = _lag_scan(rows, value_col, output_col,
+                                 periods, cols)
+    if malformed is not None:
+        return False, malformed, None
+    summary = _lag_summary(stats)
+    evidence = {"rows": len(rows), "groups": stats["groups"],
+                "computed_rows": stats["computed_rows"],
+                "warmup_rows": stats["warmup_rows"],
+                "violations": stats["violations"]}
+    if not rows and not allow_empty:
+        return False, {
+            "reason": "no rows: an empty batch carries no "
+                      "evidence that the lag output copies "
+                      "the stated source row (state "
+                      "allow_empty=True when an empty batch "
+                      "is legitimate)",
+            **evidence}, summary
+    if stats["first_violation"] is not None:
+        return False, {**stats["first_violation"],
+                       **evidence}, summary
+    return True, None, summary
+
+
+def lag_ok(rows, value_col, output_col, periods=1,
+           group_cols=None, allow_empty=False):
+    """Predicate form: (True, None) when every row's
+    ``output_col`` is exactly the ``value_col`` of the row
+    ``periods`` rows earlier in the same group, else
+    (False, counterexample) naming the row, its group, the
+    source row, and the expected and actual outputs, with
+    the whole batch violation count.
+
+    Rows are judged in the order given and never reordered:
+    sort by the event time first, because row order is the
+    statement. ``group_cols`` is a column name or sequence
+    of names naming whose history it is (a store, a
+    customer, a device); with none stated, the whole table
+    is one group. Group values compare by repr, so 1, True,
+    1.0, and "1" are four different groups, a None group is
+    a group like any other, and a NaN group value fails.
+    The first ``periods`` rows of each group are warm-up
+    and must carry null, so a filled zero or a value
+    borrowed from the previous group fails. A null source
+    value copies as null and counts as computed, which
+    keeps missing history distinguishable from no history
+    in the stats; a NaN source value fails, since it names
+    no value a later row can copy. The copy is exact, same
+    type and equal value, so a lag that casts 1 to 1.0 or
+    True fails. An empty batch fails as no evidence unless
+    ``allow_empty=True`` states that empty is legitimate
+    here, and a batch where every row is warm-up carries
+    no computed output, which the stats and report name.
+    A correct lag is not thereby a correct feature: the
+    values copied can be wrong, the rows can be in the
+    wrong order before they arrive, and history before the
+    first row given is outside what these rows can settle."""
+    cols = _validate_lag_args(value_col, output_col, periods,
+                              group_cols, allow_empty)
+    ok, counterexample, _ = _lag_verdict(
+        rows, value_col, output_col, periods, cols,
+        allow_empty)
+    return ok, counterexample
+
+
+def lag_contract(value_col, output_col, periods=1,
+                 group_cols=None, allow_empty=False,
+                 name="lag"):
+    """Contract for fn(rows, ...) -> rows, where the output
+    carries the stated lag of ``value_col`` under
+    ``output_col``: a history feature that copies the row
+    the stated distance back in the same group, warms up
+    null, and never borrows across a group boundary. The
+    statement is snapshotted when the contract is built, so
+    later mutation cannot rewrite it, and a
+    self-contradicting statement raises ValueError there
+    instead of failing every check later. The input batch
+    must be dict rows carrying the group and value columns;
+    that precondition is what lets check() shrink a
+    counterexample without shrinking it into a malformed
+    batch that fails for the wrong reason. The output is
+    judged against the values the output itself carries,
+    so a step that rewrites the value column and lags the
+    rewrite passes here; pair it with a conservation
+    statement about the input when the function is supposed
+    to pass values through, as the worked example does."""
+    cols = _validate_lag_args(value_col, output_col, periods,
+                              group_cols, allow_empty)
+    snapshot = copy.deepcopy(
+        (value_col, output_col, periods, cols or None,
+         allow_empty))
+    required = cols + [value_col]
+
+    def requires(rows, *rest):
+        if not isinstance(rows, list):
+            return False
+        return all(isinstance(row, dict)
+                   and all(col in row for col in required)
+                   for row in rows)
+
+    def ensures(*args):
+        result = args[-1]
+        if not isinstance(result, list):
+            return False
+        (stated_value, stated_output, stated_periods,
+         stated_groups, stated_empty) = snapshot
+        ok, _ = lag_ok(result, stated_value, stated_output,
+                       periods=stated_periods,
+                       group_cols=stated_groups,
+                       allow_empty=stated_empty)
+        return ok
+
+    return Contract(requires=requires, ensures=ensures,
+                    name=name)
+
+
+def check_lag(rows, value_col, output_col, periods=1,
+              group_cols=None, allow_empty=False) -> Report:
+    """Exact lag check over rows you already have. The notes
+    carry the group, computed, warm-up, and unjudged row
+    counts, the null source, mismatch, warm-up violation,
+    and missing output counts, and name a batch with no
+    computed row as carrying no evidence about the lag.
+    Verdict TESTED is exact over these rows and silent
+    about the next batch, same as the other direct
+    checkers."""
+    cols = _validate_lag_args(value_col, output_col, periods,
+                              group_cols, allow_empty)
+    rows = list(rows)
+    ok, counterexample, summary = _lag_verdict(
+        rows, value_col, output_col, periods, cols,
+        allow_empty)
+    report = _direct_report(
+        "check_lag", ok, counterexample, len(rows),
+        "exact over the rows given; a correct lag is not "
+        "thereby a correct feature (the values copied can "
+        "be wrong, the rows can arrive in the wrong order, "
+        "and history before the first row given is outside "
+        "what these rows can settle), and future rows are "
+        "not covered")
+    if summary is not None:
+        report.notes.append(
+            f"lag: rows={summary['rows']} "
+            f"groups={summary['groups']} "
+            f"computed_rows={summary['computed_rows']} "
+            f"warmup_rows={summary['warmup_rows']} "
+            f"unjudged_rows={summary['unjudged_rows']} "
+            f"null_sources={summary['null_sources']} "
+            f"mismatches={summary['mismatches']} "
+            f"warmup_violations="
+            f"{summary['warmup_violations']} "
+            f"missing_outputs={summary['missing_outputs']} "
+            f"violations={summary['violations']}")
+        if summary["computed_rows"] == 0 and rows:
+            report.notes.append(
+                "lag: no row holds enough history to "
+                "compute, so the lag carries no evidence "
+                "here")
+    return report

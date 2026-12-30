@@ -1,5 +1,72 @@
 # Changelog
 
+## 0.21.0
+
+- Lag feature contracts in `holds.frames`: `lag_ok`,
+  `lag_contract`, and `check_lag` verify that an output
+  column is exactly the value from the stated number of
+  rows earlier in the same group, in row order. Rolling
+  recomputes an aggregate over a stated window and point
+  in time checks when a feature was observed; neither
+  judges the plain copy, so a forgotten shift carrying
+  the current row, a shift the wrong way carrying a
+  future row, and history leaking across a group boundary
+  passed both and fail here, naming the row, its group,
+  the source row, and the expected copy beside the
+  actual one. The first stated number of rows of each
+  group are warm-up and must carry null, so a warm-up
+  filled with zero fails, and a null past the warm-up
+  fails the other way. A null source value copies as
+  null and counts as computed, which keeps missing
+  history distinguishable from no history in the stats,
+  while a NaN source value fails, since it names no
+  value a later row can copy. The copy is exact, same
+  type and equal value, so 1 lagged as 1.0 or True fails
+  and categorical values copy the same way. Rows are
+  judged in the order given and never reordered, so row
+  order is the statement. `group_cols` names whose
+  history it is, with the whole table one group when
+  none is stated; group values compare by repr, so 1,
+  True, 1.0, and "1" are four different groups, a None
+  group is a group like any other, and a NaN group value
+  fails. A missing column fails however the values look,
+  and an empty batch fails as no evidence unless
+  `allow_empty=True` states otherwise. A statement that
+  contradicts itself, such as a lag of zero rows or an
+  output column that would overwrite the value or a
+  group column, raises ValueError instead of failing
+  every batch. `lag_stats` reports the group count,
+  computed, warm-up, and unjudged row counts, null
+  source count, and mismatch, warm-up violation, missing
+  output, and invalid value counts, without a verdict.
+  A correct lag is not thereby a correct feature, since
+  the values copied can be wrong, the rows can arrive in
+  the wrong order, and history before the first row
+  given is outside what these rows can settle; the
+  report note says so. `lag_contract` snapshots the
+  statement when the contract is built, so later
+  mutation cannot rewrite it.
+- Worked example: daily store sales carrying the
+  previous day as a feature, first day per store null,
+  paired with input conservation, in
+  `examples/dataframe_contracts.py`.
+- Seeded-bug benchmark: three lag faults added
+  (forgotten shift, yesterday ignoring the store,
+  warm-up filled with zero), 54 of 54 caught. Seeded
+  random eval in the tests: 300 seeded tables lagged
+  correctly pass 300 of 300, and a forgotten shift is
+  detected in 290 of 290 cases where its output differs
+  from the correct one.
+- Citation: the preprint reference now cites the Zenodo
+  concept DOI 10.5281/zenodo.25696001, which resolves to
+  the latest version, with the latest version DOI
+  10.5281/zenodo.25696885 noted beside it. The DOI
+  previously cited as the concept DOI,
+  10.5281/zenodo.25696002, is the first version DOI;
+  both version records report the same concept DOI.
+- Tests: 507 total (19 new lag tests), 4 SMT tests
+  skip when z3-solver is absent.
+
 ## 0.20.0
 
 - Rolling window contracts in `holds.frames`: `rolling_ok`,

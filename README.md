@@ -116,13 +116,14 @@ schema migration published only while readers on either
 version can read orders written under the other, and
 orders priced from a price history as of the order day,
 each carrying the latest price effective at or before it
-and at most 30 days old, and daily store sales carrying
+and at most 30 days old, daily store sales carrying
 the previous three days as a feature, current day excluded
-and warm-up days null.
+and warm-up days null, and daily store sales carrying the
+previous day as a feature, first day per store null.
 
 ## Seeded-bug benchmark
 
-`benchmarks/seeded_bugs.py` runs fifty-one plausible but wrong
+`benchmarks/seeded_bugs.py` runs fifty-four plausible but wrong
 implementations against the same contracts: rounding the wrong
 way, float money math, sorting away the median anchor, dropping a
 chunk boundary, a batch shifted by a unit change, order ids cast
@@ -141,8 +142,10 @@ renaming a required field or narrowing a type, an as-of
 join picking a future price or the earliest price or a
 price past its tolerance, a rolling feature centering its
 window on the current day or borrowing history across
-stores or filling its warm-up with zero, and similar.
-Current result: 51 of 51 caught, each with a concrete
+stores or filling its warm-up with zero, a lag feature
+forgetting its shift or borrowing yesterday across stores
+or filling its warm-up with zero, and similar.
+Current result: 54 of 54 caught, each with a concrete
 counterexample. Results in `benchmarks/results.json`.
 
 One honest note from building it: the first quantile contract
@@ -630,6 +633,33 @@ over plain dict rows, no dataframe library needed:
   246 of 246 cases where its output differs from the
   correct one.
 
+- Lag feature: an output column is exactly the value from
+  the stated number of rows earlier in the same group, so
+  a forgotten shift copying the current row, a shift the
+  wrong way copying a future row, and history leaking
+  across a group boundary fail naming the row, the source
+  row, and the expected copy beside the actual one.
+  Rolling recomputes an aggregate over a window; neither
+  it nor point in time judges the plain copy, and the
+  forgotten shift is the target wearing a feature name.
+  The first stated number of rows of each group are
+  warm-up and must carry null, so a filled zero fails. A
+  null source value copies as null and counts as computed,
+  which keeps missing history distinguishable from no
+  history in the stats; a NaN source fails. The copy is
+  exact, same type and equal value, so 1 lagged as 1.0 or
+  True fails, and categorical values copy the same way.
+  Rows are judged in the order given and never reordered,
+  group values compare by repr, and an empty batch fails
+  as no evidence unless allow_empty states otherwise. A
+  correct lag is not thereby a correct feature, since the
+  values copied can be wrong and the rows can arrive in
+  the wrong order; the report note says so. In the seeded
+  eval behind the tests, 300 seeded random tables lagged
+  correctly pass 300 of 300, and a forgotten shift is
+  detected in 290 of 290 cases where its output differs
+  from the correct one.
+
 Each invariant is a predicate (`is_separated`, `schema_holds`,
 `leakage_free`, `unique_keys`, `point_in_time_ok`,
 `join_cardinality`, `dedupe_ok`, `idempotent_ok`,
@@ -637,7 +667,8 @@ Each invariant is a predicate (`is_separated`, `schema_holds`,
 `reconciliation_ok`, `freshness_ok`, `domain_ok`,
 `ordering_ok`, `implication_ok`, `interval_ok`,
 `monotonic_ok`, `cadence_ok`,
-`schema_evolution_ok`, `as_of_join_ok`, `rolling_ok`), a contract
+`schema_evolution_ok`, `as_of_join_ok`, `rolling_ok`,
+`lag_ok`), a contract
 factory for `check()`
 (`separation_contract`, `schema_contract`, `leakage_contract`,
 `unique_contract`, `point_in_time_contract`, `join_contract`,
@@ -648,7 +679,7 @@ factory for `check()`
 `ordering_contract`, `implication_contract`,
 `interval_contract`, `monotonic_contract`,
 `cadence_contract`, `schema_evolution_contract`,
-`as_of_join_contract`, `rolling_contract`),
+`as_of_join_contract`, `rolling_contract`, `lag_contract`),
 and a direct checker for data you already have
 (`check_separation`, `check_schema`, `check_leakage`,
 `check_unique`, `check_point_in_time`, `check_join`,
@@ -658,7 +689,7 @@ and a direct checker for data you already have
 `check_implication`, `check_interval`,
 `check_monotonic`, `check_cadence`,
 `check_schema_evolution`, `check_as_of_join`,
-`check_rolling`).
+`check_rolling`, `check_lag`).
 `drift_stats` gives the
 per-column PSI, bin
 shares, and quantile shifts without a verdict, the way
@@ -666,8 +697,8 @@ shares, and quantile shifts without a verdict, the way
 `reconciliation_stats`, `freshness_stats`, `domain_stats`,
 `ordering_stats`, `implication_stats`,
 `interval_stats`, `monotonic_stats`, `cadence_stats`,
-`schema_evolution_stats`, `as_of_join_stats`, and
-`rolling_stats` give their
+`schema_evolution_stats`, `as_of_join_stats`,
+`rolling_stats`, and `lag_stats` give their
 arithmetic.
 Direct checks return verdict TESTED with the row count: exact
 over these rows, silent about tomorrow's.
@@ -973,6 +1004,27 @@ absolute difference from the recomputed window, without a
 verdict, so a window drifting off by a little is visible
 before it is off by a lot.
 
+The lag check, on daily store sales whose previous day
+feature forgot its shift, so every row carries its own
+amount (real output, with `featured` carrying the correct
+feature):
+
+```console
+>>> check_lag(forgotten, "amount_cents", "prev_day_cents",
+...           group_cols="store").summary()
+"check_lag: FAILED cases=9 counterexample={'reason': 'lag output is not null during warm-up (the group holds fewer than the stated periods of history, so a filled zero or a value borrowed from another group is dressed as history)', 'row': 0, 'group': {'store': \"'a\"'}, 'value_column': 'amount_cents', 'output_column': 'prev_day_cents', 'source_row': None, 'actual': '1000', 'stated': {'periods': 1}, 'expected': None, 'rows': 9, 'groups': 2, 'computed_rows': 7, 'warmup_rows': 2, 'violations': 9}"
+>>> check_lag(featured, "amount_cents", "prev_day_cents",
+...           group_cols="store").summary()
+'check_lag: TESTED cases=9'
+```
+
+Every value in the forgotten shift is a real amount for
+the right store, and the counterexample still names the
+warm-up row that should have carried null. `lag_stats`
+gives the computed, warm-up, and unjudged row counts, the
+null source, mismatch, warm-up violation, and missing
+output counts, without a verdict.
+
 And the transformed-target check, on a feature that is the
 target doubled under a new name (real output):
 
@@ -1054,7 +1106,7 @@ If you use this software, please cite it:
 @software{holds2026,
   author = {Kumbar, Prateek Kumar},
   title = {holds: contracts for Python data code},
-  version = {0.20.0},
+  version = {0.21.0},
   year = {2026},
   url = {https://github.com/prateekkumbar4546/holds}
 }
@@ -1063,6 +1115,9 @@ If you use this software, please cite it:
 The design and evidence grading are described in a preprint,
 "Prove the contract, not the code: evidence-graded verification for
 Python data pipelines" (preprint, not peer reviewed):
+[doi.org/10.5281/zenodo.25696001](https://doi.org/10.5281/zenodo.25696001),
+the concept DOI, which always resolves to the latest
+version. The latest version at the time of writing is
 [doi.org/10.5281/zenodo.25696885](https://doi.org/10.5281/zenodo.25696885).
 
 ## License

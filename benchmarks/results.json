@@ -1,6 +1,6 @@
 {
-  "caught": 51,
-  "total": 51,
+  "caught": 54,
+  "total": 54,
   "variants": [
     {
       "variant": "cap rounds up",
@@ -1401,6 +1401,84 @@
         "computed_rows": 3,
         "warmup_rows": 6,
         "violations": 6
+      }
+    },
+    {
+      "variant": "sales forgotten shift",
+      "detected": true,
+      "verdict": "FAILED",
+      "cases_run": 9,
+      "counterexample": {
+        "reason": "lag output is not null during warm-up (the group holds fewer than the stated periods of history, so a filled zero or a value borrowed from another group is dressed as history)",
+        "row": 0,
+        "group": {
+          "store": "'a'"
+        },
+        "value_column": "amount_cents",
+        "output_column": "prev_day_cents",
+        "source_row": null,
+        "actual": "1000",
+        "stated": {
+          "periods": 1
+        },
+        "expected": null,
+        "rows": 9,
+        "groups": 2,
+        "computed_rows": 7,
+        "warmup_rows": 2,
+        "violations": 9
+      }
+    },
+    {
+      "variant": "sales yesterday ignores store",
+      "detected": true,
+      "verdict": "FAILED",
+      "cases_run": 9,
+      "counterexample": {
+        "reason": "lag output is not null during warm-up (the group holds fewer than the stated periods of history, so a filled zero or a value borrowed from another group is dressed as history)",
+        "row": 5,
+        "group": {
+          "store": "'b'"
+        },
+        "value_column": "amount_cents",
+        "output_column": "prev_day_cents",
+        "source_row": null,
+        "actual": "5000",
+        "stated": {
+          "periods": 1
+        },
+        "expected": null,
+        "rows": 9,
+        "groups": 2,
+        "computed_rows": 7,
+        "warmup_rows": 2,
+        "violations": 1
+      }
+    },
+    {
+      "variant": "sales lag warm-up filled zero",
+      "detected": true,
+      "verdict": "FAILED",
+      "cases_run": 9,
+      "counterexample": {
+        "reason": "lag output is not null during warm-up (the group holds fewer than the stated periods of history, so a filled zero or a value borrowed from another group is dressed as history)",
+        "row": 0,
+        "group": {
+          "store": "'a'"
+        },
+        "value_column": "amount_cents",
+        "output_column": "prev_day_cents",
+        "source_row": null,
+        "actual": "0",
+        "stated": {
+          "periods": 1
+        },
+        "expected": null,
+        "rows": 9,
+        "groups": 2,
+        "computed_rows": 7,
+        "warmup_rows": 2,
+        "violations": 2
       }
     }
   ]

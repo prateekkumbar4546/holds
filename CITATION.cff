@@ -7,10 +7,10 @@ authors:
     given-names: Prateek Kumar
     orcid: "https://orcid.org/0009-0004-3194-6672"
 abstract: "Contracts for Python data code: prove within bounds, or get the counterexample."
-version: 0.20.0
+version: 0.21.0
 repository-code: "https://github.com/prateekkumbar4546/holds"
 url: "https://github.com/prateekkumbar4546/holds"
-date-released: 2026-12-28
+date-released: 2026-12-30
 license: MIT
 references:
   - type: article
@@ -19,6 +19,6 @@ references:
       - family-names: Kumbar
         given-names: Prateek Kumar
         orcid: "https://orcid.org/0009-0004-3194-6672"
-    doi: "10.5281/zenodo.25696885"
+    doi: "10.5281/zenodo.25696001"
     year: 2026
-    notes: "Preprint, not peer reviewed."
+    notes: "Preprint, not peer reviewed. Concept DOI, resolves to the latest version; latest version DOI 10.5281/zenodo.25696885."

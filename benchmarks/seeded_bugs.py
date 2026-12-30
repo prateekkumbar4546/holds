@@ -1,7 +1,7 @@
 """Seeded-bug benchmark: can contract checking catch plausible but
 wrong implementations?
 
-Fifty-one buggy variants: twelve of the case-study components,
+Fifty-four buggy variants: twelve of the case-study components,
 each the kind of mistake a fast implementation makes (rounding
 the wrong way, sorting away the median anchor, dropping a chunk
 boundary row, and so on), three batch transforms that drift
@@ -31,7 +31,9 @@ every joined timestamp stays plausible on its own, and
 three rolling features that center the window on the
 current day, borrow history across stores, or fill the
 warm-up with zero while every value stays plausible on
-its own. Each
+its own, and three lag features that forget the shift and
+copy the current day, borrow yesterday across stores, or
+fill the warm-up with zero. Each
 variant is checked against the same contract as the correct
 version. Detection means a concrete counterexample was found.
 
@@ -53,7 +55,8 @@ from holds import (Contract, check, check_as_of_join,
                    check_foreign_key, check_freshness,
                    check_implication, check_interval,
                    check_monotonic, check_ordering,
-                   check_reconciliation, check_rolling,
+                   check_lag, check_reconciliation,
+                   check_rolling,
                    check_schema_evolution, ints,
                    lists_of_ints,
                    prove_bounded)
@@ -72,6 +75,7 @@ from dataframe_contracts import (CHECKOUT_RULES, CHECKOUTS,
                                  REFERENCE_MINUTES,
                                  SALES_DAYS,
                                  SHIPMENT_CHAIN, SHIPMENTS,
+                                 add_prev_day_sales,
                                  add_trailing_sales,
                                  load_orders,
                                  publish_events,
@@ -102,6 +106,7 @@ HEARTBEATS_CONTRACT = publish_heartbeats.__contract__
 ORDER_SCHEMA_CONTRACT = publish_order_schema.__contract__
 PRICE_ORDERS_CONTRACT = price_orders.__contract__
 SALES_CONTRACT = add_trailing_sales.__contract__
+PREV_DAY_CONTRACT = add_prev_day_sales.__contract__
 
 
 def cap_rounds_up(equity, bps):
@@ -640,6 +645,41 @@ def sales_warmup_filled_zero(rows):
         for row in add_trailing_sales(rows)]
 
 
+def sales_forgotten_shift(rows):
+    # Yesterday's feature carrying today's amount: the
+    # target wearing a feature name.
+    return [{**row, "prev_day_cents": row["amount_cents"]}
+            for row in rows]
+
+
+def sales_yesterday_ignores_store(rows):
+    # One history for the whole table, so store b's first
+    # day carries store a's last day as its yesterday.
+    history = []
+    out = []
+    for row in rows:
+        out.append({**row, "prev_day_cents": (
+            history[-1] if history else None)})
+        history.append(row["amount_cents"])
+    return out
+
+
+def sales_lag_warmup_filled_zero(rows):
+    # The correct lag, with warm-up nulls filled with zero
+    # so no history reads as a day of no sales.
+    return [{**row, "prev_day_cents": (
+        0 if row["prev_day_cents"] is None
+        else row["prev_day_cents"])}
+        for row in add_prev_day_sales(rows)]
+
+
+def lag_report(transform):
+    rows = [dict(row) for row in SALES_DAYS]
+    return check_lag(
+        transform(rows), "amount_cents", "prev_day_cents",
+        1, group_cols="store")
+
+
 def rolling_report(transform):
     # Rolling faults are checked directly against the rows,
     # so the counterexample names the row and the expected
@@ -827,6 +867,15 @@ VARIANTS = [
     ("sales warm-up filled zero",
      sales_warmup_filled_zero, SALES_CONTRACT,
      lambda: rolling_report(sales_warmup_filled_zero)),
+    ("sales forgotten shift",
+     sales_forgotten_shift, PREV_DAY_CONTRACT,
+     lambda: lag_report(sales_forgotten_shift)),
+    ("sales yesterday ignores store",
+     sales_yesterday_ignores_store, PREV_DAY_CONTRACT,
+     lambda: lag_report(sales_yesterday_ignores_store)),
+    ("sales lag warm-up filled zero",
+     sales_lag_warmup_filled_zero, PREV_DAY_CONTRACT,
+     lambda: lag_report(sales_lag_warmup_filled_zero)),
 ]
 
 
