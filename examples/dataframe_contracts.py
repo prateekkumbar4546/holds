@@ -7,8 +7,9 @@ evolution between two stated schema versions, as-of
 joins matched to the latest eligible row, and rolling
 windows over the stated previous rows of each group, and a
 payment mix published only while its categories stay within
-stated bounds of a reference batch, checked with
-holds.frames.
+stated bounds of a reference batch, and next token candidates
+truncated to their nucleus at a stated top_p and renormalized,
+checked with holds.frames.
 
 The split functions are ordinary code. The contract next to each
 one is the part a reviewer reads: no id, group, or time leakage
@@ -24,7 +25,7 @@ from holds import (aggregation_contract, as_of_join_contract,
                    implication_contract, interval_contract,
                    is_separated, monotonic_contract,
                    join_contract, leakage_free,
-                   lag_contract, ordering_contract,
+                   lag_contract, nucleus_contract, ordering_contract,
                    rolling_contract,
                    reconciliation_contract,
                    schema_evolution_contract,
@@ -962,3 +963,80 @@ def publish_payments(rows: list):
     when it moves further. The bounds are the contract,
     not a significance test."""
     return [{"pay": row["pay"]} for row in rows]
+
+
+# Next token candidates for two prompts, probabilities summing
+# to 1 per prompt. Nucleus truncation at top_p 0.9 keeps the
+# smallest set of highest probability candidates reaching 0.9
+# of the mass per prompt and renormalizes the kept values to
+# sum to 1. Dropping the candidate that crosses 0.9 samples
+# from less mass than stated, keeping one more samples from
+# more, and forgetting to renormalize leaves the kept values
+# summing to the kept mass, so a sampler or a logprob computed
+# from them is biased with no error anywhere.
+NEXT_TOKEN_CANDIDATES = [
+    {"prompt": "prompt-1", "token": "the", "prob": 0.50},
+    {"prompt": "prompt-1", "token": "a", "prob": 0.30},
+    {"prompt": "prompt-1", "token": "one", "prob": 0.12},
+    {"prompt": "prompt-1", "token": "this", "prob": 0.08},
+    {"prompt": "prompt-2", "token": "yes", "prob": 0.45},
+    {"prompt": "prompt-2", "token": "no", "prob": 0.45},
+    {"prompt": "prompt-2", "token": "maybe", "prob": 0.10},
+]
+
+_nucleus = nucleus_contract(
+    renormalized_col="renorm", group_col="prompt",
+    top_p=0.9, name="truncate_nucleus")
+
+
+def _truncate_nucleus_ensures(rows, result):
+    # Nucleus alone judges the output against the
+    # probabilities the output itself carries, so a step
+    # that rewrites the probabilities and truncates the
+    # rewrite would pass. Conservation is the other half,
+    # as in the rolling and lag examples above.
+    if not isinstance(result, list) \
+            or len(result) != len(rows):
+        return False
+    if any({key: row[key] for key in rows[i]} != rows[i]
+           for i, row in enumerate(result)):
+        return False
+    return _nucleus.ensures(rows, result)
+
+
+@contract(requires=_nucleus.requires,
+          ensures=_truncate_nucleus_ensures,
+          name="truncate_nucleus")
+def truncate_nucleus(rows: list):
+    """Truncate each prompt's candidates to the nucleus at
+    top_p 0.9 and renormalize. The contract recomputes the
+    kept mass, the boundary candidate, and every
+    renormalized value, so dropping the crossing candidate,
+    keeping one candidate too many, keeping a low
+    probability candidate over a higher one, and forgetting
+    to renormalize fail naming the prompt and the masses
+    instead of quietly sampling from a different
+    distribution than the one stated."""
+    kept_rows = set()
+    prompts = {}
+    for i, row in enumerate(rows):
+        prompts.setdefault(row["prompt"], []).append(i)
+    for indexes in prompts.values():
+        mass = 0.0
+        for i in sorted(indexes,
+                        key=lambda j: -rows[j]["prob"]):
+            if mass >= 0.9:
+                break
+            kept_rows.add(i)
+            mass += rows[i]["prob"]
+    kept_mass = {}
+    for i in kept_rows:
+        prompt = rows[i]["prompt"]
+        kept_mass[prompt] = kept_mass.get(prompt, 0.0) \
+            + rows[i]["prob"]
+    return [{**row,
+             "kept": i in kept_rows,
+             "renorm": (row["prob"]
+                        / kept_mass[row["prompt"]]
+                        if i in kept_rows else 0.0)}
+            for i, row in enumerate(rows)]

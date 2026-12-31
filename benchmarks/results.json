@@ -1,6 +1,6 @@
 {
-  "caught": 57,
-  "total": 57,
+  "caught": 60,
+  "total": 60,
   "variants": [
     {
       "variant": "cap rounds up",
@@ -1553,6 +1553,64 @@
         "max_total_variation": "0.25",
         "max_share_shift_category": "'card'",
         "max_share_shift": "0.48"
+      }
+    },
+    {
+      "variant": "nucleus crossing dropped",
+      "detected": true,
+      "verdict": "FAILED",
+      "cases_run": 7,
+      "counterexample": {
+        "reason": "nucleus truncation: kept mass below top_p (the candidate that crosses the threshold was dropped, or the truncation ran before the probabilities were final)",
+        "group": "'prompt-1'",
+        "candidates": 4,
+        "kept": 2,
+        "top_p": "0.9",
+        "total_mass": "1.0",
+        "kept_mass": "0.8",
+        "dropped_mass": "0.2",
+        "most_probable_dropped_row": 2,
+        "most_probable_dropped_prob": "0.12"
+      }
+    },
+    {
+      "variant": "nucleus one candidate too many",
+      "detected": true,
+      "verdict": "FAILED",
+      "cases_run": 7,
+      "counterexample": {
+        "reason": "nucleus truncation: kept set is not minimal, removing the least probable kept candidate still reaches top_p (one candidate too many, or a kept zero probability candidate)",
+        "group": "'prompt-1'",
+        "candidates": 4,
+        "kept": 4,
+        "top_p": "0.9",
+        "total_mass": "1.0",
+        "kept_mass": "1.0",
+        "dropped_mass": "0.0",
+        "least_probable_kept_row": 3,
+        "least_probable_kept_prob": "0.08",
+        "kept_mass_without_it": "0.9199999999999999"
+      }
+    },
+    {
+      "variant": "nucleus forgets renormalization",
+      "detected": true,
+      "verdict": "FAILED",
+      "cases_run": 7,
+      "counterexample": {
+        "reason": "nucleus truncation: renormalized probability is not the candidate probability divided by the kept mass (a forgotten renormalization leaves the kept values summing to the kept mass, and a dropped candidate must carry zero)",
+        "group": "'prompt-1'",
+        "candidates": 4,
+        "kept": true,
+        "top_p": "0.9",
+        "total_mass": "1.0",
+        "kept_mass": "0.9199999999999999",
+        "dropped_mass": "0.08",
+        "row": 0,
+        "prob": "0.5",
+        "expected_renormalized": "0.5434782608695652",
+        "actual_renormalized": "0.5",
+        "tolerance": "1e-09"
       }
     }
   ]

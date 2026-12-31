@@ -142,6 +142,13 @@ when they slip:
   and a mix can walk with no label new or missing; domain
   contracts judge a stated allowed list and numeric drift
   judges numbers, so neither sees any of the three.
+- nucleus truncation: the kept candidates of a sampling
+  distribution are the smallest set of highest probability
+  candidates reaching a stated top_p, renormalized to sum
+  to 1. Dropping the crossing candidate, keeping one too
+  many, keeping a low probability candidate over a higher
+  one, and forgetting to renormalize each sample from a
+  different distribution than the one stated, silently.
 - deduplication and idempotency: a dedupe keeps exactly the
   stated occurrence of each key, in order, with its payload
   untouched, and no distinct row dropped or invented. A pipeline
@@ -9882,4 +9889,461 @@ def check_category_drift(reference, current, columns,
             f"category drift on {stats['columns']}: "
             f"reference_rows={stats['reference_rows']} "
             f"current_rows={stats['current_rows']} {summary}")
+    return report
+
+
+# --- nucleus (top-p) truncation ---------------------------------------
+# Sampling from a language model usually truncates the candidate
+# distribution first: keep the smallest set of highest probability
+# tokens whose cumulative probability reaches top_p, drop the rest,
+# and renormalize what is left so the kept probabilities sum to 1.
+# Each step breaks quietly. Excluding the token that crosses the
+# threshold keeps less mass than top_p states. Keeping one token
+# too many samples from a wider distribution than stated. Sorting
+# the wrong way, or truncating before a temperature or penalty step
+# reorders the candidates, keeps low probability tokens while
+# dropping higher ones. Forgetting to renormalize leaves kept
+# probabilities summing to the kept mass instead of 1, so every
+# downstream logprob and every sampler that assumes a distribution
+# is biased. Truncating logits as if they were probabilities
+# produces a kept set over numbers that never summed to 1 at all.
+# Domain contracts judge each probability on its own and ordering
+# contracts judge columns within a row; neither recomputes the
+# nucleus, so all of these pass both and fail here.
+#
+# The statement, per group (one decoding step, or one stated group
+# column such as a prompt id): probabilities are finite, between 0
+# and 1, and sum to 1 within the stated tolerance; the kept rows
+# carry at least top_p of the mass; no dropped row has probability
+# strictly above the least probable kept row, so a dropped token
+# tied with the boundary token is a tie either way and passes;
+# removing the least probable kept row drops the kept mass below
+# top_p, so the kept set is minimal and a kept zero probability
+# token fails; and when a renormalized column is stated, a kept
+# row carries its probability divided by the kept mass and a
+# dropped row carries zero, each within the stated tolerance.
+# Arithmetic is exact rational arithmetic over the values given,
+# with the tolerance applied to the mass, the threshold crossing,
+# and the renormalized values, because probabilities arrive as
+# floats that were rounded somewhere upstream. Whether top_p was
+# the right value, whether the probabilities themselves came from
+# the right model or the right temperature, and whether the
+# candidate list was the full vocabulary or a top-k shortlist
+# whose missing tail matters are outside what these rows can
+# settle; the report note says so.
+
+def _validate_nucleus_args(prob_col, kept_col,
+                           renormalized_col, group_col,
+                           top_p, tolerance):
+    named = [("prob_col", prob_col), ("kept_col", kept_col)]
+    if renormalized_col is not None:
+        named.append(("renormalized_col", renormalized_col))
+    if group_col is not None:
+        named.append(("group_col", group_col))
+    for name, col in named:
+        if not isinstance(col, str) or not col:
+            raise ValueError(
+                f"{name} must be a non-empty column name")
+    cols = [col for _, col in named]
+    if len(set(cols)) != len(cols):
+        raise ValueError(
+            "prob_col, kept_col, renormalized_col, and "
+            "group_col must be different columns")
+    exact_top_p = _as_fraction(top_p)
+    if exact_top_p is None or not 0 < exact_top_p <= 1:
+        raise ValueError(
+            f"top_p must be a finite number in (0, 1], got "
+            f"{top_p!r}; a nucleus holding no mass or more "
+            f"than the whole distribution states nothing")
+    exact_tolerance = _as_fraction(tolerance)
+    if exact_tolerance is None \
+            or not 0 <= exact_tolerance < 1:
+        raise ValueError(
+            f"tolerance must be a finite number in [0, 1), "
+            f"got {tolerance!r}")
+    return exact_top_p, exact_tolerance
+
+
+def _nucleus_scan(rows, prob_col, kept_col,
+                  renormalized_col, group_col,
+                  exact_tolerance):
+    """(groups, counterexample): groups maps each group key
+    (repr of the group value, or None for one distribution)
+    to its entries in row order, each entry holding the row
+    index and the exact probability, kept flag, and
+    renormalized value. Malformed rows are named, never
+    skipped, because a skipped candidate changes the mass
+    every other row is judged against."""
+    if not rows:
+        return None, {
+            "reason": "no candidate rows: an empty nucleus "
+                      "carries no evidence about the "
+                      "truncation"}
+    groups = {}
+    for i, row in enumerate(rows):
+        if not isinstance(row, dict):
+            return None, {"reason": "row is not a dict",
+                          "row": i}
+        required = [prob_col, kept_col]
+        if renormalized_col is not None:
+            required.append(renormalized_col)
+        if group_col is not None:
+            required.append(group_col)
+        for col in required:
+            if col not in row:
+                return None, {"reason": "row missing column",
+                              "row": i, "column": col}
+        prob = _as_fraction(row[prob_col])
+        if prob is None or prob < 0 \
+                or prob > 1 + exact_tolerance:
+            return None, {
+                "reason": "probability is not a finite "
+                          "number between 0 and 1 (a bool, "
+                          "NaN, infinity, a negative value, "
+                          "or a logit wearing a probability "
+                          "column name lands here)",
+                "row": i, "column": prob_col,
+                "value": repr(row[prob_col])}
+        if not isinstance(row[kept_col], bool):
+            return None, {
+                "reason": "kept flag is not a bool",
+                "row": i, "column": kept_col,
+                "value": repr(row[kept_col])}
+        renormalized = None
+        if renormalized_col is not None:
+            renormalized = _as_fraction(
+                row[renormalized_col])
+            if renormalized is None or renormalized < 0 \
+                    or renormalized > 1 + exact_tolerance:
+                return None, {
+                    "reason": "renormalized probability is "
+                              "not a finite number between "
+                              "0 and 1",
+                    "row": i, "column": renormalized_col,
+                    "value": repr(row[renormalized_col])}
+        key = None
+        if group_col is not None:
+            problem = _category_problem(row[group_col])
+            if problem is not None:
+                return None, {
+                    "reason": f"group {problem}",
+                    "row": i, "column": group_col,
+                    "value": repr(row[group_col])}
+            key = repr(row[group_col])
+        groups.setdefault(key, []).append({
+            "row": i, "prob": prob,
+            "kept": row[kept_col],
+            "renormalized": renormalized})
+    return groups, None
+
+
+def _group_nucleus(entries):
+    """Exact mass arithmetic for one distribution."""
+    kept = [e for e in entries if e["kept"]]
+    dropped = [e for e in entries if not e["kept"]]
+    kept_mass = sum((e["prob"] for e in kept), Fraction(0))
+    total_mass = sum((e["prob"] for e in entries),
+                     Fraction(0))
+    return {
+        "candidates": len(entries),
+        "kept": len(kept),
+        "total_mass": float(total_mass),
+        "kept_mass": float(kept_mass),
+        "dropped_mass": float(total_mass - kept_mass),
+        "threshold_prob": (
+            float(min(e["prob"] for e in kept))
+            if kept else None),
+        "max_dropped_prob": (
+            float(max(e["prob"] for e in dropped))
+            if dropped else None),
+        "renormalized_mass": (
+            float(sum((e["renormalized"] for e in kept),
+                      Fraction(0)))
+            if kept and kept[0]["renormalized"] is not None
+            else None),
+        "_kept_mass_exact": kept_mass,
+        "_total_mass_exact": total_mass,
+    }
+
+
+def nucleus_stats(rows, prob_col="prob", kept_col="kept",
+                  renormalized_col=None, group_col=None,
+                  top_p=0.9, tolerance=1e-9):
+    """Exact nucleus arithmetic over candidate rows,
+    computed without a verdict: per group, the candidate
+    and kept counts, the total, kept, and dropped mass,
+    the least probable kept candidate, the most probable
+    dropped candidate, and the renormalized kept mass when
+    a renormalized column is stated. Raises ValueError for
+    bad arguments or malformed rows; use ``nucleus_ok``
+    when malformed rows should be a FAILED verdict instead
+    of an exception."""
+    _, exact_tolerance = _validate_nucleus_args(
+        prob_col, kept_col, renormalized_col, group_col,
+        top_p, tolerance)
+    rows = list(rows)
+    groups, bad = _nucleus_scan(
+        rows, prob_col, kept_col, renormalized_col,
+        group_col, exact_tolerance)
+    if bad:
+        raise ValueError(
+            f"{bad['reason']} at row {bad.get('row')}")
+    per_group = {}
+    for key, entries in groups.items():
+        stats = _group_nucleus(entries)
+        del stats["_kept_mass_exact"]
+        del stats["_total_mass_exact"]
+        per_group[key] = stats
+    return {
+        "rows": len(rows),
+        "groups": len(groups),
+        "top_p": float(_as_fraction(top_p)),
+        "per_group": per_group,
+    }
+
+
+def _nucleus_verdict(rows, prob_col, kept_col,
+                     renormalized_col, group_col, top_p,
+                     tolerance):
+    """(ok, counterexample, stats). Shared by the
+    predicate, the direct checker, and the contract
+    factory so all three mean exactly the same thing by a
+    nucleus truncation."""
+    exact_top_p, exact_tolerance = _validate_nucleus_args(
+        prob_col, kept_col, renormalized_col, group_col,
+        top_p, tolerance)
+    rows = list(rows)
+    groups, bad = _nucleus_scan(
+        rows, prob_col, kept_col, renormalized_col,
+        group_col, exact_tolerance)
+    if bad:
+        return False, bad, None
+    stats = nucleus_stats(rows, prob_col, kept_col,
+                          renormalized_col, group_col,
+                          top_p, tolerance)
+    threshold = exact_top_p - exact_tolerance
+    for key, entries in groups.items():
+        group = _group_nucleus(entries)
+        kept = [e for e in entries if e["kept"]]
+        dropped = [e for e in entries if not e["kept"]]
+        evidence = {
+            "group": key,
+            "candidates": len(entries),
+            "kept": len(kept),
+            "top_p": repr(float(exact_top_p)),
+            "total_mass": repr(group["total_mass"]),
+            "kept_mass": repr(group["kept_mass"]),
+            "dropped_mass": repr(group["dropped_mass"]),
+        }
+        if abs(group["_total_mass_exact"] - 1) \
+                > exact_tolerance:
+            return False, {
+                "reason": "nucleus truncation: candidate "
+                          "probabilities do not sum to 1 "
+                          "within the stated tolerance "
+                          "(logits, unnormalized scores, or "
+                          "a truncated shortlist stated as "
+                          "the whole distribution lands "
+                          "here)",
+                **evidence,
+                "tolerance": repr(float(exact_tolerance)),
+            }, stats
+        if group["_kept_mass_exact"] < threshold:
+            crossing = max(dropped,
+                           key=lambda e: e["prob"],
+                           default=None)
+            return False, {
+                "reason": "nucleus truncation: kept mass "
+                          "below top_p (the candidate "
+                          "that crosses the threshold was "
+                          "dropped, or the truncation ran "
+                          "before the probabilities were "
+                          "final)",
+                **evidence,
+                "most_probable_dropped_row": (
+                    crossing["row"] if crossing else None),
+                "most_probable_dropped_prob": (
+                    repr(float(crossing["prob"]))
+                    if crossing else None),
+            }, stats
+        least_kept = min(kept, key=lambda e: e["prob"])
+        over = [e for e in dropped
+                if e["prob"] > least_kept["prob"]]
+        if over:
+            worst = max(over, key=lambda e: e["prob"])
+            return False, {
+                "reason": "nucleus truncation: a dropped "
+                          "candidate is more probable than "
+                          "a kept candidate (the kept set "
+                          "is not the highest probability "
+                          "candidates, as a wrong sort or "
+                          "a stale ordering produces)",
+                **evidence,
+                "dropped_row": worst["row"],
+                "dropped_prob": repr(float(worst["prob"])),
+                "least_probable_kept_row":
+                    least_kept["row"],
+                "least_probable_kept_prob":
+                    repr(float(least_kept["prob"])),
+            }, stats
+        if group["_kept_mass_exact"] \
+                - least_kept["prob"] >= threshold:
+            return False, {
+                "reason": "nucleus truncation: kept set "
+                          "is not minimal, removing the "
+                          "least probable kept candidate "
+                          "still reaches top_p (one "
+                          "candidate too many, or a kept "
+                          "zero probability candidate)",
+                **evidence,
+                "least_probable_kept_row":
+                    least_kept["row"],
+                "least_probable_kept_prob":
+                    repr(float(least_kept["prob"])),
+                "kept_mass_without_it": repr(float(
+                    group["_kept_mass_exact"]
+                    - least_kept["prob"])),
+            }, stats
+        if renormalized_col is not None:
+            kept_mass = group["_kept_mass_exact"]
+            for entry in entries:
+                expected = (entry["prob"] / kept_mass
+                            if entry["kept"]
+                            else Fraction(0))
+                if abs(entry["renormalized"] - expected) \
+                        > exact_tolerance:
+                    return False, {
+                        "reason": "nucleus truncation: "
+                                  "renormalized "
+                                  "probability is not the "
+                                  "candidate probability "
+                                  "divided by the kept "
+                                  "mass (a forgotten "
+                                  "renormalization leaves "
+                                  "the kept values summing "
+                                  "to the kept mass, and a "
+                                  "dropped candidate must "
+                                  "carry zero)",
+                        **evidence,
+                        "row": entry["row"],
+                        "kept": entry["kept"],
+                        "prob": repr(float(entry["prob"])),
+                        "expected_renormalized":
+                            repr(float(expected)),
+                        "actual_renormalized": repr(float(
+                            entry["renormalized"])),
+                        "tolerance":
+                            repr(float(exact_tolerance)),
+                    }, stats
+    return True, None, stats
+
+
+def nucleus_ok(rows, prob_col="prob", kept_col="kept",
+               renormalized_col=None, group_col=None,
+               top_p=0.9, tolerance=1e-9):
+    """Predicate form: (True, None) when every group of
+    candidate rows is a correct nucleus (top-p) truncation
+    at the stated ``top_p``, else (False, counterexample)
+    naming the first group that breaks and the evidence.
+    Probabilities sum to 1 within ``tolerance``, the kept
+    candidates carry at least ``top_p`` of the mass, no
+    dropped candidate is strictly more probable than the
+    least probable kept candidate (a tie at the boundary
+    passes either way), removing that candidate drops the
+    kept mass below ``top_p`` so the kept set is minimal,
+    and with ``renormalized_col`` stated a kept candidate
+    carries its probability divided by the kept mass and
+    a dropped candidate carries zero. A bool, NaN, or a
+    probability outside 0 to 1 fails instead of being
+    skipped. Whether ``top_p`` and the probabilities
+    themselves were the right ones is outside what these
+    rows can settle."""
+    ok, counterexample, _ = _nucleus_verdict(
+        rows, prob_col, kept_col, renormalized_col,
+        group_col, top_p, tolerance)
+    return ok, counterexample
+
+
+def nucleus_contract(prob_col="prob", kept_col="kept",
+                     renormalized_col=None, group_col=None,
+                     top_p=0.9, tolerance=1e-9,
+                     name="nucleus"):
+    """Contract for fn(rows, ...) -> rows, where the output
+    rows mark the nucleus truncation of the candidate
+    probabilities they carry. The statement is snapshotted
+    when the contract is built, so later mutation cannot
+    rewrite it, and a self-contradicting statement raises
+    ValueError there instead of failing every check later.
+    The input batch must be dict rows carrying the
+    probability column (and the group column when stated);
+    that precondition is what lets check() shrink a
+    counterexample without shrinking it into a malformed
+    batch that fails for the wrong reason. The output is
+    judged against the probabilities the output itself
+    carries, so a step that rewrites the probabilities and
+    truncates the rewrite passes here; pair it with a
+    conservation statement about the input when the
+    function is supposed to pass probabilities through, as
+    the worked example does."""
+    _validate_nucleus_args(prob_col, kept_col,
+                           renormalized_col, group_col,
+                           top_p, tolerance)
+    snapshot = copy.deepcopy(
+        (prob_col, kept_col, renormalized_col, group_col,
+         top_p, tolerance))
+    required = [prob_col]
+    if group_col is not None:
+        required.append(group_col)
+
+    def requires(rows, *rest):
+        if not isinstance(rows, list) or not rows:
+            return False
+        return all(isinstance(row, dict)
+                   and all(col in row for col in required)
+                   for row in rows)
+
+    def ensures(*args):
+        result = args[-1]
+        if not isinstance(result, list):
+            return False
+        ok, _ = nucleus_ok(result, *snapshot)
+        return ok
+
+    return Contract(requires=requires, ensures=ensures,
+                    name=name)
+
+
+def check_nucleus(rows, prob_col="prob", kept_col="kept",
+                  renormalized_col=None, group_col=None,
+                  top_p=0.9, tolerance=1e-9) -> Report:
+    """Exact nucleus truncation check over candidate rows
+    you already have. The notes carry the group count and,
+    per group, the candidate and kept counts and the kept
+    mass, so a kept mass sitting just over top_p is
+    visible. Verdict TESTED is exact over these rows and
+    silent about the next decoding step, same as the other
+    direct checkers."""
+    rows = list(rows)
+    ok, counterexample, stats = _nucleus_verdict(
+        rows, prob_col, kept_col, renormalized_col,
+        group_col, top_p, tolerance)
+    report = _direct_report(
+        "check_nucleus", ok, counterexample, len(rows),
+        "exact over the candidate rows given; whether "
+        "top_p, the probabilities, the model, and the "
+        "temperature behind them were the right ones, and "
+        "whether the candidate list was the full vocabulary "
+        "rather than a shortlist with a missing tail, are "
+        "outside what these rows can settle, and future "
+        "decoding steps are not covered")
+    if stats is not None:
+        summary = ", ".join(
+            f"group={key} candidates="
+            f"{group['candidates']} kept={group['kept']} "
+            f"kept_mass={group['kept_mass']}"
+            for key, group in stats["per_group"].items())
+        report.notes.append(
+            f"nucleus: rows={stats['rows']} "
+            f"groups={stats['groups']} "
+            f"top_p={stats['top_p']} {summary}")
     return report

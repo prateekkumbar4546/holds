@@ -1,5 +1,60 @@
 # Changelog
 
+## 0.23.0
+
+- Nucleus (top-p) truncation contracts in `holds.frames`:
+  `nucleus_ok`, `nucleus_contract`, and `check_nucleus`
+  verify that the kept candidates of a sampling
+  distribution are the smallest set of highest
+  probability candidates reaching a stated `top_p`, per
+  group when a group column is stated, renormalized to
+  sum to 1 when a renormalized column is stated. Domain
+  contracts judge each probability on its own and
+  ordering contracts judge columns within a row; neither
+  recomputes the nucleus, so dropping the candidate that
+  crosses the threshold, keeping one candidate too many,
+  keeping a low probability candidate over a higher one,
+  forgetting to renormalize (which leaves the kept
+  values summing to the kept mass and biases every
+  sampler and logprob computed from them), and
+  truncating logits or other numbers that never summed
+  to 1 passed both and fail here, naming the group, the
+  masses, and the boundary rows. A tie at the boundary
+  passes either way, a kept zero probability candidate
+  is not minimal, an empty candidate list fails as no
+  evidence, and a bool, NaN, or a probability outside 0
+  to 1 fails instead of being skipped. Arithmetic is
+  exact rational arithmetic with a stated tolerance
+  (default 1e-9) on the mass, the threshold crossing,
+  and the renormalized values, because probabilities
+  arrive rounded; a `top_p` outside (0, 1] or a
+  tolerance outside [0, 1) raises ValueError instead of
+  stating nothing. `nucleus_stats` reports the candidate
+  and kept counts, the total, kept, and dropped mass,
+  the boundary probabilities, and the renormalized kept
+  mass per group, without a verdict. Whether `top_p`
+  and the probabilities were the right ones, and whether
+  the candidate list was the full vocabulary or a
+  shortlist with a missing tail, are outside what these
+  rows can settle; the report note says so.
+- Worked example: next token candidates for two prompts
+  truncated to their nucleus at top_p 0.9 and
+  renormalized, with conservation of the input
+  probabilities, in `examples/dataframe_contracts.py`.
+- Seeded-bug benchmark: three nucleus truncation faults
+  added (crossing candidate dropped, one candidate too
+  many, renormalization forgotten), 60 of 60 caught.
+  Seeded random eval in the tests: 300 seeded
+  distributions over 3 to 12 candidates with top_p
+  between 0.5 and 0.99 truncated correctly pass 300 of
+  300, dropping the crossing candidate is detected in
+  300 of 300 cases, and keeping one candidate too many
+  and forgetting to renormalize are each detected in
+  284 of 284 cases where the output differs from the
+  correct one beyond the stated tolerance.
+- Tests: 543 total (18 new nucleus truncation tests), 4
+  SMT tests skip when z3-solver is absent.
+
 ## 0.22.0
 
 - Categorical drift contracts in `holds.frames`:

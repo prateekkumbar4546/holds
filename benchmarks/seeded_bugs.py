@@ -1,7 +1,7 @@
 """Seeded-bug benchmark: can contract checking catch plausible but
 wrong implementations?
 
-Fifty-seven buggy variants: twelve of the case-study components,
+Sixty buggy variants: twelve of the case-study components,
 each the kind of mistake a fast implementation makes (rounding
 the wrong way, sorting away the median anchor, dropping a chunk
 boundary row, and so on), three batch transforms that drift
@@ -36,7 +36,10 @@ copy the current day, borrow yesterday across stores, or
 fill the warm-up with zero, and three payment batches that
 rename a method upstream, drop a method entirely, or let
 the mix walk toward one method while every label stays
-plausible on its own. Each
+plausible on its own, and three nucleus truncations that
+drop the crossing candidate, keep one candidate too many,
+or forget to renormalize while every kept probability
+stays plausible on its own. Each
 variant is checked against the same contract as the correct
 version. Detection means a concrete counterexample was found.
 
@@ -58,7 +61,7 @@ from holds import (Contract, check, check_as_of_join,
                    check_foreign_key, check_freshness,
                    check_implication, check_interval,
                    check_monotonic, check_ordering,
-                   check_lag, check_reconciliation,
+                   check_lag, check_nucleus, check_reconciliation,
                    check_rolling,
                    check_schema_evolution, ints,
                    lists_of_ints,
@@ -74,6 +77,7 @@ from dataframe_contracts import (CHECKOUT_RULES, CHECKOUTS,
                                  PRICE_HISTORY,
                                  PRICE_ORDERS,
                                  PRICES,
+                                 NEXT_TOKEN_CANDIDATES,
                                  REFERENCE_PAYMENTS,
                                  READING_SPEC, READINGS,
                                  REFERENCE_MINUTES,
@@ -93,7 +97,8 @@ from dataframe_contracts import (CHECKOUT_RULES, CHECKOUTS,
                                  price_orders,
                                  publish_order_schema,
                                  publish_readings,
-                                 publish_shipments)
+                                 publish_shipments,
+                                 truncate_nucleus)
 
 CAP = cap_value_cents.__contract__
 QUANT = repair_quantiles.__contract__
@@ -113,6 +118,7 @@ PRICE_ORDERS_CONTRACT = price_orders.__contract__
 SALES_CONTRACT = add_trailing_sales.__contract__
 PREV_DAY_CONTRACT = add_prev_day_sales.__contract__
 PAYMENTS_CONTRACT = publish_payments.__contract__
+NUCLEUS_CONTRACT = truncate_nucleus.__contract__
 
 
 def cap_rounds_up(equity, bps):
@@ -719,6 +725,41 @@ def payments_report(transform):
         max_total_variation=0.25)
 
 
+def nucleus_crossing_dropped(rows):
+    # The candidate that crosses top_p is excluded, so
+    # prompt-1 keeps 0.8 of the mass at a stated 0.9.
+    out = truncate_nucleus(rows)
+    out[2]["kept"] = False
+    out[2]["renorm"] = 0.0
+    return out
+
+
+def nucleus_one_too_many(rows):
+    # Every candidate kept, renormalization redone, so
+    # only minimality names the extra tail candidate.
+    out = truncate_nucleus(rows)
+    for row in out:
+        if row["prompt"] == "prompt-1":
+            row["kept"] = True
+            row["renorm"] = row["prob"]
+    return out
+
+
+def nucleus_forgets_renorm(rows):
+    # The kept set is right and the kept values still sum
+    # to the kept mass instead of 1.
+    return [{**row, "renorm": (row["prob"] if row["kept"]
+                               else 0.0)}
+            for row in truncate_nucleus(rows)]
+
+
+def nucleus_report(transform):
+    rows = [dict(row) for row in NEXT_TOKEN_CANDIDATES]
+    return check_nucleus(
+        transform(rows), renormalized_col="renorm",
+        group_col="prompt", top_p=0.9)
+
+
 def lag_report(transform):
     rows = [dict(row) for row in SALES_DAYS]
     return check_lag(
@@ -931,6 +972,15 @@ VARIANTS = [
     ("payments mix walked",
      payments_mix_walked, PAYMENTS_CONTRACT,
      lambda: payments_report(payments_mix_walked)),
+    ("nucleus crossing dropped",
+     nucleus_crossing_dropped, NUCLEUS_CONTRACT,
+     lambda: nucleus_report(nucleus_crossing_dropped)),
+    ("nucleus one candidate too many",
+     nucleus_one_too_many, NUCLEUS_CONTRACT,
+     lambda: nucleus_report(nucleus_one_too_many)),
+    ("nucleus forgets renormalization",
+     nucleus_forgets_renorm, NUCLEUS_CONTRACT,
+     lambda: nucleus_report(nucleus_forgets_renorm)),
 ]
 
 

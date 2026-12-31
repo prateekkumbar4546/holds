@@ -89,7 +89,7 @@ It is deliberately honest about limits:
 4. CSV field round trip: quoting then decoding is identity,
    including commas, quotes, and line breaks.
 
-`examples/dataframe_contracts.py` adds twenty dataframe shaped
+`examples/dataframe_contracts.py` adds twenty-one dataframe shaped
 components over plain dict rows: group split (no group on both
 sides), time split (train strictly before the cutoff), feature
 selection (no target, no forbidden columns, nothing dropped), a
@@ -121,11 +121,13 @@ the previous three days as a feature, current day excluded
 and warm-up days null, and daily store sales carrying the
 previous day as a feature, first day per store null, and a
 payment mix published only while its categories stay within
-stated bounds of a reference batch.
+stated bounds of a reference batch, and next token
+candidates truncated to their nucleus at a stated top_p
+and renormalized to sum to 1.
 
 ## Seeded-bug benchmark
 
-`benchmarks/seeded_bugs.py` runs fifty-seven plausible but wrong
+`benchmarks/seeded_bugs.py` runs sixty plausible but wrong
 implementations against the same contracts: rounding the wrong
 way, float money math, sorting away the median anchor, dropping a
 chunk boundary, a batch shifted by a unit change, order ids cast
@@ -148,8 +150,10 @@ stores or filling its warm-up with zero, a lag feature
 forgetting its shift or borrowing yesterday across stores
 or filling its warm-up with zero, a payment batch renaming
 a method upstream or dropping a method entirely or letting
-the mix walk toward one method, and similar.
-Current result: 57 of 57 caught, each with a concrete
+the mix walk toward one method, a nucleus truncation
+dropping the crossing candidate or keeping one candidate
+too many or forgetting to renormalize, and similar.
+Current result: 60 of 60 caught, each with a concrete
 counterexample. Results in `benchmarks/results.json`.
 
 One honest note from building it: the first quantile contract
@@ -695,6 +699,39 @@ over plain dict rows, no dataframe library needed:
   label into the first is detected in 300 of 300 cases
   where its output differs from the clean batch, against a
   stated total variation bound of 0.1 in that eval.
+- Nucleus truncation: the kept candidates of a sampling
+  distribution are the smallest set of highest probability
+  candidates reaching a stated top_p, per group when a
+  group column is stated, so dropping the candidate that
+  crosses the threshold, keeping one candidate too many,
+  keeping a low probability candidate over a higher one,
+  and truncating numbers that never summed to 1 fail
+  naming the group and the masses. With a renormalized
+  column stated, a kept candidate carries its probability
+  divided by the kept mass and a dropped candidate
+  carries zero, so a forgotten renormalization, which
+  leaves the kept values summing to the kept mass and
+  biases every sampler and logprob computed from them,
+  fails naming the row and the expected value. A tie at
+  the boundary passes either way, a kept zero probability
+  candidate is not minimal, and a bool, NaN, or a
+  probability outside 0 to 1 fails instead of being
+  skipped. Arithmetic is exact rational arithmetic with a
+  stated tolerance (default 1e-9) on the mass, the
+  threshold crossing, and the renormalized values,
+  because probabilities arrive rounded. Whether top_p and
+  the probabilities were the right ones, and whether the
+  candidate list was the full vocabulary or a shortlist
+  with a missing tail, are outside what these rows can
+  settle; the report note says so. In the seeded eval
+  behind the tests, 300 seeded distributions truncated
+  correctly pass 300 of 300, dropping the crossing
+  candidate is detected in 300 of 300 cases, and keeping
+  one candidate too many and forgetting to renormalize
+  are each detected in 284 of 284 cases where the output
+  differs from the correct one beyond the stated
+  tolerance, over 3 to 12 candidates with top_p between
+  0.5 and 0.99 in that eval.
 
 Each invariant is a predicate (`is_separated`, `schema_holds`,
 `leakage_free`, `unique_keys`, `point_in_time_ok`,
@@ -704,7 +741,7 @@ Each invariant is a predicate (`is_separated`, `schema_holds`,
 `ordering_ok`, `implication_ok`, `interval_ok`,
 `monotonic_ok`, `cadence_ok`,
 `schema_evolution_ok`, `as_of_join_ok`, `rolling_ok`,
-`lag_ok`, `category_drift_ok`), a contract
+`lag_ok`, `category_drift_ok`, `nucleus_ok`), a contract
 factory for `check()`
 (`separation_contract`, `schema_contract`, `leakage_contract`,
 `unique_contract`, `point_in_time_contract`, `join_contract`,
@@ -716,7 +753,7 @@ factory for `check()`
 `interval_contract`, `monotonic_contract`,
 `cadence_contract`, `schema_evolution_contract`,
 `as_of_join_contract`, `rolling_contract`, `lag_contract`,
-`category_drift_contract`),
+`category_drift_contract`, `nucleus_contract`),
 and a direct checker for data you already have
 (`check_separation`, `check_schema`, `check_leakage`,
 `check_unique`, `check_point_in_time`, `check_join`,
@@ -726,7 +763,7 @@ and a direct checker for data you already have
 `check_implication`, `check_interval`,
 `check_monotonic`, `check_cadence`,
 `check_schema_evolution`, `check_as_of_join`,
-`check_rolling`, `check_lag`, `check_category_drift`).
+`check_rolling`, `check_lag`, `check_category_drift`, `check_nucleus`).
 `drift_stats` gives the
 per-column PSI, bin
 shares, and quantile shifts without a verdict, the way
@@ -735,7 +772,8 @@ shares, and quantile shifts without a verdict, the way
 `ordering_stats`, `implication_stats`,
 `interval_stats`, `monotonic_stats`, `cadence_stats`,
 `schema_evolution_stats`, `as_of_join_stats`,
-`rolling_stats`, `lag_stats`, and `category_drift_stats`
+`rolling_stats`, `lag_stats`, `category_drift_stats`, and
+`nucleus_stats`
 give their
 arithmetic.
 Direct checks return verdict TESTED with the row count: exact
@@ -1088,6 +1126,26 @@ shares on both sides, the unseen and vanished categories,
 and the category whose share moved most, without a
 verdict.
 
+The nucleus check, on next token candidates whose crossing
+candidate was dropped (real output):
+
+```console
+>>> check_nucleus(broken, renormalized_col="renorm",
+...               group_col="prompt", top_p=0.9).summary()
+"check_nucleus: FAILED cases=7 counterexample={'reason': 'nucleus truncation: kept mass below top_p (the candidate that crosses the threshold was dropped, or the truncation ran before the probabilities were final)', 'group': \"'prompt-1'\", 'candidates': 4, 'kept': 2, 'top_p': '0.9', 'total_mass': '1.0', 'kept_mass': '0.8', 'dropped_mass': '0.2', 'most_probable_dropped_row': 2, 'most_probable_dropped_prob': '0.12'}"
+>>> check_nucleus(truncated, renormalized_col="renorm",
+...               group_col="prompt", top_p=0.9).summary()
+'check_nucleus: TESTED cases=7'
+```
+
+Every kept probability is plausible on its own and the
+renormalized values still sum to 1 over the kept set; the
+counterexample names the prompt whose kept mass fell short
+of the stated top_p and the candidate that should have
+crossed it. `nucleus_stats` gives the candidate and kept
+counts, the kept and dropped mass, and the boundary
+probabilities per group, without a verdict.
+
 And the transformed-target check, on a feature that is the
 target doubled under a new name (real output):
 
@@ -1169,7 +1227,7 @@ If you use this software, please cite it:
 @software{holds2026,
   author = {Kumbar, Prateek Kumar},
   title = {holds: contracts for Python data code},
-  version = {0.22.0},
+  version = {0.23.0},
   year = {2026},
   url = {https://github.com/prateekkumbar4546/holds}
 }

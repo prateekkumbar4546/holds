@@ -62,7 +62,13 @@ batch: unseen categories as a share of the current batch,
 vanished categories as a share of the reference when stated,
 and total variation distance between the two mixes, so an
 upstream rename, a retired segment, and a mix that walked
-with no label new or missing fail naming the column).
+with no label new or missing fail naming the column), and nucleus truncation (the kept
+candidates of a sampling distribution are the smallest set
+of highest probability candidates reaching a stated top_p,
+renormalized to sum to 1, so dropping the crossing
+candidate, keeping one too many, keeping a low probability
+candidate over a higher one, and forgetting to renormalize
+fail naming the group and the masses).
 
 Standard library only. Runs on a laptop.
 """
@@ -148,6 +154,10 @@ from .frames import (
     category_drift_ok,
     category_drift_stats,
     check_category_drift,
+    nucleus_contract,
+    nucleus_ok,
+    nucleus_stats,
+    check_nucleus,
     schema_evolution_contract,
     schema_evolution_ok,
     schema_evolution_stats,
@@ -171,7 +181,7 @@ from .frames import (
     separation_contract,
 )
 
-__version__ = "0.22.0"
+__version__ = "0.23.0"
 __all__ = [
     "Contract",
     "ContractViolation",
@@ -270,6 +280,10 @@ __all__ = [
     "category_drift_ok",
     "category_drift_stats",
     "check_category_drift",
+    "nucleus_contract",
+    "nucleus_ok",
+    "nucleus_stats",
+    "check_nucleus",
     "join_cardinality",
     "join_contract",
     "check_join",

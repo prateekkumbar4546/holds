@@ -7,7 +7,7 @@ authors:
     given-names: Prateek Kumar
     orcid: "https://orcid.org/0009-0004-3194-6672"
 abstract: "Contracts for Python data code: prove within bounds, or get the counterexample."
-version: 0.22.0
+version: 0.23.0
 repository-code: "https://github.com/prateekkumbar4546/holds"
 url: "https://github.com/prateekkumbar4546/holds"
 date-released: 2026-12-30
