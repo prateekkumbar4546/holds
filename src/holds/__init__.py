@@ -68,7 +68,15 @@ of highest probability candidates reaching a stated top_p,
 renormalized to sum to 1, so dropping the crossing
 candidate, keeping one too many, keeping a low probability
 candidate over a higher one, and forgetting to renormalize
-fail naming the group and the masses).
+fail naming the group and the masses), and constrained
+decoding (a grammar mask applied before sampling, with
+temperature and top-p after the mask, the mask version
+pinned to the schema version, the mask recomputed per
+state, no reachable dead end or EOS trap inside the token
+budget, and forced tokens counted honestly, so a mask
+after sampling, a stale mask, version drift, an empty
+mask, unreachable EOS, and a masked token sampled fail
+naming each violation, and thin evidence is unknown).
 
 Standard library only. Runs on a laptop.
 """
@@ -158,6 +166,11 @@ from .frames import (
     nucleus_ok,
     nucleus_stats,
     check_nucleus,
+    constrained_decoding_contract,
+    constrained_decoding_ok,
+    constrained_decoding_stats,
+    check_constrained_decoding,
+    verify_constrained_decoding,
     schema_evolution_contract,
     schema_evolution_ok,
     schema_evolution_stats,
@@ -181,7 +194,7 @@ from .frames import (
     separation_contract,
 )
 
-__version__ = "0.23.0"
+__version__ = "0.24.0"
 __all__ = [
     "Contract",
     "ContractViolation",
@@ -284,6 +297,11 @@ __all__ = [
     "nucleus_ok",
     "nucleus_stats",
     "check_nucleus",
+    "constrained_decoding_contract",
+    "constrained_decoding_ok",
+    "constrained_decoding_stats",
+    "check_constrained_decoding",
+    "verify_constrained_decoding",
     "join_cardinality",
     "join_contract",
     "check_join",

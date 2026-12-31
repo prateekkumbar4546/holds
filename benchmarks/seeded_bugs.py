@@ -1,7 +1,7 @@
 """Seeded-bug benchmark: can contract checking catch plausible but
 wrong implementations?
 
-Sixty buggy variants: twelve of the case-study components,
+Sixty-three buggy variants: twelve of the case-study components,
 each the kind of mistake a fast implementation makes (rounding
 the wrong way, sorting away the median anchor, dropping a chunk
 boundary row, and so on), three batch transforms that drift
@@ -39,7 +39,11 @@ the mix walk toward one method while every label stays
 plausible on its own, and three nucleus truncations that
 drop the crossing candidate, keep one candidate too many,
 or forget to renormalize while every kept probability
-stays plausible on its own. Each
+stays plausible on its own, and three constrained
+decoding traces that sample before masking, reuse a
+stale mask, or run a mask built for the previous schema
+version while every sampled token stays plausible on
+its own. Each
 variant is checked against the same contract as the correct
 version. Detection means a concrete counterexample was found.
 
@@ -61,6 +65,7 @@ from holds import (Contract, check, check_as_of_join,
                    check_foreign_key, check_freshness,
                    check_implication, check_interval,
                    check_monotonic, check_ordering,
+                   check_constrained_decoding,
                    check_lag, check_nucleus, check_reconciliation,
                    check_rolling,
                    check_schema_evolution, ints,
@@ -77,6 +82,10 @@ from dataframe_contracts import (CHECKOUT_RULES, CHECKOUTS,
                                  PRICE_HISTORY,
                                  PRICE_ORDERS,
                                  PRICES,
+                                 JSON_MAX_TOKENS,
+                                 JSON_SCHEMA_VERSION,
+                                 JSON_STEPS,
+                                 JSON_TRANSITIONS,
                                  NEXT_TOKEN_CANDIDATES,
                                  REFERENCE_PAYMENTS,
                                  READING_SPEC, READINGS,
@@ -84,6 +93,7 @@ from dataframe_contracts import (CHECKOUT_RULES, CHECKOUTS,
                                  SALES_DAYS,
                                  SHIPMENT_CHAIN, SHIPMENTS,
                                  add_prev_day_sales,
+                                 apply_grammar_mask,
                                  add_trailing_sales,
                                  load_orders,
                                  publish_events,
@@ -119,6 +129,7 @@ SALES_CONTRACT = add_trailing_sales.__contract__
 PREV_DAY_CONTRACT = add_prev_day_sales.__contract__
 PAYMENTS_CONTRACT = publish_payments.__contract__
 NUCLEUS_CONTRACT = truncate_nucleus.__contract__
+CONSTRAINED_CONTRACT = apply_grammar_mask.__contract__
 
 
 def cap_rounds_up(equity, bps):
@@ -760,6 +771,37 @@ def nucleus_report(transform):
         group_col="prompt", top_p=0.9)
 
 
+def constrained_mask_after_sampling(rows):
+    # Sampling runs before the mask, so the token was
+    # drawn from the unmasked distribution.
+    out = apply_grammar_mask(rows)
+    out[1]["order"] = ["temperature", "sample", "mask"]
+    return out
+
+
+def constrained_stale_mask(rows):
+    # The mask computed for the colon state is reused at
+    # the value state instead of being recomputed.
+    out = apply_grammar_mask(rows)
+    out[3]["mask_state"] = out[2]["state"]
+    return out
+
+
+def constrained_version_drift(rows):
+    # The mask was built for the previous schema version.
+    out = apply_grammar_mask(rows)
+    for row in out:
+        row["mask_version"] = "json-v0"
+    return out
+
+
+def constrained_report(transform):
+    rows = [dict(row) for row in JSON_STEPS]
+    return check_constrained_decoding(
+        transform(rows), JSON_SCHEMA_VERSION,
+        JSON_MAX_TOKENS, transitions=JSON_TRANSITIONS)
+
+
 def lag_report(transform):
     rows = [dict(row) for row in SALES_DAYS]
     return check_lag(
@@ -981,6 +1023,19 @@ VARIANTS = [
     ("nucleus forgets renormalization",
      nucleus_forgets_renorm, NUCLEUS_CONTRACT,
      lambda: nucleus_report(nucleus_forgets_renorm)),
+    ("constrained mask after sampling",
+     constrained_mask_after_sampling,
+     CONSTRAINED_CONTRACT,
+     lambda: constrained_report(
+         constrained_mask_after_sampling)),
+    ("constrained stale mask",
+     constrained_stale_mask, CONSTRAINED_CONTRACT,
+     lambda: constrained_report(
+         constrained_stale_mask)),
+    ("constrained mask version drift",
+     constrained_version_drift, CONSTRAINED_CONTRACT,
+     lambda: constrained_report(
+         constrained_version_drift)),
 ]
 
 

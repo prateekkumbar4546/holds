@@ -123,11 +123,13 @@ previous day as a feature, first day per store null, and a
 payment mix published only while its categories stay within
 stated bounds of a reference batch, and next token
 candidates truncated to their nucleus at a stated top_p
-and renormalized to sum to 1.
+and renormalized to sum to 1, and a grammar constrained
+decoding trace published only while its mask runs before
+sampling and stays pinned to the schema version.
 
 ## Seeded-bug benchmark
 
-`benchmarks/seeded_bugs.py` runs sixty plausible but wrong
+`benchmarks/seeded_bugs.py` runs sixty-three plausible but wrong
 implementations against the same contracts: rounding the wrong
 way, float money math, sorting away the median anchor, dropping a
 chunk boundary, a batch shifted by a unit change, order ids cast
@@ -152,8 +154,11 @@ or filling its warm-up with zero, a payment batch renaming
 a method upstream or dropping a method entirely or letting
 the mix walk toward one method, a nucleus truncation
 dropping the crossing candidate or keeping one candidate
-too many or forgetting to renormalize, and similar.
-Current result: 60 of 60 caught, each with a concrete
+too many or forgetting to renormalize, a constrained
+decoding trace sampling before masking or reusing a stale
+mask or running a mask built for the previous schema
+version, and similar.
+Current result: 63 of 63 caught, each with a concrete
 counterexample. Results in `benchmarks/results.json`.
 
 One honest note from building it: the first quantile contract
@@ -732,6 +737,43 @@ over plain dict rows, no dataframe library needed:
   differs from the correct one beyond the stated
   tolerance, over 3 to 12 candidates with top_p between
   0.5 and 0.99 in that eval.
+- Constrained decoding: a grammar or JSON schema mask is
+  applied before sampling, with masked tokens at zero
+  probability or -inf logit in the stated probs or logits,
+  temperature and top-p after the mask, the mask version
+  pinned to the stated schema version, and the mask
+  recomputed for each state, so a mask after sampling, a
+  transform before the mask, a stale mask, version drift,
+  and a masked token sampled or still carrying mass fail
+  naming the step and state. With grammar transitions
+  stated, every reachable state must offer a valid
+  continuation and a path to EOS, the shortest EOS path
+  must fit the stated max_tokens budget from the first
+  state and from each visited state, and the trace must
+  end in EOS or an accepting state, so an empty mask
+  dead end, a trap state with no EOS path, and EOS
+  outside the budget fail naming the state. A forced
+  token, the only continuation the mask left, must carry
+  logprob zero or state a forced flag, so counting it at
+  its unmasked model logprob fails. Every violation found
+  is named, not just the first. Thin evidence (no pipeline
+  order, no mask version or mask state, no probs or
+  logits, no transitions, a trace that stops before EOS
+  with budget left) is unknown, not a pass, with the
+  missing evidence named; `verify_constrained_decoding`
+  returns pass, fail, or unknown with the full violation
+  list. Whether the grammar matches the schema it claims
+  to encode, and whether the stated transitions are the
+  real grammar rather than a simplified copy, are outside
+  what these rows can settle; the report note says so. In
+  the seeded eval behind the tests, 300 seeded simulated
+  grammars with clean traces pass 300 of 300, and mask
+  after sampling, stale mask, empty mask, unreachable
+  EOS, version drift, and masked token sampled are each
+  detected in 300 of 300 cases where the faulty trace
+  differs from the clean one. The eval masks are
+  simulated layered grammars, not a real grammar engine,
+  and that limit is stated with the numbers.
 
 Each invariant is a predicate (`is_separated`, `schema_holds`,
 `leakage_free`, `unique_keys`, `point_in_time_ok`,
@@ -741,7 +783,8 @@ Each invariant is a predicate (`is_separated`, `schema_holds`,
 `ordering_ok`, `implication_ok`, `interval_ok`,
 `monotonic_ok`, `cadence_ok`,
 `schema_evolution_ok`, `as_of_join_ok`, `rolling_ok`,
-`lag_ok`, `category_drift_ok`, `nucleus_ok`), a contract
+`lag_ok`, `category_drift_ok`, `nucleus_ok`,
+`constrained_decoding_ok`), a contract
 factory for `check()`
 (`separation_contract`, `schema_contract`, `leakage_contract`,
 `unique_contract`, `point_in_time_contract`, `join_contract`,
@@ -753,7 +796,8 @@ factory for `check()`
 `interval_contract`, `monotonic_contract`,
 `cadence_contract`, `schema_evolution_contract`,
 `as_of_join_contract`, `rolling_contract`, `lag_contract`,
-`category_drift_contract`, `nucleus_contract`),
+`category_drift_contract`, `nucleus_contract`,
+`constrained_decoding_contract`),
 and a direct checker for data you already have
 (`check_separation`, `check_schema`, `check_leakage`,
 `check_unique`, `check_point_in_time`, `check_join`,
@@ -763,7 +807,8 @@ and a direct checker for data you already have
 `check_implication`, `check_interval`,
 `check_monotonic`, `check_cadence`,
 `check_schema_evolution`, `check_as_of_join`,
-`check_rolling`, `check_lag`, `check_category_drift`, `check_nucleus`).
+`check_rolling`, `check_lag`, `check_category_drift`, `check_nucleus`,
+`check_constrained_decoding`).
 `drift_stats` gives the
 per-column PSI, bin
 shares, and quantile shifts without a verdict, the way
@@ -772,8 +817,8 @@ shares, and quantile shifts without a verdict, the way
 `ordering_stats`, `implication_stats`,
 `interval_stats`, `monotonic_stats`, `cadence_stats`,
 `schema_evolution_stats`, `as_of_join_stats`,
-`rolling_stats`, `lag_stats`, `category_drift_stats`, and
-`nucleus_stats`
+`rolling_stats`, `lag_stats`, `category_drift_stats`,
+`nucleus_stats`, and `constrained_decoding_stats`
 give their
 arithmetic.
 Direct checks return verdict TESTED with the row count: exact
@@ -1146,6 +1191,32 @@ crossed it. `nucleus_stats` gives the candidate and kept
 counts, the kept and dropped mass, and the boundary
 probabilities per group, without a verdict.
 
+The constrained decoding check, on a JSON object trace
+whose mask at the value step was computed for the colon
+state and reused (real output):
+
+```console
+>>> check_constrained_decoding(broken, JSON_SCHEMA_VERSION,
+...                            JSON_MAX_TOKENS,
+...                            transitions=JSON_TRANSITIONS).summary()
+"check_constrained_decoding: FAILED cases=6 counterexample={'kind': 'stale_mask', 'reason': 'constrained decoding: mask was computed for a different state than the one sampled from (stale mask reused after a token)', 'step': 3, 'mask_state': \"'colon_name'\", 'state': \"'name_value'\", 'sampled': '\\'\"ada\"\\'', 'violation_count': 1, 'violations': [{'kind': 'stale_mask', 'reason': 'constrained decoding: mask was computed for a different state than the one sampled from (stale mask reused after a token)', 'step': 3, 'mask_state': \"'colon_name'\", 'state': \"'name_value'\", 'sampled': '\\'\"ada\"\\''}], 'missing_evidence': []}"
+>>> check_constrained_decoding(trace, JSON_SCHEMA_VERSION,
+...                            JSON_MAX_TOKENS,
+...                            transitions=JSON_TRANSITIONS).summary()
+'check_constrained_decoding: TESTED cases=6'
+```
+
+Every sampled token fits the grammar and the output is
+valid JSON; the counterexample still names the step whose
+mask was stale, because a mask reused from the previous
+state forbids and allows the wrong tokens on the next
+grammar change even when this trace got lucky.
+`constrained_decoding_stats` gives the steps, states
+visited and reachable, forced steps, smallest allowed
+set, EOS step, and shortest EOS path without a verdict,
+and `verify_constrained_decoding` returns pass, fail, or
+unknown with every violation named.
+
 And the transformed-target check, on a feature that is the
 target doubled under a new name (real output):
 
@@ -1227,7 +1298,7 @@ If you use this software, please cite it:
 @software{holds2026,
   author = {Kumbar, Prateek Kumar},
   title = {holds: contracts for Python data code},
-  version = {0.23.0},
+  version = {0.24.0},
   year = {2026},
   url = {https://github.com/prateekkumbar4546/holds}
 }

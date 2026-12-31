@@ -9,15 +9,18 @@ windows over the stated previous rows of each group, and a
 payment mix published only while its categories stay within
 stated bounds of a reference batch, and next token candidates
 truncated to their nucleus at a stated top_p and renormalized,
-checked with holds.frames.
+and a grammar constrained decoding trace whose mask runs
+before sampling, checked with holds.frames.
 
 The split functions are ordinary code. The contract next to each
 one is the part a reviewer reads: no id, group, or time leakage
 across the split, and no target among the features.
 """
+import math
 import zlib
 
 from holds import (aggregation_contract, as_of_join_contract,
+                   constrained_decoding_contract,
                    cadence_contract, category_drift_contract,
                    contract, dedupe_contract, domain_contract,
                    drift_contract,
@@ -1040,3 +1043,118 @@ def truncate_nucleus(rows: list):
                         / kept_mass[row["prompt"]]
                         if i in kept_rows else 0.0)}
             for i, row in enumerate(rows)]
+
+
+# A grammar constrained decoding trace for a small JSON
+# object. The grammar states which tokens may continue each
+# state; the mask forbids the rest before sampling, so a
+# token the model prefers but the grammar forbids (the colon
+# at the key step, the closing brace before a value) carries
+# zero probability after masking however high its raw logit
+# was. Temperature and top-p run after the mask. The mask is
+# recomputed for every state and pinned to the schema
+# version, forced tokens (the opening brace, the colon, EOS)
+# carry logprob zero, and EOS is reachable from every state
+# inside the token budget.
+JSON_SCHEMA_VERSION = "json-v1"
+JSON_MAX_TOKENS = 12
+JSON_TRANSITIONS = {
+    "start": {"{": "key_or_end"},
+    "key_or_end": {'"name"': "colon_name",
+                   '"age"': "colon_age",
+                   "}": "end"},
+    "colon_name": {":": "name_value"},
+    "colon_age": {":": "age_value"},
+    "name_value": {'"ada"': "comma_or_end",
+                   '"grace"': "comma_or_end"},
+    "age_value": {"36": "comma_or_end",
+                  "41": "comma_or_end"},
+    "comma_or_end": {",": "key_or_end", "}": "end"},
+    "end": {"<eos>": "done"},
+    "done": {},
+}
+JSON_STEPS = [
+    {"state": "start", "allowed": ["{"],
+     "sampled": "{",
+     "raw_logits": {"{": 1.0, '"name"': 2.0, "}": 0.0}},
+    {"state": "key_or_end",
+     "allowed": ['"name"', '"age"', "}"],
+     "sampled": '"name"',
+     "raw_logits": {'"name"': 2.0, '"age"': 1.0,
+                    "}": -1.0, ":": 5.0}},
+    {"state": "colon_name", "allowed": [":"],
+     "sampled": ":",
+     "raw_logits": {":": 0.5, '"ada"': 3.0}},
+    {"state": "name_value",
+     "allowed": ['"ada"', '"grace"'],
+     "sampled": '"ada"',
+     "raw_logits": {'"ada"': 1.5, '"grace"': 0.5,
+                    "}": 4.0}},
+    {"state": "comma_or_end", "allowed": [",", "}"],
+     "sampled": "}",
+     "raw_logits": {",": 0.0, "}": 1.0,
+                    '"age"': 2.5}},
+    {"state": "end", "allowed": ["<eos>"],
+     "sampled": "<eos>",
+     "raw_logits": {"<eos>": 0.0, "{": 3.0}},
+]
+
+_constrained = constrained_decoding_contract(
+    JSON_SCHEMA_VERSION, JSON_MAX_TOKENS,
+    transitions=JSON_TRANSITIONS,
+    name="apply_grammar_mask")
+
+
+def _apply_grammar_mask_ensures(rows, result):
+    # The constrained decoding contract judges the trace
+    # it is handed, so a step that rewrites the state,
+    # the allowed set, or the sampled token and then
+    # masks the rewrite would pass. Conservation is the
+    # other half, as in the nucleus example above.
+    if not isinstance(result, list) \
+            or len(result) != len(rows):
+        return False
+    if any({key: row[key] for key in rows[i]} != rows[i]
+           for i, row in enumerate(result)):
+        return False
+    return _constrained.ensures(rows, result)
+
+
+@contract(requires=_constrained.requires,
+          ensures=_apply_grammar_mask_ensures,
+          name="apply_grammar_mask")
+def apply_grammar_mask(rows: list):
+    """Apply the grammar mask before sampling and state
+    the evidence: the pipeline order, the mask version
+    pinned to the schema version, the state each mask was
+    computed for, and the probabilities after masking, in
+    which masked tokens carry zero however high their raw
+    logit was. The contract fails naming each violation
+    when the mask runs after sampling, temperature or
+    top-p runs before the mask, the mask is stale or
+    built for another schema version, a reachable state
+    dead-ends or cannot reach EOS inside the budget, a
+    masked token is sampled, or a forced token is counted
+    at its unmasked logprob."""
+    trace = []
+    for row in rows:
+        allowed = list(row["allowed"])
+        weights = {token: math.exp(row["raw_logits"][token])
+                   for token in allowed}
+        total = sum(weights.values())
+        probs = {token: (weights[token] / total
+                         if token in weights else 0.0)
+                 for token in row["raw_logits"]}
+        trace.append({
+            **row,
+            "order": ["mask", "temperature", "top_p",
+                      "sample"],
+            "mask_version": JSON_SCHEMA_VERSION,
+            "mask_state": row["state"],
+            "probs": probs,
+            "forced": len(allowed) == 1,
+            "logprob": math.log(probs[row["sampled"]]),
+            "next_state": JSON_TRANSITIONS[
+                row["state"]][row["sampled"]],
+        })
+    return trace

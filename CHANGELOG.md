@@ -1,5 +1,61 @@
 # Changelog
 
+## 0.24.0
+
+- Constrained decoding (grammar mask) contracts in
+  `holds.frames`: `verify_constrained_decoding`,
+  `constrained_decoding_ok`,
+  `constrained_decoding_contract`, and
+  `check_constrained_decoding` verify a decoding trace
+  against a stated schema version and token budget. The
+  mask must run before sampling with masked tokens at
+  zero probability or -inf logit in the stated probs or
+  logits (a finite logit at or below -50 counts as
+  -inf), temperature and top-p must run after the mask,
+  the mask version must stay pinned to the schema
+  version, and the mask must be recomputed for each
+  state, so a mask after sampling, a transform before
+  the mask, a stale mask, version drift, and a masked
+  token sampled or still carrying mass fail naming the
+  step and state. With grammar transitions stated, every
+  reachable state must offer a valid continuation and a
+  path to EOS, the shortest EOS path must fit the stated
+  max_tokens budget from the first state and from each
+  visited state, allowed tokens must have a transition,
+  and the trace must end in EOS or an accepting state,
+  so an empty mask dead end, a trap state, and EOS
+  outside the budget fail naming the state. A forced
+  token must carry logprob zero or state a forced flag.
+  Every violation found is named, not just the first.
+  Thin evidence (no pipeline order, no mask version or
+  mask state, no probs or logits, no transitions, a
+  prefix that stops before EOS) returns unknown with the
+  missing evidence named, never a pass; malformed steps
+  fail. `constrained_decoding_stats` reports steps,
+  states visited and reachable, forced steps, the
+  smallest allowed set, the EOS step, and the shortest
+  EOS path, without a verdict. Whether the grammar
+  matches the schema it claims to encode, and whether
+  the stated transitions are the real grammar rather
+  than a simplified copy, are outside what these rows
+  can settle; the report note says so.
+- Worked example: a grammar constrained JSON object
+  trace with the mask applied before sampling and the
+  input steps conserved, in
+  `examples/dataframe_contracts.py`.
+- Seeded-bug benchmark: three constrained decoding
+  faults added (mask after sampling, stale mask, mask
+  version drift), 63 of 63 caught. Seeded random eval
+  in the tests: 300 seeded simulated layered grammars
+  with clean traces pass 300 of 300, and mask after
+  sampling, stale mask, empty mask, unreachable EOS,
+  version drift, and masked token sampled are each
+  detected in 300 of 300 cases where the faulty trace
+  differs from the clean one. The eval masks are
+  simulated, not a real grammar engine.
+- Tests: 562 total (19 new constrained decoding
+  tests), 4 SMT tests skip when z3-solver is absent.
+
 ## 0.23.0
 
 - Nucleus (top-p) truncation contracts in `holds.frames`:

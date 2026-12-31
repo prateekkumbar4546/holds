@@ -149,6 +149,14 @@ when they slip:
   many, keeping a low probability candidate over a higher
   one, and forgetting to renormalize each sample from a
   different distribution than the one stated, silently.
+- constrained decoding: a grammar mask is applied before
+  sampling (masked tokens at zero probability or -inf logit),
+  temperature and top-p run after the mask, the mask version
+  is pinned to the schema version, the mask is recomputed
+  for each state instead of reused stale, no reachable state
+  dead-ends or traps generation away from EOS inside the
+  token budget, and forced tokens are counted at logprob
+  zero or flagged. Thin evidence is unknown, not a pass.
 - deduplication and idempotency: a dedupe keeps exactly the
   stated occurrence of each key, in order, with its payload
   untouched, and no distinct row dropped or invented. A pipeline
@@ -10346,4 +10354,1070 @@ def check_nucleus(rows, prob_col="prob", kept_col="kept",
             f"nucleus: rows={stats['rows']} "
             f"groups={stats['groups']} "
             f"top_p={stats['top_p']} {summary}")
+    return report
+
+
+# --- constrained decoding (grammar mask) ------------------------------
+# Constrained decoding promises output that fits a grammar or a
+# JSON schema: at each step a mask built from the grammar state
+# forbids every token that cannot continue a valid output, and
+# sampling happens only over what is left. Each part breaks
+# quietly. A mask applied after sampling, or temperature and
+# top-p applied before the mask, samples from a distribution
+# the grammar never approved. A mask built for a previous schema
+# version enforces last month's shape. A stale mask, computed
+# for the previous state and reused, forbids the right tokens
+# and allows the wrong ones. A mask that empties the vocabulary
+# dead-ends generation mid-output, and a grammar state with no
+# path to EOS inside the token budget truncates instead of
+# finishing. A forced token, the only continuation the mask
+# left, counted at its unmasked model logprob makes a sequence
+# look far less likely than the constrained distribution says.
+# Nucleus contracts judge a kept set against top_p and domain
+# contracts judge values one at a time; neither recomputes the
+# mask discipline, so all of these pass both and fail here.
+#
+# The statement, over a trace of decoding steps (plain dicts):
+# each step states its grammar ``state``, the ``allowed``
+# tokens the mask left, and the ``sampled`` token. Evidence
+# fields state how the step was produced: ``order`` (the
+# pipeline steps, mask before temperature and top-p before
+# sampling), ``mask_version`` pinned to the stated schema
+# version, ``mask_state`` naming the state the mask was
+# computed for, and ``probs`` or ``logits`` after masking, in
+# which a masked token carries zero probability or a -inf
+# logit (a finite logit at or below -50 counts as -inf, since
+# engines that add a large negative bias mean the same thing).
+# With grammar ``transitions`` stated (state to token to next
+# state), every reachable state must offer a valid
+# continuation and a path to EOS, the shortest EOS path from
+# the first state and from each visited state must fit the
+# stated ``max_tokens`` budget, allowed tokens must have a
+# transition from the state, and the trace must end in EOS or
+# an accepting state within the budget. A forced step (the
+# mask left one token, or the step states ``forced``) must
+# carry a logprob of zero, the honest value under the mask,
+# or state ``forced_flagged`` so the accounting excludes it
+# on purpose.
+#
+# Verdicts name the evidence honestly. A step that breaks a
+# stated rule is a violation, and every violation found is
+# named, not just the first. Missing evidence (no order, no
+# mask version, no mask state, no probs or logits, no
+# transitions, a trace that stops before EOS with budget
+# left) is unknown, not a pass: the trace does not carry
+# enough to settle the statement. Malformed steps (a missing
+# state, allowed list, or sampled token, a bool where a
+# number belongs, a NaN probability) fail, because a trace
+# that cannot be read is not thin evidence, it is wrong.
+# Whether the grammar itself matches the schema it claims to
+# encode, and whether the stated transitions are the real
+# grammar rather than a simplified copy, are outside what
+# these rows can settle; the report note says so.
+
+_MASK_ORDER_ALIASES = {
+    "mask": "mask",
+    "grammar_mask": "mask",
+    "schema_mask": "mask",
+    "apply_mask": "mask",
+    "constrained_mask": "mask",
+    "sample": "sample",
+    "sampling": "sample",
+    "draw": "sample",
+    "choose": "sample",
+    "temperature": "temperature",
+    "temp": "temperature",
+    "top_p": "top_p",
+    "topp": "top_p",
+    "nucleus": "top_p",
+}
+
+# A masked logit at or below this is numerically zero
+# probability, the large negative bias some engines add
+# instead of -inf.
+_MASKED_LOGIT_FLOOR = -50.0
+
+
+def _is_token(value):
+    return isinstance(value, (str, int)) \
+        and not isinstance(value, bool) \
+        and value != ""
+
+
+def _validate_constrained_args(schema_version, max_tokens,
+                               eos_token, transitions,
+                               accept_states, tolerance):
+    if not _is_token(schema_version):
+        raise ValueError(
+            "schema_version must be a non-empty string or "
+            f"an int, got {schema_version!r}; the mask is "
+            "pinned to it, so it has to name a version")
+    if isinstance(max_tokens, bool) \
+            or not isinstance(max_tokens, int) \
+            or max_tokens < 1:
+        raise ValueError(
+            f"max_tokens must be a positive int, got "
+            f"{max_tokens!r}")
+    if not _is_token(eos_token):
+        raise ValueError(
+            f"eos_token must be a token (string or int), "
+            f"got {eos_token!r}")
+    exact_tolerance = _as_fraction(tolerance)
+    if exact_tolerance is None \
+            or not 0 <= exact_tolerance < 1:
+        raise ValueError(
+            f"tolerance must be a finite number in [0, 1), "
+            f"got {tolerance!r}")
+    graph = None
+    if transitions is not None:
+        if not isinstance(transitions, dict) \
+                or not transitions:
+            raise ValueError(
+                "transitions must be a non-empty dict of "
+                "state to token to next state")
+        graph = {}
+        for state, edges in transitions.items():
+            if not _is_token(state):
+                raise ValueError(
+                    f"transition state {state!r} is not a "
+                    "state name (string or int)")
+            if isinstance(edges, dict):
+                pairs = list(edges.items())
+            else:
+                try:
+                    pairs = [tuple(pair) for pair in edges]
+                except TypeError:
+                    raise ValueError(
+                        f"transitions for state {state!r} "
+                        "must be a dict of token to next "
+                        "state or pairs of the two")
+            graph[state] = {}
+            for pair in pairs:
+                if len(pair) != 2:
+                    raise ValueError(
+                        f"transition {pair!r} in state "
+                        f"{state!r} is not a token and "
+                        "next state pair")
+                token, next_state = pair
+                if not _is_token(token) \
+                        or not _is_token(next_state):
+                    raise ValueError(
+                        f"transition {pair!r} in state "
+                        f"{state!r} names a token or state "
+                        "that is not a string or int")
+                if token in graph[state]:
+                    raise ValueError(
+                        f"state {state!r} states token "
+                        f"{token!r} twice with different "
+                        "next states")
+                graph[state][token] = next_state
+    accepting = set()
+    if accept_states is not None:
+        for state in accept_states:
+            if not _is_token(state):
+                raise ValueError(
+                    f"accept state {state!r} is not a "
+                    "state name (string or int)")
+            accepting.add(state)
+    return graph, accepting, exact_tolerance
+
+
+def _eos_distances(graph, eos_token, accepting):
+    """Shortest token count from each state to termination:
+    0 for an accepting state, 1 for a state that can sample
+    EOS next, else one plus the best next state. States
+    with no path to EOS are absent."""
+    distance = {}
+    frontier = []
+    for state in accepting:
+        distance[state] = 0
+        frontier.append(state)
+    for state, edges in graph.items():
+        if eos_token in edges and state not in distance:
+            distance[state] = 1
+            frontier.append(state)
+    predecessors = {}
+    for state, edges in graph.items():
+        for token, next_state in edges.items():
+            if token != eos_token:
+                predecessors.setdefault(
+                    next_state, []).append(state)
+    queue = sorted(frontier, key=lambda s: distance[s])
+    while queue:
+        state = queue.pop(0)
+        for previous in predecessors.get(state, ()):
+            if previous not in distance:
+                distance[previous] = distance[state] + 1
+                queue.append(previous)
+    return distance
+
+
+def _reachable_states(graph, start, eos_token):
+    """(reachable, post_eos): states reachable from start,
+    and the subset first reached by sampling EOS, which are
+    terminal and need no outgoing continuation."""
+    reachable = {start}
+    post_eos = set()
+    frontier = [start]
+    while frontier:
+        state = frontier.pop()
+        for token, next_state in graph.get(state, {}).items():
+            if next_state not in reachable:
+                reachable.add(next_state)
+                frontier.append(next_state)
+                if token == eos_token:
+                    post_eos.add(next_state)
+    return reachable, post_eos
+
+
+def _constrained_scan(steps, schema_version, max_tokens,
+                      eos_token, graph, accepting,
+                      exact_tolerance):
+    """(violations, missing, stats). Every violation found
+    is named; missing evidence is listed separately so the
+    verdict can be unknown instead of a pass."""
+    violations = []
+    missing = []
+
+    def violate(kind, reason, step=None, **evidence):
+        entry = {"kind": kind, "reason": reason,
+                 "step": step}
+        entry.update(evidence)
+        violations.append(entry)
+
+    def miss(what, step=None):
+        entry = what if step is None \
+            else f"step {step}: {what}"
+        if entry not in missing:
+            missing.append(entry)
+
+    if not steps:
+        miss("no decoding steps: an empty trace carries "
+             "no evidence about the mask")
+        return violations, missing, {
+            "steps": 0, "states_visited": 0,
+            "reachable_states": None, "forced_steps": 0,
+            "min_allowed": None, "max_allowed": None,
+            "masked_mentions": 0, "eos_step": None,
+            "shortest_eos_path": None,
+        }
+
+    tolerance = float(exact_tolerance)
+    forced_steps = 0
+    masked_mentions = 0
+    allowed_counts = []
+    states_visited = []
+    eos_step = None
+    terminated = False
+
+    if len(steps) > max_tokens:
+        violate(
+            "exceeds_max_tokens",
+            "constrained decoding: trace runs past the "
+            "stated max_tokens budget",
+            steps=len(steps), max_tokens=max_tokens)
+
+    for i, row in enumerate(steps):
+        if not isinstance(row, dict):
+            violate("malformed_step",
+                    "constrained decoding: step is not a "
+                    "dict", step=i,
+                    value=repr(row))
+            continue
+        core = [col for col in ("state", "allowed",
+                                "sampled")
+                if col not in row]
+        if core:
+            violate("malformed_step",
+                    "constrained decoding: step missing "
+                    "core field", step=i, column=core[0])
+            continue
+        state, allowed, sampled = (row["state"],
+                                   row["allowed"],
+                                   row["sampled"])
+        if not _is_token(state) \
+                or not _is_token(sampled):
+            violate("malformed_step",
+                    "constrained decoding: state and "
+                    "sampled must be tokens (string or "
+                    "int)", step=i, state=repr(state),
+                    sampled=repr(sampled))
+            continue
+        if isinstance(allowed, (str, bytes)) \
+                or not isinstance(allowed,
+                                  (list, tuple, set,
+                                   frozenset)):
+            violate("malformed_step",
+                    "constrained decoding: allowed must "
+                    "be a list of tokens the mask left",
+                    step=i, allowed=repr(allowed))
+            continue
+        allowed = list(allowed)
+        bad_tokens = [t for t in allowed
+                      if not _is_token(t)]
+        if bad_tokens:
+            violate("malformed_step",
+                    "constrained decoding: allowed holds "
+                    "a value that is not a token",
+                    step=i, token=repr(bad_tokens[0]))
+            continue
+        states_visited.append(state)
+        allowed_counts.append(len(allowed))
+        allowed_set = set(allowed)
+        evidence = {"state": repr(state),
+                    "sampled": repr(sampled)}
+
+        if "step" in row and row["step"] != i:
+            violate("step_index_mismatch",
+                    "constrained decoding: stated step "
+                    "index does not match the trace "
+                    "position (reordered or stale trace)",
+                    step=i, stated_step=repr(row["step"]),
+                    **evidence)
+        if len(allowed_set) != len(allowed):
+            violate("duplicate_allowed_token",
+                    "constrained decoding: mask lists a "
+                    "token twice", step=i, **evidence)
+        if not allowed:
+            violate("empty_mask_dead_end",
+                    "constrained decoding: mask empties "
+                    "the vocabulary, no valid "
+                    "continuation exists at this state",
+                    step=i, **evidence)
+        if sampled not in allowed_set:
+            violate("masked_token_sampled",
+                    "constrained decoding: sampled token "
+                    "was masked out at this state",
+                    step=i, allowed=sorted(
+                        map(repr, allowed_set)),
+                    **evidence)
+        if eos_step is not None:
+            violate("tokens_after_eos",
+                    "constrained decoding: generation "
+                    "continues after EOS was sampled",
+                    step=i, eos_step=eos_step, **evidence)
+        if sampled == eos_token and eos_step is None:
+            eos_step = i
+
+        # Version pinning.
+        if "mask_version" not in row:
+            miss("no mask_version, so the mask cannot be "
+                 "pinned to the schema version", step=i)
+        elif not _is_token(row["mask_version"]):
+            violate("malformed_step",
+                    "constrained decoding: mask_version "
+                    "is not a version name", step=i,
+                    mask_version=repr(row["mask_version"]),
+                    **evidence)
+        elif row["mask_version"] != schema_version:
+            violate("version_drift",
+                    "constrained decoding: mask was built "
+                    "for a different schema version than "
+                    "the one stated", step=i,
+                    mask_version=repr(row["mask_version"]),
+                    schema_version=repr(schema_version),
+                    **evidence)
+        if "schema_version" in row \
+                and row["schema_version"] != schema_version:
+            violate("version_drift",
+                    "constrained decoding: step states a "
+                    "schema version different from the "
+                    "one the mask is pinned to", step=i,
+                    step_schema_version=repr(
+                        row["schema_version"]),
+                    schema_version=repr(schema_version),
+                    **evidence)
+
+        # Mask freshness.
+        if "mask_state" not in row:
+            miss("no mask_state, so a stale mask cannot "
+                 "be ruled out", step=i)
+        elif row["mask_state"] != state:
+            violate("stale_mask",
+                    "constrained decoding: mask was "
+                    "computed for a different state than "
+                    "the one sampled from (stale mask "
+                    "reused after a token)", step=i,
+                    mask_state=repr(row["mask_state"]),
+                    **evidence)
+        if "mask_step" in row and row["mask_step"] != i:
+            violate("stale_mask",
+                    "constrained decoding: mask was "
+                    "computed for a different step than "
+                    "the one sampled from (stale mask)",
+                    step=i,
+                    mask_step=repr(row["mask_step"]),
+                    **evidence)
+
+        # Pipeline order: mask, then temperature and
+        # top-p, then sampling.
+        if "order" not in row:
+            miss("no pipeline order, so mask before "
+                 "sampling cannot be settled", step=i)
+        else:
+            order = row["order"]
+            if isinstance(order, (str, bytes)) \
+                    or not isinstance(order,
+                                      (list, tuple)):
+                violate("malformed_step",
+                        "constrained decoding: order "
+                        "must be a list of pipeline "
+                        "step names", step=i,
+                        order=repr(order), **evidence)
+            else:
+                positions = {}
+                for position, name in enumerate(order):
+                    if isinstance(name, str):
+                        key = _MASK_ORDER_ALIASES.get(
+                            name.strip().lower()
+                            .replace("-", "_")
+                            .replace(" ", "_"))
+                        if key is not None \
+                                and key not in positions:
+                            positions[key] = position
+                if "sample" not in positions:
+                    miss("pipeline order does not state "
+                         "the sampling step", step=i)
+                elif "mask" not in positions:
+                    violate(
+                        "mask_not_in_order",
+                        "constrained decoding: pipeline "
+                        "order samples with no mask step "
+                        "before it", step=i,
+                        order=list(map(repr, order)),
+                        **evidence)
+                else:
+                    if positions["mask"] \
+                            > positions["sample"]:
+                        violate(
+                            "mask_after_sampling",
+                            "constrained decoding: mask "
+                            "is applied after sampling, "
+                            "so the sampled token was "
+                            "drawn from the unmasked "
+                            "distribution", step=i,
+                            order=list(map(repr, order)),
+                            **evidence)
+                    for transform in ("temperature",
+                                      "top_p"):
+                        if transform in positions \
+                                and positions[transform] \
+                                < positions["mask"]:
+                            violate(
+                                "transform_before_mask",
+                                "constrained decoding: "
+                                f"{transform} is applied "
+                                "before the grammar mask, "
+                                "so it truncates and "
+                                "reshapes the unmasked "
+                                "distribution the mask "
+                                "was meant to constrain "
+                                "first", step=i,
+                                transform=transform,
+                                order=list(
+                                    map(repr, order)),
+                                **evidence)
+                        if transform in positions \
+                                and positions[transform] \
+                                > positions["sample"]:
+                            violate(
+                                "transform_after_sampling",
+                                "constrained decoding: "
+                                f"{transform} is applied "
+                                "after sampling, where it "
+                                "cannot shape the token "
+                                "already drawn", step=i,
+                                transform=transform,
+                                order=list(
+                                    map(repr, order)),
+                                **evidence)
+
+        # Probabilities and logits after masking.
+        probs = row.get("probs")
+        logits = row.get("logits")
+        if probs is None and logits is None:
+            miss("no probs or logits after masking, so "
+                 "masked tokens carrying mass cannot be "
+                 "ruled out", step=i)
+        sampled_prob = None
+        if probs is not None:
+            if not isinstance(probs, dict):
+                violate("malformed_step",
+                        "constrained decoding: probs "
+                        "must be a dict of token to "
+                        "probability after masking",
+                        step=i, **evidence)
+                probs = None
+            else:
+                total = Fraction(0)
+                readable = True
+                for token, value in probs.items():
+                    exact = _as_fraction(value)
+                    if not _is_token(token) \
+                            or exact is None \
+                            or exact < 0 \
+                            or exact > 1 + exact_tolerance:
+                        violate(
+                            "invalid_probability",
+                            "constrained decoding: "
+                            "probability after masking "
+                            "is not a finite number "
+                            "between 0 and 1", step=i,
+                            token=repr(token),
+                            value=repr(value), **evidence)
+                        readable = False
+                        continue
+                    total += exact
+                    if token not in allowed_set:
+                        masked_mentions += 1
+                        if exact > exact_tolerance:
+                            violate(
+                                "masked_token_probability",
+                                "constrained decoding: "
+                                "masked token carries "
+                                "probability after "
+                                "masking, so it can "
+                                "still be sampled",
+                                step=i, token=repr(token),
+                                prob=repr(float(exact)),
+                                **evidence)
+                    if token == sampled:
+                        sampled_prob = exact
+                if readable and abs(total - 1) \
+                        > exact_tolerance:
+                    violate(
+                        "probabilities_do_not_sum_to_one",
+                        "constrained decoding: "
+                        "probabilities after masking "
+                        "do not sum to 1 within the "
+                        "stated tolerance", step=i,
+                        total_prob=repr(float(total)),
+                        **evidence)
+                if sampled in probs \
+                        and sampled_prob is not None \
+                        and sampled_prob <= exact_tolerance:
+                    violate(
+                        "sampled_zero_probability",
+                        "constrained decoding: sampled "
+                        "token carries zero probability "
+                        "after masking", step=i,
+                        **evidence)
+        if logits is not None:
+            if not isinstance(logits, dict):
+                violate("malformed_step",
+                        "constrained decoding: logits "
+                        "must be a dict of token to "
+                        "logit after masking", step=i,
+                        **evidence)
+            else:
+                finite_allowed = False
+                for token, value in logits.items():
+                    if not _is_token(token) \
+                            or isinstance(value, bool) \
+                            or not isinstance(
+                                value, (int, float,
+                                        Decimal, Fraction)):
+                        violate(
+                            "invalid_logit",
+                            "constrained decoding: "
+                            "logit after masking is "
+                            "not a number", step=i,
+                            token=repr(token),
+                            value=repr(value), **evidence)
+                        continue
+                    number = float(value)
+                    if math.isnan(number) \
+                            or number == math.inf:
+                        violate(
+                            "invalid_logit",
+                            "constrained decoding: "
+                            "logit after masking is "
+                            "NaN or +inf", step=i,
+                            token=repr(token),
+                            value=repr(value), **evidence)
+                        continue
+                    if token in allowed_set \
+                            and number > _MASKED_LOGIT_FLOOR:
+                        finite_allowed = True
+                    if token not in allowed_set:
+                        masked_mentions += 1
+                        if number > _MASKED_LOGIT_FLOOR:
+                            violate(
+                                "masked_token_logit",
+                                "constrained decoding: "
+                                "masked token keeps a "
+                                "finite logit after "
+                                "masking instead of "
+                                "-inf, so it can still "
+                                "be sampled", step=i,
+                                token=repr(token),
+                                logit=repr(number),
+                                **evidence)
+                    if token == sampled \
+                            and number <= _MASKED_LOGIT_FLOOR:
+                        violate(
+                            "sampled_masked_logit",
+                            "constrained decoding: "
+                            "sampled token carries a "
+                            "-inf logit after masking",
+                            step=i, **evidence)
+                if allowed and not finite_allowed:
+                    violate(
+                        "no_finite_allowed_logit",
+                        "constrained decoding: every "
+                        "allowed token carries a -inf "
+                        "logit, so the mask and the "
+                        "logits disagree and nothing "
+                        "can be sampled", step=i,
+                        **evidence)
+
+        # Forced tokens and logprob accounting.
+        stated_forced = row.get("forced")
+        if stated_forced is not None \
+                and not isinstance(stated_forced, bool):
+            violate("malformed_step",
+                    "constrained decoding: forced must "
+                    "be a bool when stated", step=i,
+                    forced=repr(stated_forced), **evidence)
+            stated_forced = None
+        forced = len(allowed_set) == 1 \
+            or stated_forced is True
+        if forced:
+            forced_steps += 1
+        flagged = row.get("forced_flagged") is True
+        logprob = row.get("logprob")
+        if logprob is not None:
+            exact_logprob = _as_fraction(logprob)
+            if exact_logprob is None:
+                violate("invalid_logprob",
+                        "constrained decoding: logprob "
+                        "is not a finite number", step=i,
+                        logprob=repr(logprob), **evidence)
+                logprob = None
+            else:
+                logprob = float(exact_logprob)
+                if logprob > tolerance:
+                    violate(
+                        "invalid_logprob",
+                        "constrained decoding: logprob "
+                        "is positive, a probability "
+                        "above 1", step=i,
+                        logprob=repr(logprob), **evidence)
+        if forced and not flagged:
+            if logprob is None:
+                miss("forced step states no logprob and "
+                     "no forced flag, so its logprob "
+                     "accounting cannot be settled",
+                     step=i)
+            elif abs(logprob) > max(tolerance, 1e-9):
+                violate(
+                    "forced_token_logprob",
+                    "constrained decoding: forced token "
+                    "is counted at a logprob other than "
+                    "zero without a forced flag, so "
+                    "the sequence logprob prices a "
+                    "choice the mask never offered",
+                    step=i, logprob=repr(logprob),
+                    **evidence)
+        if not flagged and logprob is not None \
+                and sampled_prob is not None \
+                and sampled_prob > 0:
+            expected = math.log(float(sampled_prob))
+            if abs(logprob - expected) \
+                    > max(tolerance, 1e-6):
+                violate(
+                    "logprob_mismatch",
+                    "constrained decoding: stated "
+                    "logprob is not the log of the "
+                    "sampled token probability after "
+                    "masking", step=i,
+                    logprob=repr(logprob),
+                    expected_logprob=repr(expected),
+                    **evidence)
+
+        # Grammar transitions, when stated.
+        if graph is not None:
+            edges = graph.get(state)
+            if edges is None:
+                if state not in accepting:
+                    violate(
+                        "state_not_in_grammar",
+                        "constrained decoding: step "
+                        "state has no transitions in "
+                        "the stated grammar", step=i,
+                        **evidence)
+            else:
+                for token in allowed:
+                    if token not in edges:
+                        violate(
+                            "allowed_token_without_transition",
+                            "constrained decoding: mask "
+                            "allows a token with no "
+                            "transition from this state, "
+                            "so the mask admits an "
+                            "invalid continuation",
+                            step=i, token=repr(token),
+                            **evidence)
+                if sampled in edges:
+                    expected_next = edges[sampled]
+                    if "next_state" in row \
+                            and row["next_state"] \
+                            != expected_next:
+                        violate(
+                            "next_state_mismatch",
+                            "constrained decoding: "
+                            "stated next state is not "
+                            "the state the grammar "
+                            "transition reaches",
+                            step=i,
+                            next_state=repr(
+                                row["next_state"]),
+                            expected_next_state=repr(
+                                expected_next),
+                            **evidence)
+                    if i + 1 < len(steps) \
+                            and isinstance(steps[i + 1],
+                                           dict) \
+                            and "state" in steps[i + 1] \
+                            and steps[i + 1]["state"] \
+                            != expected_next:
+                        violate(
+                            "state_discontinuity",
+                            "constrained decoding: next "
+                            "step starts in a different "
+                            "state than the transition "
+                            "from this step reaches",
+                            step=i,
+                            expected_next_state=repr(
+                                expected_next),
+                            next_step_state=repr(
+                                steps[i + 1]["state"]),
+                            **evidence)
+
+    # Termination.
+    last = steps[-1] if isinstance(steps[-1], dict) \
+        else {}
+    if eos_step is not None:
+        terminated = True
+        if eos_step + 1 > max_tokens:
+            violate(
+                "eos_after_max_tokens",
+                "constrained decoding: EOS arrives "
+                "after the stated max_tokens budget",
+                step=eos_step, max_tokens=max_tokens)
+    elif last.get("next_state") in accepting \
+            or last.get("state") in accepting:
+        terminated = True
+    if not terminated:
+        if len(steps) >= max_tokens:
+            violate(
+                "eos_not_reached_within_max_tokens",
+                "constrained decoding: trace uses the "
+                "whole max_tokens budget without "
+                "reaching EOS or an accepting state",
+                steps=len(steps),
+                max_tokens=max_tokens)
+        else:
+            miss("trace ends before EOS or an accepting "
+                 "state with budget left, so it is a "
+                 "prefix, not a finished generation")
+
+    # Reachability over the stated grammar.
+    reachable_count = None
+    shortest_eos = None
+    if graph is None:
+        miss("no grammar transitions stated, so dead "
+             "ends and EOS reachability at unvisited "
+             "states cannot be settled")
+    elif states_visited:
+        start = states_visited[0]
+        reachable, post_eos = _reachable_states(
+            graph, start, eos_token)
+        reachable_count = len(reachable)
+        distances = _eos_distances(graph, eos_token,
+                                   accepting)
+        shortest_eos = distances.get(start)
+        for state in sorted(reachable, key=repr):
+            if state in accepting or state in post_eos:
+                continue
+            if not graph.get(state):
+                violate(
+                    "dead_end_state",
+                    "constrained decoding: reachable "
+                    "grammar state offers no valid "
+                    "continuation (dead end)",
+                    state=repr(state))
+            elif state not in distances:
+                violate(
+                    "eos_unreachable_from_state",
+                    "constrained decoding: EOS is not "
+                    "reachable from a reachable grammar "
+                    "state, so generation entering it "
+                    "can only truncate",
+                    state=repr(state))
+        if shortest_eos is None:
+            if start not in accepting:
+                violate(
+                    "eos_unreachable",
+                    "constrained decoding: EOS is not "
+                    "reachable from the first state",
+                    state=repr(start))
+        elif shortest_eos > max_tokens:
+            violate(
+                "eos_not_reachable_within_max_tokens",
+                "constrained decoding: shortest path "
+                "to EOS from the first state exceeds "
+                "the stated max_tokens budget",
+                state=repr(start),
+                shortest_eos_path=shortest_eos,
+                max_tokens=max_tokens)
+        for i, state in enumerate(states_visited):
+            distance = distances.get(state)
+            if distance is not None \
+                    and distance > max_tokens - i:
+                violate(
+                    "eos_not_reachable_within_remaining_budget",
+                    "constrained decoding: from this "
+                    "visited state, EOS cannot be "
+                    "reached inside the remaining "
+                    "max_tokens budget", step=i,
+                    state=repr(state),
+                    shortest_eos_path=distance,
+                    remaining_budget=max_tokens - i)
+
+    stats = {
+        "steps": len(steps),
+        "states_visited": len(set(states_visited)),
+        "reachable_states": reachable_count,
+        "forced_steps": forced_steps,
+        "min_allowed": (min(allowed_counts)
+                        if allowed_counts else None),
+        "max_allowed": (max(allowed_counts)
+                        if allowed_counts else None),
+        "masked_mentions": masked_mentions,
+        "eos_step": eos_step,
+        "shortest_eos_path": shortest_eos,
+    }
+    return violations, missing, stats
+
+
+def _constrained_verdict(steps, schema_version, max_tokens,
+                         eos_token, transitions,
+                         accept_states, tolerance):
+    graph, accepting, exact_tolerance = \
+        _validate_constrained_args(
+            schema_version, max_tokens, eos_token,
+            transitions, accept_states, tolerance)
+    steps = list(steps)
+    violations, missing, stats = _constrained_scan(
+        steps, schema_version, max_tokens, eos_token,
+        graph, accepting, exact_tolerance)
+    if violations:
+        verdict = "fail"
+    elif missing:
+        verdict = "unknown"
+    else:
+        verdict = "pass"
+    stats = {**stats, "verdict": verdict,
+             "violations": len(violations),
+             "missing_evidence": list(missing)}
+    return verdict, violations, missing, stats
+
+
+def verify_constrained_decoding(
+        steps, schema_version, max_tokens,
+        eos_token="<eos>", transitions=None,
+        accept_states=None, tolerance=1e-9):
+    """Verify a constrained decoding trace, naming every
+    violation found.
+
+    Returns a dict with ``verdict`` (``"pass"``, ``"fail"``,
+    or ``"unknown"`` on thin evidence), ``violations`` (one
+    entry per broken rule, with the step, state, and token
+    named), ``missing_evidence`` (what the trace does not
+    state, which is why an unknown is not a pass), and
+    ``stats``. Each step is a dict stating ``state``,
+    ``allowed`` (tokens the grammar mask left), and
+    ``sampled``, plus evidence: ``order`` (pipeline steps,
+    mask before temperature and top-p before sampling),
+    ``mask_version`` pinned to ``schema_version``,
+    ``mask_state`` (the state the mask was computed for, so
+    a stale mask fails), and ``probs`` or ``logits`` after
+    masking (masked tokens at zero probability or -inf
+    logit). With ``transitions`` stated, every reachable
+    state must offer a continuation and a path to EOS
+    inside ``max_tokens``; without them the verdict is
+    unknown, because unvisited states cannot be judged
+    from the trace alone. A forced step must carry logprob
+    zero or state ``forced_flagged``. Bad arguments (a
+    non-positive ``max_tokens``, a tolerance outside
+    [0, 1), malformed transitions) raise ValueError
+    instead of stating nothing."""
+    verdict, violations, missing, stats = \
+        _constrained_verdict(
+            steps, schema_version, max_tokens, eos_token,
+            transitions, accept_states, tolerance)
+    return {"verdict": verdict,
+            "violations": violations,
+            "missing_evidence": missing,
+            "stats": stats}
+
+
+def constrained_decoding_ok(
+        steps, schema_version, max_tokens,
+        eos_token="<eos>", transitions=None,
+        accept_states=None, tolerance=1e-9):
+    """Predicate form: (True, None) only when the trace
+    passes with full evidence. A fail returns (False,
+    counterexample) carrying every violation; an unknown
+    on thin evidence also returns False, with the missing
+    evidence named, because a contract that passes on no
+    evidence proves nothing. Use
+    ``verify_constrained_decoding`` when pass, fail, and
+    unknown must stay distinct."""
+    verdict, violations, missing, stats = \
+        _constrained_verdict(
+            steps, schema_version, max_tokens, eos_token,
+            transitions, accept_states, tolerance)
+    if verdict == "pass":
+        return True, None
+    if verdict == "fail":
+        first = violations[0]
+        return False, {
+            **first,
+            "violation_count": len(violations),
+            "violations": violations,
+            "missing_evidence": missing,
+        }
+    return False, {
+        "reason": "constrained decoding: insufficient "
+                  "evidence to settle the statement "
+                  "(unknown, not a pass)",
+        "kind": "insufficient_evidence",
+        "missing_evidence": missing,
+        "violations": [],
+    }
+
+
+def constrained_decoding_stats(
+        steps, schema_version, max_tokens,
+        eos_token="<eos>", transitions=None,
+        accept_states=None, tolerance=1e-9):
+    """Constrained decoding arithmetic over a trace,
+    without a verdict of its own beyond the counts: steps,
+    states visited and reachable, forced steps, smallest
+    and largest allowed set, masked token mentions in the
+    stated probs and logits, the EOS step, the shortest
+    EOS path from the first state, and the violation and
+    missing evidence counts. Raises ValueError for bad
+    arguments; use ``verify_constrained_decoding`` for
+    the named violations."""
+    _, _, _, stats = _constrained_verdict(
+        steps, schema_version, max_tokens, eos_token,
+        transitions, accept_states, tolerance)
+    return stats
+
+
+def constrained_decoding_contract(
+        schema_version, max_tokens, eos_token="<eos>",
+        transitions=None, accept_states=None,
+        tolerance=1e-9, name="constrained_decoding"):
+    """Contract for fn(steps, ...) -> trace rows, where
+    the output trace must pass the constrained decoding
+    statement with full evidence; an unknown on thin
+    evidence fails the contract, since check() passing on
+    no evidence would prove nothing. The statement is
+    snapshotted when the contract is built, so later
+    mutation cannot rewrite it, and a self-contradicting
+    statement raises ValueError there instead of failing
+    every check later. The input batch must be dict rows
+    carrying state, allowed, and sampled; that
+    precondition is what lets check() shrink a
+    counterexample without shrinking it into a malformed
+    batch that fails for the wrong reason."""
+    _validate_constrained_args(
+        schema_version, max_tokens, eos_token,
+        transitions, accept_states, tolerance)
+    snapshot = copy.deepcopy(
+        (schema_version, max_tokens, eos_token,
+         transitions, accept_states, tolerance))
+
+    def requires(rows, *rest):
+        if not isinstance(rows, list) or not rows:
+            return False
+        return all(isinstance(row, dict)
+                   and all(col in row for col in
+                           ("state", "allowed",
+                            "sampled"))
+                   for row in rows)
+
+    def ensures(*args):
+        result = args[-1]
+        if not isinstance(result, list):
+            return False
+        ok, _ = constrained_decoding_ok(result, *snapshot)
+        return ok
+
+    return Contract(requires=requires, ensures=ensures,
+                    name=name)
+
+
+def check_constrained_decoding(
+        steps, schema_version, max_tokens,
+        eos_token="<eos>", transitions=None,
+        accept_states=None, tolerance=1e-9) -> Report:
+    """Exact constrained decoding check over a trace you
+    already have. Verdict TESTED is a pass with full
+    evidence over these steps, FAILED names every
+    violation in the counterexample, and UNKNOWN means
+    the trace states too little to settle the statement
+    (no order, no mask version or state, no probs or
+    logits, no transitions, or a prefix that stops before
+    EOS), with the missing evidence named instead of a
+    pass dressed as proof."""
+    steps = list(steps)
+    verdict, violations, missing, stats = \
+        _constrained_verdict(
+            steps, schema_version, max_tokens, eos_token,
+            transitions, accept_states, tolerance)
+    report = Report(
+        function="check_constrained_decoding",
+        verdict={"pass": Verdict.TESTED,
+                 "fail": Verdict.FAILED,
+                 "unknown": Verdict.UNKNOWN}[verdict],
+        cases_run=len(steps))
+    if verdict == "fail":
+        report.counterexample = {
+            **violations[0],
+            "violation_count": len(violations),
+            "violations": violations,
+            "missing_evidence": missing,
+        }
+    elif verdict == "unknown":
+        report.counterexample = {
+            "reason": "constrained decoding: "
+                      "insufficient evidence to settle "
+                      "the statement (unknown, not a "
+                      "pass)",
+            "kind": "insufficient_evidence",
+            "missing_evidence": missing,
+        }
+    report.notes.append(
+        "exact over the trace and transitions given; "
+        "whether the grammar matches the schema it "
+        "claims to encode, whether the stated "
+        "transitions are the real grammar rather than a "
+        "simplified copy, and whether the mask at "
+        "unvisited states would match the transitions "
+        "are outside what these rows can settle, and "
+        "future generations are not covered")
+    report.notes.append(
+        f"constrained decoding: steps={stats['steps']} "
+        f"states_visited={stats['states_visited']} "
+        f"reachable_states={stats['reachable_states']} "
+        f"forced_steps={stats['forced_steps']} "
+        f"min_allowed={stats['min_allowed']} "
+        f"eos_step={stats['eos_step']} "
+        f"shortest_eos_path={stats['shortest_eos_path']} "
+        f"violations={stats['violations']}")
     return report

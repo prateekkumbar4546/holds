@@ -1,6 +1,6 @@
 {
-  "caught": 60,
-  "total": 60,
+  "caught": 63,
+  "total": 63,
   "variants": [
     {
       "variant": "cap rounds up",
@@ -1611,6 +1611,152 @@
         "expected_renormalized": "0.5434782608695652",
         "actual_renormalized": "0.5",
         "tolerance": "1e-09"
+      }
+    },
+    {
+      "variant": "constrained mask after sampling",
+      "detected": true,
+      "verdict": "FAILED",
+      "cases_run": 6,
+      "counterexample": {
+        "kind": "mask_after_sampling",
+        "reason": "constrained decoding: mask is applied after sampling, so the sampled token was drawn from the unmasked distribution",
+        "step": 1,
+        "order": [
+          "'temperature'",
+          "'sample'",
+          "'mask'"
+        ],
+        "state": "'key_or_end'",
+        "sampled": "'\"name\"'",
+        "violation_count": 2,
+        "violations": [
+          {
+            "kind": "mask_after_sampling",
+            "reason": "constrained decoding: mask is applied after sampling, so the sampled token was drawn from the unmasked distribution",
+            "step": 1,
+            "order": [
+              "'temperature'",
+              "'sample'",
+              "'mask'"
+            ],
+            "state": "'key_or_end'",
+            "sampled": "'\"name\"'"
+          },
+          {
+            "kind": "transform_before_mask",
+            "reason": "constrained decoding: temperature is applied before the grammar mask, so it truncates and reshapes the unmasked distribution the mask was meant to constrain first",
+            "step": 1,
+            "transform": "temperature",
+            "order": [
+              "'temperature'",
+              "'sample'",
+              "'mask'"
+            ],
+            "state": "'key_or_end'",
+            "sampled": "'\"name\"'"
+          }
+        ],
+        "missing_evidence": []
+      }
+    },
+    {
+      "variant": "constrained stale mask",
+      "detected": true,
+      "verdict": "FAILED",
+      "cases_run": 6,
+      "counterexample": {
+        "kind": "stale_mask",
+        "reason": "constrained decoding: mask was computed for a different state than the one sampled from (stale mask reused after a token)",
+        "step": 3,
+        "mask_state": "'colon_name'",
+        "state": "'name_value'",
+        "sampled": "'\"ada\"'",
+        "violation_count": 1,
+        "violations": [
+          {
+            "kind": "stale_mask",
+            "reason": "constrained decoding: mask was computed for a different state than the one sampled from (stale mask reused after a token)",
+            "step": 3,
+            "mask_state": "'colon_name'",
+            "state": "'name_value'",
+            "sampled": "'\"ada\"'"
+          }
+        ],
+        "missing_evidence": []
+      }
+    },
+    {
+      "variant": "constrained mask version drift",
+      "detected": true,
+      "verdict": "FAILED",
+      "cases_run": 6,
+      "counterexample": {
+        "kind": "version_drift",
+        "reason": "constrained decoding: mask was built for a different schema version than the one stated",
+        "step": 0,
+        "mask_version": "'json-v0'",
+        "schema_version": "'json-v1'",
+        "state": "'start'",
+        "sampled": "'{'",
+        "violation_count": 6,
+        "violations": [
+          {
+            "kind": "version_drift",
+            "reason": "constrained decoding: mask was built for a different schema version than the one stated",
+            "step": 0,
+            "mask_version": "'json-v0'",
+            "schema_version": "'json-v1'",
+            "state": "'start'",
+            "sampled": "'{'"
+          },
+          {
+            "kind": "version_drift",
+            "reason": "constrained decoding: mask was built for a different schema version than the one stated",
+            "step": 1,
+            "mask_version": "'json-v0'",
+            "schema_version": "'json-v1'",
+            "state": "'key_or_end'",
+            "sampled": "'\"name\"'"
+          },
+          {
+            "kind": "version_drift",
+            "reason": "constrained decoding: mask was built for a different schema version than the one stated",
+            "step": 2,
+            "mask_version": "'json-v0'",
+            "schema_version": "'json-v1'",
+            "state": "'colon_name'",
+            "sampled": "':'"
+          },
+          {
+            "kind": "version_drift",
+            "reason": "constrained decoding: mask was built for a different schema version than the one stated",
+            "step": 3,
+            "mask_version": "'json-v0'",
+            "schema_version": "'json-v1'",
+            "state": "'name_value'",
+            "sampled": "'\"ada\"'"
+          },
+          {
+            "kind": "version_drift",
+            "reason": "constrained decoding: mask was built for a different schema version than the one stated",
+            "step": 4,
+            "mask_version": "'json-v0'",
+            "schema_version": "'json-v1'",
+            "state": "'comma_or_end'",
+            "sampled": "'}'"
+          },
+          {
+            "kind": "version_drift",
+            "reason": "constrained decoding: mask was built for a different schema version than the one stated",
+            "step": 5,
+            "mask_version": "'json-v0'",
+            "schema_version": "'json-v1'",
+            "state": "'end'",
+            "sampled": "'<eos>'"
+          }
+        ],
+        "missing_evidence": []
       }
     }
   ]
