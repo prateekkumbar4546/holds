@@ -1,5 +1,60 @@
 # Changelog
 
+## 0.25.0
+
+- LoRA adapter merge contracts in `holds.frames`:
+  `verify_lora_merge`, `lora_merge_ok`,
+  `lora_merge_contract`, and `check_lora_merge` verify
+  a merge record against a stated base model revision,
+  tokenizer revision, rank, alpha, target modules,
+  dtype, and device. The merged weight must equal base
+  plus alpha over rank times B at A, recomputed cell by
+  cell within a stated tolerance (default 1e-6), so
+  merging with alpha instead of alpha over rank and a
+  perturbed merged cell fail naming the module, the
+  worst cell, and the expected value beside the actual
+  one. The record states its scaling, which must be
+  alpha over rank, and the adapter shapes must carry
+  the stated rank and line up with the base shape.
+  Every target module must appear exactly once and no
+  other module may appear. Unmerging must restore the
+  base within the same tolerance, and a merged record
+  with the adapter still active fails, because serving
+  would apply the update twice, once folded in and
+  once live. Every violation found is named, not just
+  the first. Thin evidence (no revision, rank, alpha,
+  scaling, target modules, dtype, device, merged or
+  adapter active flag, no modules, or no unmerged
+  weight) returns unknown with the missing evidence
+  named, never a pass; malformed matrices fail.
+  `lora_merge_stats` reports module and target counts,
+  rank, alpha, scaling, base, adapter, and merged
+  parameter counts, and the largest merge and unmerge
+  errors, without a verdict. Whether the adapter was
+  trained well, whether the stated base weights are
+  the real checkpoint rather than a copy, and whether
+  serving loads this record rather than another one
+  are outside what these numbers can settle; the
+  report note says so.
+- Worked example: a rank 2 adapter over the query and
+  value projections merged at scaling 2 with the input
+  weights conserved, in
+  `examples/dataframe_contracts.py`.
+- Seeded-bug benchmark: three LoRA merge faults added
+  (alpha applied instead of alpha over rank, adapter
+  still active after merging, unmerge keeping the
+  merged weight), 66 of 66 caught. Seeded random eval
+  in the tests: 300 seeded synthetic adapters with
+  clean merges pass 300 of 300, and wrong scaling,
+  adapter still active, unmerge not restoring the
+  base, base revision mismatch, a perturbed merged
+  cell, and dtype mismatch are each detected in 300
+  of 300 cases where the faulty record differs from
+  the clean one. The eval matrices are synthetic, with
+  no real model and no GPU.
+- Tests: 580 total (18 new LoRA merge tests), 4 SMT
+  tests skip when z3-solver is absent.
+
 ## 0.24.0
 
 - Constrained decoding (grammar mask) contracts in

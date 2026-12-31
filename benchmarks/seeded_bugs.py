@@ -1,7 +1,7 @@
 """Seeded-bug benchmark: can contract checking catch plausible but
 wrong implementations?
 
-Sixty-three buggy variants: twelve of the case-study components,
+Sixty-six buggy variants: twelve of the case-study components,
 each the kind of mistake a fast implementation makes (rounding
 the wrong way, sorting away the median anchor, dropping a chunk
 boundary row, and so on), three batch transforms that drift
@@ -43,7 +43,10 @@ stays plausible on its own, and three constrained
 decoding traces that sample before masking, reuse a
 stale mask, or run a mask built for the previous schema
 version while every sampled token stays plausible on
-its own. Each
+its own, and three LoRA merges that apply alpha instead
+of alpha over rank, leave the adapter active after
+merging so the update applies twice, or unmerge to the
+merged weight instead of restoring the base. Each
 variant is checked against the same contract as the correct
 version. Detection means a concrete counterexample was found.
 
@@ -66,6 +69,7 @@ from holds import (Contract, check, check_as_of_join,
                    check_implication, check_interval,
                    check_monotonic, check_ordering,
                    check_constrained_decoding,
+                   check_lora_merge,
                    check_lag, check_nucleus, check_reconciliation,
                    check_rolling,
                    check_schema_evolution, ints,
@@ -86,6 +90,12 @@ from dataframe_contracts import (CHECKOUT_RULES, CHECKOUTS,
                                  JSON_SCHEMA_VERSION,
                                  JSON_STEPS,
                                  JSON_TRANSITIONS,
+                                 LORA_ALPHA,
+                                 LORA_BASE_REVISION,
+                                 LORA_DEVICE, LORA_DTYPE,
+                                 LORA_RANK, LORA_SPEC,
+                                 LORA_TARGET_MODULES,
+                                 LORA_TOKENIZER_REVISION,
                                  NEXT_TOKEN_CANDIDATES,
                                  REFERENCE_PAYMENTS,
                                  READING_SPEC, READINGS,
@@ -108,6 +118,7 @@ from dataframe_contracts import (CHECKOUT_RULES, CHECKOUTS,
                                  publish_order_schema,
                                  publish_readings,
                                  publish_shipments,
+                                 merge_lora_adapter,
                                  truncate_nucleus)
 
 CAP = cap_value_cents.__contract__
@@ -130,6 +141,7 @@ PREV_DAY_CONTRACT = add_prev_day_sales.__contract__
 PAYMENTS_CONTRACT = publish_payments.__contract__
 NUCLEUS_CONTRACT = truncate_nucleus.__contract__
 CONSTRAINED_CONTRACT = apply_grammar_mask.__contract__
+LORA_CONTRACT = merge_lora_adapter.__contract__
 
 
 def cap_rounds_up(equity, bps):
@@ -802,6 +814,45 @@ def constrained_report(transform):
         JSON_MAX_TOKENS, transitions=JSON_TRANSITIONS)
 
 
+def lora_wrong_scaling(spec):
+    # Alpha applied as the multiplier instead of alpha
+    # over rank, so the update lands twice as large.
+    out = merge_lora_adapter(spec)
+    for entry in out["modules"]:
+        for i, row in enumerate(entry["merged"]):
+            for j in range(len(row)):
+                update = row[j] - entry["base"][i][j]
+                row[j] = entry["base"][i][j] + 2 * update
+    return out
+
+
+def lora_adapter_still_active(spec):
+    # Merged and still live, so serving applies the
+    # update twice.
+    out = merge_lora_adapter(spec)
+    out["adapter_active"] = True
+    return out
+
+
+def lora_unmerge_keeps_merged(spec):
+    # Unmerging returns the merged weight, so the base
+    # is never restored.
+    out = merge_lora_adapter(spec)
+    for entry in out["modules"]:
+        entry["unmerged"] = [list(row) for row in
+                             entry["merged"]]
+    return out
+
+
+def lora_report(transform):
+    import copy
+    return check_lora_merge(
+        transform(copy.deepcopy(LORA_SPEC)),
+        LORA_BASE_REVISION, LORA_TOKENIZER_REVISION,
+        LORA_RANK, LORA_ALPHA, LORA_TARGET_MODULES,
+        LORA_DTYPE, LORA_DEVICE)
+
+
 def lag_report(transform):
     rows = [dict(row) for row in SALES_DAYS]
     return check_lag(
@@ -1036,6 +1087,15 @@ VARIANTS = [
      constrained_version_drift, CONSTRAINED_CONTRACT,
      lambda: constrained_report(
          constrained_version_drift)),
+    ("lora wrong scaling", lora_wrong_scaling,
+     LORA_CONTRACT,
+     lambda: lora_report(lora_wrong_scaling)),
+    ("lora adapter still active",
+     lora_adapter_still_active, LORA_CONTRACT,
+     lambda: lora_report(lora_adapter_still_active)),
+    ("lora unmerge keeps merged",
+     lora_unmerge_keeps_merged, LORA_CONTRACT,
+     lambda: lora_report(lora_unmerge_keeps_merged)),
 ]
 
 

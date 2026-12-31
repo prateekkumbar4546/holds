@@ -157,6 +157,14 @@ when they slip:
   dead-ends or traps generation away from EOS inside the
   token budget, and forced tokens are counted at logprob
   zero or flagged. Thin evidence is unknown, not a pass.
+- LoRA adapter merge: a merged weight equals base plus
+  alpha over rank times B at A, recomputed cell by cell,
+  pinned to the stated base model and tokenizer
+  revisions, rank, alpha, scaling, target modules,
+  dtype, and device, unmerging restores the base, and
+  the adapter is not still active after the merge, so
+  serving cannot apply the update twice. Thin evidence
+  is unknown, not a pass.
 - deduplication and idempotency: a dedupe keeps exactly the
   stated occurrence of each key, in order, with its payload
   untouched, and no distinct row dropped or invented. A pipeline
@@ -11419,5 +11427,675 @@ def check_constrained_decoding(
         f"min_allowed={stats['min_allowed']} "
         f"eos_step={stats['eos_step']} "
         f"shortest_eos_path={stats['shortest_eos_path']} "
+        f"violations={stats['violations']}")
+    return report
+
+
+# --- LoRA adapter merge -----------------------------------------------
+# A LoRA adapter is a low rank update, scaling times B at A, trained
+# against one base model. Merging folds that update into the base
+# weights so serving needs no adapter path. Each part breaks
+# quietly. Merging with alpha instead of alpha over rank, or with
+# A and B swapped in shape, serves a different model than the one
+# that was evaluated. Merging into a newer base revision, or with
+# a tokenizer the adapter never saw, pairs weights that were never
+# trained together. Leaving the adapter active after the merge
+# applies the update twice. An unmerge that does not restore the
+# base makes the merge irreversible in practice, so the next
+# adapter starts from contaminated weights. Nucleus and
+# constrained decoding contracts judge sampling; none recomputes
+# a merged weight, so all of these pass both and fail here.
+#
+# The statement, over one merge record (a plain dict): the record
+# states the base model revision and tokenizer revision it was
+# merged against, the rank, alpha, and scaling, the target
+# modules, the dtype and device, whether it is merged, whether
+# the adapter is still active, and one entry per module carrying
+# the base weight, the LoRA A and B matrices, the merged weight,
+# and the weight after unmerging. The merged weight must equal
+# base plus alpha over rank times B at A, recomputed cell by
+# cell, within the stated tolerance. The unmerged weight must
+# equal the base within the same tolerance. A merged record with
+# the adapter still active fails, because serving would apply
+# the update twice. Every target module must appear exactly
+# once and no other module may appear.
+#
+# Verdicts name the evidence honestly. A record that breaks a
+# stated rule is a violation, and every violation found is
+# named, not just the first. Missing evidence (no revision, no
+# rank, alpha, or scaling, no target modules, no dtype or
+# device, no merged or adapter active flag, no modules, or a
+# module without its unmerged weight) is unknown, not a pass.
+# Malformed records (a matrix that is not a list of rows of
+# finite numbers, a bool where a number belongs, a ragged
+# matrix, a shape that cannot multiply) fail, because a record
+# that cannot be read is not thin evidence, it is wrong.
+# Whether the adapter was trained well, whether the stated base
+# weights are the real checkpoint rather than a copy, and
+# whether serving loads this record rather than another one are
+# outside what these numbers can settle; the report note says so.
+
+
+def _validate_lora_args(base_model_revision,
+                        tokenizer_revision, rank, alpha,
+                        target_modules, dtype, device,
+                        tolerance):
+    for label, value in (
+            ("base_model_revision", base_model_revision),
+            ("tokenizer_revision", tokenizer_revision)):
+        if not _is_token(value):
+            raise ValueError(
+                f"{label} must be a non-empty string or "
+                f"an int, got {value!r}; the adapter is "
+                "pinned to it, so it has to name a "
+                "revision")
+    if isinstance(rank, bool) \
+            or not isinstance(rank, int) or rank <= 0:
+        raise ValueError(
+            f"rank must be a positive int, got {rank!r}")
+    if isinstance(alpha, bool) \
+            or not isinstance(alpha, (int, float)) \
+            or not math.isfinite(alpha) or alpha == 0:
+        raise ValueError(
+            "alpha must be a finite non-zero number, "
+            f"got {alpha!r}")
+    if isinstance(target_modules, (str, bytes)) \
+            or not isinstance(target_modules,
+                              (list, tuple)) \
+            or not target_modules \
+            or any(not isinstance(name, str) or not name
+                   for name in target_modules) \
+            or len(set(target_modules)) \
+            != len(target_modules):
+        raise ValueError(
+            "target_modules must be a non-empty list of "
+            "unique non-empty module names, got "
+            f"{target_modules!r}")
+    for label, value in (("dtype", dtype),
+                         ("device", device)):
+        if not isinstance(value, str) or not value:
+            raise ValueError(
+                f"{label} must be a non-empty string, "
+                f"got {value!r}")
+    if isinstance(tolerance, bool) \
+            or not isinstance(tolerance, (int, float)) \
+            or not math.isfinite(tolerance) \
+            or tolerance < 0:
+        raise ValueError(
+            "tolerance must be a finite number at or "
+            f"above 0, got {tolerance!r}")
+    return list(target_modules)
+
+
+def _lora_matrix(value):
+    """(rows, cols, cells) for a matrix of finite numbers,
+    or None when the value is not one. Cells are floats."""
+    if not isinstance(value, (list, tuple)) or not value:
+        return None
+    cells = []
+    width = None
+    for row in value:
+        if not isinstance(row, (list, tuple)) or not row:
+            return None
+        if width is None:
+            width = len(row)
+        elif len(row) != width:
+            return None
+        out_row = []
+        for cell in row:
+            if isinstance(cell, bool) \
+                    or not isinstance(cell, (int, float)) \
+                    or not math.isfinite(cell):
+                return None
+            out_row.append(float(cell))
+        cells.append(out_row)
+    return len(cells), width, cells
+
+
+def _lora_scan(record, base_model_revision,
+               tokenizer_revision, rank, alpha,
+               target_modules, dtype, device, tolerance):
+    violations = []
+    missing = []
+
+    def violate(kind, reason, **fields):
+        violations.append({"kind": kind,
+                           "reason": "LoRA merge: "
+                           + reason, **fields})
+
+    def miss(what, **fields):
+        entry = what
+        if fields:
+            entry = what + " (" + ", ".join(
+                f"{key}={value!r}"
+                for key, value in fields.items()) + ")"
+        if entry not in missing:
+            missing.append(entry)
+
+    scaling = alpha / rank
+    stats = {
+        "modules": 0,
+        "target_modules": len(target_modules),
+        "rank": rank,
+        "alpha": alpha,
+        "scaling": scaling,
+        "base_parameters": 0,
+        "adapter_parameters": 0,
+        "merged_parameters": 0,
+        "max_merge_error": None,
+        "max_unmerge_error": None,
+        "worst_merge_module": None,
+        "dtype": dtype,
+        "device": device,
+    }
+    if not isinstance(record, dict):
+        violate("malformed_record",
+                "record is not a dict stating the merge",
+                record_type=type(record).__name__)
+        return violations, missing, stats
+
+    pinned = (
+        ("base_model_revision", base_model_revision,
+         "base_revision_mismatch",
+         "adapter was merged against a different base "
+         "model revision than the one stated"),
+        ("tokenizer_revision", tokenizer_revision,
+         "tokenizer_revision_mismatch",
+         "adapter was merged against a different "
+         "tokenizer revision than the one stated"),
+        ("dtype", dtype, "dtype_mismatch",
+         "merged weights carry a different dtype than "
+         "the one stated"),
+        ("device", device, "device_mismatch",
+         "merged weights sit on a different device "
+         "than the one stated"),
+    )
+    for field, stated, kind, reason in pinned:
+        if field not in record:
+            miss(f"no {field}, so the merge cannot be "
+                 "pinned to the stated value")
+        elif record[field] != stated:
+            violate(kind, reason,
+                    **{field: repr(record[field]),
+                       "stated_" + field: repr(stated)})
+
+    if "rank" not in record:
+        miss("no rank, so the scaling cannot be "
+             "checked against the adapter shapes")
+    elif record["rank"] != rank \
+            or isinstance(record["rank"], bool):
+        violate("rank_mismatch",
+                "record states a different rank than "
+                "the one stated",
+                rank=repr(record["rank"]),
+                stated_rank=rank)
+    if "alpha" not in record:
+        miss("no alpha, so the scaling cannot be "
+             "checked")
+    elif isinstance(record["alpha"], bool) \
+            or not isinstance(record["alpha"],
+                              (int, float)) \
+            or not math.isfinite(record["alpha"]) \
+            or abs(record["alpha"] - alpha) > tolerance:
+        violate("alpha_mismatch",
+                "record states a different alpha than "
+                "the one stated",
+                alpha=repr(record["alpha"]),
+                stated_alpha=alpha)
+    if "scaling" not in record:
+        miss("no scaling, so the multiplier applied "
+             "at merge time is unstated")
+    elif isinstance(record["scaling"], bool) \
+            or not isinstance(record["scaling"],
+                              (int, float)) \
+            or not math.isfinite(record["scaling"]) \
+            or abs(record["scaling"] - scaling) \
+            > tolerance:
+        violate("scaling_mismatch",
+                "stated scaling is not alpha over rank, "
+                "so the merge applied a different "
+                "multiplier than the adapter states",
+                scaling=repr(record["scaling"]),
+                expected_scaling=scaling)
+
+    if "target_modules" not in record:
+        miss("no target_modules, so which modules the "
+             "adapter targets is unstated")
+    elif not isinstance(record["target_modules"],
+                        (list, tuple)) \
+            or list(record["target_modules"]) \
+            != target_modules:
+        violate("target_modules_mismatch",
+                "record states different target modules "
+                "than the ones stated",
+                target_modules=repr(
+                    record["target_modules"]),
+                stated_target_modules=repr(
+                    target_modules))
+
+    merged_flag = record.get("merged")
+    if "merged" not in record:
+        miss("no merged flag, so whether the update "
+             "was folded into the base is unstated")
+    elif not isinstance(merged_flag, bool):
+        violate("malformed_record",
+                "merged flag is not a bool",
+                merged=repr(merged_flag))
+    elif not merged_flag:
+        violate("not_merged",
+                "record states the adapter was not "
+                "merged into the base weights")
+    active_flag = record.get("adapter_active")
+    if "adapter_active" not in record:
+        miss("no adapter_active flag, so whether "
+             "serving would apply the update twice is "
+             "unstated")
+    elif not isinstance(active_flag, bool):
+        violate("malformed_record",
+                "adapter_active flag is not a bool",
+                adapter_active=repr(active_flag))
+    elif merged_flag is True and active_flag:
+        violate("adapter_still_active",
+                "adapter is still active after the "
+                "merge, so serving applies the update "
+                "twice, once folded in and once live")
+
+    modules = record.get("modules")
+    if "modules" not in record or modules == []:
+        miss("no modules, so no merged weight can be "
+             "recomputed")
+        return violations, missing, stats
+    if not isinstance(modules, (list, tuple)):
+        violate("malformed_record",
+                "modules is not a list of module "
+                "entries",
+                modules_type=type(modules).__name__)
+        return violations, missing, stats
+    stats["modules"] = len(modules)
+
+    seen = {}
+    for index, entry in enumerate(modules):
+        if not isinstance(entry, dict) \
+                or not isinstance(entry.get("name"), str) \
+                or not entry.get("name"):
+            violate("malformed_module",
+                    "module entry does not state a "
+                    "module name",
+                    module_index=index)
+            continue
+        name = entry["name"]
+        if name in seen:
+            violate("duplicate_module",
+                    "module appears more than once, so "
+                    "which merged weight serving loads "
+                    "is ambiguous",
+                    module=name,
+                    module_index=index,
+                    first_index=seen[name])
+            continue
+        seen[name] = index
+        if name not in target_modules:
+            violate("unexpected_module",
+                    "module is merged but is not one of "
+                    "the stated target modules",
+                    module=name)
+        for field, stated, kind in (
+                ("dtype", dtype, "dtype_mismatch"),
+                ("device", device, "device_mismatch")):
+            if field in entry and entry[field] != stated:
+                violate(kind,
+                        f"module carries a different "
+                        f"{field} than the one stated",
+                        module=name,
+                        **{field: repr(entry[field]),
+                           "stated_" + field:
+                           repr(stated)})
+        matrices = {}
+        readable = True
+        for field in ("base", "lora_a", "lora_b",
+                      "merged"):
+            if field not in entry:
+                miss(f"module has no {field} weight, "
+                     "so the merged weight cannot be "
+                     "recomputed", module=name)
+                readable = False
+                continue
+            parsed = _lora_matrix(entry[field])
+            if parsed is None:
+                violate("malformed_matrix",
+                        f"{field} is not a matrix of "
+                        "finite numbers",
+                        module=name, field=field)
+                readable = False
+                continue
+            matrices[field] = parsed
+        unmerged = None
+        if "unmerged" not in entry:
+            miss("module has no unmerged weight, so "
+                 "whether unmerging restores the base "
+                 "is unstated", module=name)
+        else:
+            unmerged = _lora_matrix(entry["unmerged"])
+            if unmerged is None:
+                violate("malformed_matrix",
+                        "unmerged is not a matrix of "
+                        "finite numbers",
+                        module=name, field="unmerged")
+        if not readable:
+            continue
+        base_rows, base_cols, base = matrices["base"]
+        a_rows, a_cols, lora_a = matrices["lora_a"]
+        b_rows, b_cols, lora_b = matrices["lora_b"]
+        m_rows, m_cols, merged = matrices["merged"]
+        stats["base_parameters"] += base_rows * base_cols
+        stats["adapter_parameters"] += \
+            a_rows * a_cols + b_rows * b_cols
+        stats["merged_parameters"] += m_rows * m_cols
+        shape_ok = True
+        if a_rows != rank or b_cols != rank:
+            violate("rank_mismatch",
+                    "adapter shapes do not carry the "
+                    "stated rank: A must have rank rows "
+                    "and B must have rank columns",
+                    module=name,
+                    lora_a_shape=f"{a_rows}x{a_cols}",
+                    lora_b_shape=f"{b_rows}x{b_cols}",
+                    stated_rank=rank)
+            shape_ok = False
+        if b_rows != base_rows or a_cols != base_cols:
+            violate("shape_mismatch",
+                    "adapter shapes do not line up with "
+                    "the base weight: B rows and A "
+                    "columns must match the base shape",
+                    module=name,
+                    base_shape=f"{base_rows}x{base_cols}",
+                    lora_a_shape=f"{a_rows}x{a_cols}",
+                    lora_b_shape=f"{b_rows}x{b_cols}")
+            shape_ok = False
+        if (m_rows, m_cols) != (base_rows, base_cols):
+            violate("shape_mismatch",
+                    "merged weight does not carry the "
+                    "base weight shape",
+                    module=name,
+                    base_shape=f"{base_rows}x{base_cols}",
+                    merged_shape=f"{m_rows}x{m_cols}")
+            shape_ok = False
+        if unmerged is not None \
+                and (unmerged[0], unmerged[1]) \
+                != (base_rows, base_cols):
+            violate("shape_mismatch",
+                    "unmerged weight does not carry "
+                    "the base weight shape",
+                    module=name,
+                    base_shape=f"{base_rows}x{base_cols}",
+                    unmerged_shape=f"{unmerged[0]}x"
+                    f"{unmerged[1]}")
+            shape_ok = False
+        if not shape_ok:
+            continue
+        worst = 0.0
+        worst_cell = None
+        for i in range(base_rows):
+            for j in range(base_cols):
+                update = sum(lora_b[i][k] * lora_a[k][j]
+                             for k in range(rank))
+                expected = base[i][j] + scaling * update
+                error = abs(merged[i][j] - expected)
+                if error > worst:
+                    worst = error
+                    worst_cell = (i, j, expected,
+                                  merged[i][j])
+        if stats["max_merge_error"] is None \
+                or worst > stats["max_merge_error"]:
+            stats["max_merge_error"] = worst
+            stats["worst_merge_module"] = name
+        if worst > tolerance:
+            i, j, expected, actual = worst_cell
+            violate("merged_weight_mismatch",
+                    "merged weight is not base plus "
+                    "alpha over rank times B at A, "
+                    "recomputed cell by cell",
+                    module=name, row=i, column=j,
+                    expected=expected, actual=actual,
+                    error=worst, tolerance=tolerance)
+        if unmerged is not None:
+            cells = unmerged[2]
+            worst_unmerge = max(
+                abs(cells[i][j] - base[i][j])
+                for i in range(base_rows)
+                for j in range(base_cols))
+            if stats["max_unmerge_error"] is None \
+                    or worst_unmerge \
+                    > stats["max_unmerge_error"]:
+                stats["max_unmerge_error"] = \
+                    worst_unmerge
+            if worst_unmerge > tolerance:
+                violate("unmerge_mismatch",
+                        "unmerging does not restore "
+                        "the base weight, so the next "
+                        "adapter would start from "
+                        "contaminated weights",
+                        module=name,
+                        error=worst_unmerge,
+                        tolerance=tolerance)
+    for name in target_modules:
+        if name not in seen:
+            violate("missing_target_module",
+                    "stated target module has no merged "
+                    "weight in the record, so serving "
+                    "runs that module without the "
+                    "adapter update",
+                    module=name)
+    return violations, missing, stats
+
+
+def _lora_verdict(record, base_model_revision,
+                  tokenizer_revision, rank, alpha,
+                  target_modules, dtype, device,
+                  tolerance):
+    targets = _validate_lora_args(
+        base_model_revision, tokenizer_revision, rank,
+        alpha, target_modules, dtype, device, tolerance)
+    violations, missing, stats = _lora_scan(
+        record, base_model_revision, tokenizer_revision,
+        rank, alpha, targets, dtype, device, tolerance)
+    if violations:
+        verdict = "fail"
+    elif missing:
+        verdict = "unknown"
+    else:
+        verdict = "pass"
+    stats = {**stats,
+             "violations": len(violations),
+             "missing_evidence": list(missing)}
+    return verdict, violations, missing, stats
+
+
+def verify_lora_merge(record, base_model_revision,
+                      tokenizer_revision, rank, alpha,
+                      target_modules, dtype, device,
+                      tolerance=1e-6):
+    """Verify a LoRA adapter merge record, naming every
+    violation found.
+
+    Returns a dict with ``verdict`` (``"pass"``,
+    ``"fail"``, or ``"unknown"`` on thin evidence),
+    ``violations`` (one entry per broken rule, with the
+    module and cell named), ``missing_evidence`` (what
+    the record does not state, which is why an unknown
+    is not a pass), and ``stats``. The record states the
+    base model and tokenizer revisions, rank, alpha,
+    scaling, target modules, dtype, device, merged and
+    adapter active flags, and per module the base, LoRA
+    A, LoRA B, merged, and unmerged weights. The merged
+    weight must equal base plus alpha over rank times B
+    at A within ``tolerance``, unmerging must restore
+    the base, and a merged record with the adapter still
+    active fails because serving would apply the update
+    twice. Bad arguments (a non-positive rank, a zero
+    or non-finite alpha, empty or duplicated target
+    modules, a negative tolerance) raise ValueError
+    instead of stating nothing."""
+    verdict, violations, missing, stats = _lora_verdict(
+        record, base_model_revision, tokenizer_revision,
+        rank, alpha, target_modules, dtype, device,
+        tolerance)
+    return {"verdict": verdict,
+            "violations": violations,
+            "missing_evidence": missing,
+            "stats": stats}
+
+
+def lora_merge_ok(record, base_model_revision,
+                  tokenizer_revision, rank, alpha,
+                  target_modules, dtype, device,
+                  tolerance=1e-6):
+    """Predicate form: (True, None) only when the merge
+    passes with full evidence. A fail returns (False,
+    counterexample) carrying every violation; an unknown
+    on thin evidence also returns False, with the
+    missing evidence named, because a contract that
+    passes on no evidence proves nothing. Use
+    ``verify_lora_merge`` when pass, fail, and unknown
+    must stay distinct."""
+    verdict, violations, missing, stats = _lora_verdict(
+        record, base_model_revision, tokenizer_revision,
+        rank, alpha, target_modules, dtype, device,
+        tolerance)
+    if verdict == "pass":
+        return True, None
+    if verdict == "fail":
+        first = violations[0]
+        return False, {
+            **first,
+            "violation_count": len(violations),
+            "violations": violations,
+            "missing_evidence": missing,
+        }
+    return False, {
+        "reason": "LoRA merge: insufficient evidence "
+                  "to settle the statement (unknown, "
+                  "not a pass)",
+        "kind": "insufficient_evidence",
+        "missing_evidence": missing,
+        "violations": [],
+    }
+
+
+def lora_merge_stats(record, base_model_revision,
+                     tokenizer_revision, rank, alpha,
+                     target_modules, dtype, device,
+                     tolerance=1e-6):
+    """LoRA merge arithmetic over a record, without a
+    verdict: module and target counts, rank, alpha,
+    scaling, base, adapter, and merged parameter counts,
+    the largest merge and unmerge errors and the module
+    carrying the largest merge error, the stated dtype
+    and device, and the violation and missing evidence
+    counts. Raises ValueError for bad arguments; use
+    ``verify_lora_merge`` for the named violations."""
+    _, _, _, stats = _lora_verdict(
+        record, base_model_revision, tokenizer_revision,
+        rank, alpha, target_modules, dtype, device,
+        tolerance)
+    return stats
+
+
+def lora_merge_contract(base_model_revision,
+                        tokenizer_revision, rank, alpha,
+                        target_modules, dtype, device,
+                        tolerance=1e-6,
+                        name="lora_merge"):
+    """Contract for fn(spec, ...) -> merge record, where
+    the output record must pass the LoRA merge statement
+    with full evidence; an unknown on thin evidence
+    fails the contract, since check() passing on no
+    evidence would prove nothing. The statement is
+    snapshotted when the contract is built, so later
+    mutation cannot rewrite it, and a self-contradicting
+    statement raises ValueError there instead of failing
+    every check later. The input must be a dict stating
+    a non-empty modules list; that precondition is what
+    lets check() shrink a counterexample without
+    shrinking it into a malformed input that fails for
+    the wrong reason."""
+    _validate_lora_args(
+        base_model_revision, tokenizer_revision, rank,
+        alpha, target_modules, dtype, device, tolerance)
+    snapshot = copy.deepcopy(
+        (base_model_revision, tokenizer_revision, rank,
+         alpha, target_modules, dtype, device,
+         tolerance))
+
+    def requires(spec, *rest):
+        return isinstance(spec, dict) \
+            and isinstance(spec.get("modules"), list) \
+            and bool(spec["modules"])
+
+    def ensures(*args):
+        result = args[-1]
+        if not isinstance(result, dict):
+            return False
+        ok, _ = lora_merge_ok(result, *snapshot)
+        return ok
+
+    return Contract(requires=requires, ensures=ensures,
+                    name=name)
+
+
+def check_lora_merge(record, base_model_revision,
+                     tokenizer_revision, rank, alpha,
+                     target_modules, dtype, device,
+                     tolerance=1e-6) -> Report:
+    """Exact LoRA merge check over a record you already
+    have. Verdict TESTED is a pass with full evidence
+    over these modules, FAILED names every violation in
+    the counterexample, and UNKNOWN means the record
+    states too little to settle the statement (no
+    revision, rank, alpha, scaling, target modules,
+    dtype, device, merged or adapter active flag, no
+    modules, or no unmerged weight), with the missing
+    evidence named instead of a pass dressed as proof."""
+    verdict, violations, missing, stats = _lora_verdict(
+        record, base_model_revision, tokenizer_revision,
+        rank, alpha, target_modules, dtype, device,
+        tolerance)
+    report = Report(
+        function="check_lora_merge",
+        verdict={"pass": Verdict.TESTED,
+                 "fail": Verdict.FAILED,
+                 "unknown": Verdict.UNKNOWN}[verdict],
+        cases_run=stats["modules"])
+    if verdict == "fail":
+        report.counterexample = {
+            **violations[0],
+            "violation_count": len(violations),
+            "violations": violations,
+            "missing_evidence": missing,
+        }
+    elif verdict == "unknown":
+        report.counterexample = {
+            "reason": "LoRA merge: insufficient "
+                      "evidence to settle the "
+                      "statement (unknown, not a "
+                      "pass)",
+            "kind": "insufficient_evidence",
+            "missing_evidence": missing,
+        }
+    report.notes.append(
+        "exact over the record given; whether the "
+        "adapter was trained well, whether the stated "
+        "base weights are the real checkpoint rather "
+        "than a copy, and whether serving loads this "
+        "record rather than another one are outside "
+        "what these numbers can settle, and future "
+        "merges are not covered")
+    report.notes.append(
+        f"LoRA merge: modules={stats['modules']} "
+        f"rank={stats['rank']} "
+        f"scaling={stats['scaling']} "
+        f"max_merge_error={stats['max_merge_error']} "
+        f"max_unmerge_error="
+        f"{stats['max_unmerge_error']} "
         f"violations={stats['violations']}")
     return report

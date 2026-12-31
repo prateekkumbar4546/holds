@@ -1,6 +1,6 @@
 {
-  "caught": 63,
-  "total": 63,
+  "caught": 66,
+  "total": 66,
   "variants": [
     {
       "variant": "cap rounds up",
@@ -1754,6 +1754,98 @@
             "schema_version": "'json-v1'",
             "state": "'end'",
             "sampled": "'<eos>'"
+          }
+        ],
+        "missing_evidence": []
+      }
+    },
+    {
+      "variant": "lora wrong scaling",
+      "detected": true,
+      "verdict": "FAILED",
+      "cases_run": 2,
+      "counterexample": {
+        "kind": "merged_weight_mismatch",
+        "reason": "LoRA merge: merged weight is not base plus alpha over rank times B at A, recomputed cell by cell",
+        "module": "q_proj",
+        "row": 1,
+        "column": 1,
+        "expected": 1.0,
+        "actual": 0.0,
+        "error": 1.0,
+        "tolerance": 1e-06,
+        "violation_count": 2,
+        "violations": [
+          {
+            "kind": "merged_weight_mismatch",
+            "reason": "LoRA merge: merged weight is not base plus alpha over rank times B at A, recomputed cell by cell",
+            "module": "q_proj",
+            "row": 1,
+            "column": 1,
+            "expected": 1.0,
+            "actual": 0.0,
+            "error": 1.0,
+            "tolerance": 1e-06
+          },
+          {
+            "kind": "merged_weight_mismatch",
+            "reason": "LoRA merge: merged weight is not base plus alpha over rank times B at A, recomputed cell by cell",
+            "module": "v_proj",
+            "row": 1,
+            "column": 1,
+            "expected": 1.25,
+            "actual": 1.75,
+            "error": 0.5,
+            "tolerance": 1e-06
+          }
+        ],
+        "missing_evidence": []
+      }
+    },
+    {
+      "variant": "lora adapter still active",
+      "detected": true,
+      "verdict": "FAILED",
+      "cases_run": 2,
+      "counterexample": {
+        "kind": "adapter_still_active",
+        "reason": "LoRA merge: adapter is still active after the merge, so serving applies the update twice, once folded in and once live",
+        "violation_count": 1,
+        "violations": [
+          {
+            "kind": "adapter_still_active",
+            "reason": "LoRA merge: adapter is still active after the merge, so serving applies the update twice, once folded in and once live"
+          }
+        ],
+        "missing_evidence": []
+      }
+    },
+    {
+      "variant": "lora unmerge keeps merged",
+      "detected": true,
+      "verdict": "FAILED",
+      "cases_run": 2,
+      "counterexample": {
+        "kind": "unmerge_mismatch",
+        "reason": "LoRA merge: unmerging does not restore the base weight, so the next adapter would start from contaminated weights",
+        "module": "q_proj",
+        "error": 1.0,
+        "tolerance": 1e-06,
+        "violation_count": 2,
+        "violations": [
+          {
+            "kind": "unmerge_mismatch",
+            "reason": "LoRA merge: unmerging does not restore the base weight, so the next adapter would start from contaminated weights",
+            "module": "q_proj",
+            "error": 1.0,
+            "tolerance": 1e-06
+          },
+          {
+            "kind": "unmerge_mismatch",
+            "reason": "LoRA merge: unmerging does not restore the base weight, so the next adapter would start from contaminated weights",
+            "module": "v_proj",
+            "error": 0.5,
+            "tolerance": 1e-06
           }
         ],
         "missing_evidence": []

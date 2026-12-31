@@ -76,7 +76,14 @@ state, no reachable dead end or EOS trap inside the token
 budget, and forced tokens counted honestly, so a mask
 after sampling, a stale mask, version drift, an empty
 mask, unreachable EOS, and a masked token sampled fail
-naming each violation, and thin evidence is unknown).
+naming each violation, and thin evidence is unknown), and LoRA
+adapter merge (a merged weight equals base plus alpha over
+rank times B at A, recomputed cell by cell, pinned to the
+stated base model and tokenizer revisions, rank, alpha,
+scaling, target modules, dtype, and device, unmerging
+restores the base, and the adapter is not still active
+after the merge, so serving cannot apply the update twice,
+and thin evidence is unknown).
 
 Standard library only. Runs on a laptop.
 """
@@ -171,6 +178,11 @@ from .frames import (
     constrained_decoding_stats,
     check_constrained_decoding,
     verify_constrained_decoding,
+    lora_merge_contract,
+    lora_merge_ok,
+    lora_merge_stats,
+    check_lora_merge,
+    verify_lora_merge,
     schema_evolution_contract,
     schema_evolution_ok,
     schema_evolution_stats,
@@ -194,7 +206,7 @@ from .frames import (
     separation_contract,
 )
 
-__version__ = "0.24.0"
+__version__ = "0.25.0"
 __all__ = [
     "Contract",
     "ContractViolation",
@@ -302,6 +314,11 @@ __all__ = [
     "constrained_decoding_stats",
     "check_constrained_decoding",
     "verify_constrained_decoding",
+    "lora_merge_contract",
+    "lora_merge_ok",
+    "lora_merge_stats",
+    "check_lora_merge",
+    "verify_lora_merge",
     "join_cardinality",
     "join_contract",
     "check_join",

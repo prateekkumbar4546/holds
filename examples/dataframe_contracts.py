@@ -10,7 +10,9 @@ payment mix published only while its categories stay within
 stated bounds of a reference batch, and next token candidates
 truncated to their nucleus at a stated top_p and renormalized,
 and a grammar constrained decoding trace whose mask runs
-before sampling, checked with holds.frames.
+before sampling, and a LoRA adapter merged into a base
+model at alpha over rank scaling, checked with
+holds.frames.
 
 The split functions are ordinary code. The contract next to each
 one is the part a reviewer reads: no id, group, or time leakage
@@ -28,7 +30,8 @@ from holds import (aggregation_contract, as_of_join_contract,
                    implication_contract, interval_contract,
                    is_separated, monotonic_contract,
                    join_contract, leakage_free,
-                   lag_contract, nucleus_contract, ordering_contract,
+                   lag_contract, lora_merge_contract,
+                   nucleus_contract, ordering_contract,
                    rolling_contract,
                    reconciliation_contract,
                    schema_evolution_contract,
@@ -1158,3 +1161,127 @@ def apply_grammar_mask(rows: list):
                 row["state"]][row["sampled"]],
         })
     return trace
+
+
+# A LoRA adapter merged into a small base model. The adapter
+# targets the query and value projections at rank 2 with alpha
+# 4, so the scaling is 2. Merging folds scaling times B at A
+# into each base weight and switches the adapter off, so
+# serving applies the update once. Unmerging subtracts the
+# same update and restores the base exactly. The record is
+# pinned to the base model and tokenizer revisions the
+# adapter was trained against, with dtype and device stated,
+# so a merge into a newer checkpoint fails instead of
+# serving weights that were never trained together.
+LORA_BASE_REVISION = "base-v7"
+LORA_TOKENIZER_REVISION = "tok-v3"
+LORA_RANK = 2
+LORA_ALPHA = 4
+LORA_TARGET_MODULES = ["q_proj", "v_proj"]
+LORA_DTYPE = "float32"
+LORA_DEVICE = "cpu"
+LORA_SPEC = {
+    "base_model_revision": LORA_BASE_REVISION,
+    "tokenizer_revision": LORA_TOKENIZER_REVISION,
+    "rank": LORA_RANK,
+    "alpha": LORA_ALPHA,
+    "target_modules": list(LORA_TARGET_MODULES),
+    "dtype": LORA_DTYPE,
+    "device": LORA_DEVICE,
+    "modules": [
+        {"name": "q_proj",
+         "base": [[1.0, 0.5], [0.0, 2.0]],
+         "lora_a": [[0.1, -0.2], [0.3, 0.4]],
+         "lora_b": [[1.0, 0.0], [0.5, -1.0]]},
+        {"name": "v_proj",
+         "base": [[0.25, -1.0], [1.5, 0.75]],
+         "lora_a": [[-0.1, 0.2], [0.05, 0.1]],
+         "lora_b": [[0.0, 2.0], [1.0, 0.5]]},
+    ],
+}
+
+_lora = lora_merge_contract(
+    LORA_BASE_REVISION, LORA_TOKENIZER_REVISION,
+    LORA_RANK, LORA_ALPHA, LORA_TARGET_MODULES,
+    LORA_DTYPE, LORA_DEVICE, name="merge_lora_adapter")
+
+
+def _merge_lora_ensures(spec, result):
+    # The merge contract judges the record it is handed,
+    # so a merge that rewrites the base or adapter
+    # weights and then merges the rewrite would pass.
+    # Conservation of the input weights and stated
+    # metadata is the other half, as in the examples
+    # above.
+    if not isinstance(result, dict):
+        return False
+    for field in ("base_model_revision",
+                  "tokenizer_revision", "rank", "alpha",
+                  "target_modules", "dtype", "device"):
+        if result.get(field) != spec.get(field):
+            return False
+    given = {entry["name"]: entry
+             for entry in spec["modules"]}
+    produced = result.get("modules")
+    if not isinstance(produced, list) \
+            or len(produced) != len(given):
+        return False
+    for entry in produced:
+        source = given.get(entry.get("name"))
+        if source is None:
+            return False
+        for field in ("base", "lora_a", "lora_b"):
+            if entry.get(field) != source[field]:
+                return False
+    return _lora.ensures(spec, result)
+
+
+@contract(requires=_lora.requires,
+          ensures=_merge_lora_ensures,
+          name="merge_lora_adapter")
+def merge_lora_adapter(spec: dict):
+    """Merge a LoRA adapter into the base weights and
+    state the evidence: the revisions, rank, alpha,
+    scaling, target modules, dtype, and device, the
+    merged weight as base plus alpha over rank times B
+    at A, the unmerged weight restored to the base, and
+    the adapter switched off so serving cannot apply
+    the update twice. The contract fails naming each
+    violation when the scaling is wrong, the merge is
+    pinned to the wrong revision, unmerging does not
+    restore the base, or the adapter stays active."""
+    scaling = spec["alpha"] / spec["rank"]
+    modules = []
+    for entry in spec["modules"]:
+        base = entry["base"]
+        lora_a = entry["lora_a"]
+        lora_b = entry["lora_b"]
+        merged = [
+            [base[i][j] + scaling * sum(
+                lora_b[i][k] * lora_a[k][j]
+                for k in range(spec["rank"]))
+             for j in range(len(base[i]))]
+            for i in range(len(base))]
+        modules.append({
+            "name": entry["name"],
+            "base": [list(row) for row in base],
+            "lora_a": [list(row) for row in lora_a],
+            "lora_b": [list(row) for row in lora_b],
+            "merged": merged,
+            "unmerged": [list(row) for row in base],
+        })
+    return {
+        "base_model_revision":
+            spec["base_model_revision"],
+        "tokenizer_revision":
+            spec["tokenizer_revision"],
+        "rank": spec["rank"],
+        "alpha": spec["alpha"],
+        "scaling": scaling,
+        "target_modules": list(spec["target_modules"]),
+        "dtype": spec["dtype"],
+        "device": spec["device"],
+        "merged": True,
+        "adapter_active": False,
+        "modules": modules,
+    }

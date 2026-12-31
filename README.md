@@ -89,7 +89,7 @@ It is deliberately honest about limits:
 4. CSV field round trip: quoting then decoding is identity,
    including commas, quotes, and line breaks.
 
-`examples/dataframe_contracts.py` adds twenty-one dataframe shaped
+`examples/dataframe_contracts.py` adds twenty-two dataframe shaped
 components over plain dict rows: group split (no group on both
 sides), time split (train strictly before the cutoff), feature
 selection (no target, no forbidden columns, nothing dropped), a
@@ -125,11 +125,14 @@ stated bounds of a reference batch, and next token
 candidates truncated to their nucleus at a stated top_p
 and renormalized to sum to 1, and a grammar constrained
 decoding trace published only while its mask runs before
-sampling and stays pinned to the schema version.
+sampling and stays pinned to the schema version, and a
+LoRA adapter merged into a base model only while the
+merged weights recompute from base plus alpha over rank
+times B at A and the adapter is switched off.
 
 ## Seeded-bug benchmark
 
-`benchmarks/seeded_bugs.py` runs sixty-three plausible but wrong
+`benchmarks/seeded_bugs.py` runs sixty-six plausible but wrong
 implementations against the same contracts: rounding the wrong
 way, float money math, sorting away the median anchor, dropping a
 chunk boundary, a batch shifted by a unit change, order ids cast
@@ -157,8 +160,11 @@ dropping the crossing candidate or keeping one candidate
 too many or forgetting to renormalize, a constrained
 decoding trace sampling before masking or reusing a stale
 mask or running a mask built for the previous schema
-version, and similar.
-Current result: 63 of 63 caught, each with a concrete
+version, a LoRA merge applying alpha instead of alpha
+over rank or leaving the adapter active after merging or
+unmerging to the merged weight instead of the base, and
+similar.
+Current result: 66 of 66 caught, each with a concrete
 counterexample. Results in `benchmarks/results.json`.
 
 One honest note from building it: the first quantile contract
@@ -774,6 +780,43 @@ over plain dict rows, no dataframe library needed:
   differs from the clean one. The eval masks are
   simulated layered grammars, not a real grammar engine,
   and that limit is stated with the numbers.
+- LoRA adapter merge: a merged weight must equal base
+  plus alpha over rank times B at A, recomputed cell by
+  cell within a stated tolerance (default 1e-6), so
+  merging with alpha instead of alpha over rank, or
+  perturbing a merged cell, fails naming the module,
+  the worst cell, and the expected value beside the
+  actual one. The record is pinned to the stated base
+  model revision and tokenizer revision, and states the
+  rank, alpha, scaling, target modules, dtype, and
+  device, so merging into a newer checkpoint, pairing a
+  tokenizer the adapter never saw, a rank the adapter
+  shapes do not carry, a missing or unexpected target
+  module, and a dtype or device change fail naming the
+  field. Unmerging must restore the base within the
+  same tolerance, and a merged record with the adapter
+  still active fails, because serving would apply the
+  update twice, once folded in and once live. Every
+  violation found is named, not just the first. Thin
+  evidence (no revision, rank, alpha, scaling, target
+  modules, dtype, device, merged or adapter active
+  flag, no modules, or no unmerged weight) is unknown,
+  not a pass, with the missing evidence named;
+  `verify_lora_merge` returns pass, fail, or unknown
+  with the full violation list. Whether the adapter was
+  trained well, whether the stated base weights are the
+  real checkpoint rather than a copy, and whether
+  serving loads this record rather than another one are
+  outside what these numbers can settle; the report
+  note says so. In the seeded eval behind the tests,
+  300 seeded synthetic adapters with clean merges pass
+  300 of 300, and wrong scaling, adapter still active,
+  unmerge not restoring the base, base revision
+  mismatch, a perturbed merged cell, and dtype mismatch
+  are each detected in 300 of 300 cases where the
+  faulty record differs from the clean one. The eval
+  matrices are synthetic, with no real model and no
+  GPU, and that limit is stated with the numbers.
 
 Each invariant is a predicate (`is_separated`, `schema_holds`,
 `leakage_free`, `unique_keys`, `point_in_time_ok`,
@@ -784,7 +827,7 @@ Each invariant is a predicate (`is_separated`, `schema_holds`,
 `monotonic_ok`, `cadence_ok`,
 `schema_evolution_ok`, `as_of_join_ok`, `rolling_ok`,
 `lag_ok`, `category_drift_ok`, `nucleus_ok`,
-`constrained_decoding_ok`), a contract
+`constrained_decoding_ok`, `lora_merge_ok`), a contract
 factory for `check()`
 (`separation_contract`, `schema_contract`, `leakage_contract`,
 `unique_contract`, `point_in_time_contract`, `join_contract`,
@@ -797,7 +840,8 @@ factory for `check()`
 `cadence_contract`, `schema_evolution_contract`,
 `as_of_join_contract`, `rolling_contract`, `lag_contract`,
 `category_drift_contract`, `nucleus_contract`,
-`constrained_decoding_contract`),
+`constrained_decoding_contract`,
+`lora_merge_contract`),
 and a direct checker for data you already have
 (`check_separation`, `check_schema`, `check_leakage`,
 `check_unique`, `check_point_in_time`, `check_join`,
@@ -808,7 +852,7 @@ and a direct checker for data you already have
 `check_monotonic`, `check_cadence`,
 `check_schema_evolution`, `check_as_of_join`,
 `check_rolling`, `check_lag`, `check_category_drift`, `check_nucleus`,
-`check_constrained_decoding`).
+`check_constrained_decoding`, `check_lora_merge`).
 `drift_stats` gives the
 per-column PSI, bin
 shares, and quantile shifts without a verdict, the way
@@ -818,8 +862,8 @@ shares, and quantile shifts without a verdict, the way
 `interval_stats`, `monotonic_stats`, `cadence_stats`,
 `schema_evolution_stats`, `as_of_join_stats`,
 `rolling_stats`, `lag_stats`, `category_drift_stats`,
-`nucleus_stats`, and `constrained_decoding_stats`
-give their
+`nucleus_stats`, `constrained_decoding_stats`, and
+`lora_merge_stats` give their
 arithmetic.
 Direct checks return verdict TESTED with the row count: exact
 over these rows, silent about tomorrow's.
@@ -1217,6 +1261,31 @@ set, EOS step, and shortest EOS path without a verdict,
 and `verify_constrained_decoding` returns pass, fail, or
 unknown with every violation named.
 
+The LoRA merge check, on an adapter merged into the base
+weights and left active, so serving would apply the
+update twice (real output):
+
+```console
+>>> check_lora_merge(broken, LORA_BASE_REVISION,
+...                  LORA_TOKENIZER_REVISION, LORA_RANK,
+...                  LORA_ALPHA, LORA_TARGET_MODULES,
+...                  LORA_DTYPE, LORA_DEVICE).summary()
+"check_lora_merge: FAILED cases=2 counterexample={'kind': 'adapter_still_active', 'reason': 'LoRA merge: adapter is still active after the merge, so serving applies the update twice, once folded in and once live', 'violation_count': 1, 'violations': [{'kind': 'adapter_still_active', 'reason': 'LoRA merge: adapter is still active after the merge, so serving applies the update twice, once folded in and once live'}], 'missing_evidence': []}"
+>>> check_lora_merge(merged, LORA_BASE_REVISION,
+...                  LORA_TOKENIZER_REVISION, LORA_RANK,
+...                  LORA_ALPHA, LORA_TARGET_MODULES,
+...                  LORA_DTYPE, LORA_DEVICE).summary()
+'check_lora_merge: TESTED cases=2'
+```
+
+Every merged weight recomputes exactly and the model
+loads fine; the counterexample still names the flag that
+would double the update at serving time.
+`lora_merge_stats` gives the module and parameter counts,
+the scaling, and the largest merge and unmerge errors
+without a verdict, and `verify_lora_merge` returns pass,
+fail, or unknown with every violation named.
+
 And the transformed-target check, on a feature that is the
 target doubled under a new name (real output):
 
@@ -1298,7 +1367,7 @@ If you use this software, please cite it:
 @software{holds2026,
   author = {Kumbar, Prateek Kumar},
   title = {holds: contracts for Python data code},
-  version = {0.24.0},
+  version = {0.25.0},
   year = {2026},
   url = {https://github.com/prateekkumbar4546/holds}
 }
