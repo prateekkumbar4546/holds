@@ -12099,3 +12099,904 @@ def check_lora_merge(record, base_model_revision,
         f"{stats['max_unmerge_error']} "
         f"violations={stats['violations']}")
     return report
+
+
+# Speculative decoding (draft and target) contracts.
+#
+# A small draft model proposes gamma tokens, the target model
+# scores them in one pass, and the output is supposed to follow
+# the target distribution exactly, only faster. That exactness
+# rests on one rule per proposed token x, with draft probability
+# q(x), target probability p(x), and a uniform draw u in [0, 1):
+# accept x when u is below min(1, p(x) / q(x)). The first
+# rejection stops the round: the replacement token is drawn from
+# the residual distribution norm(max(0, p - q)) at that position,
+# and every later draft token is discarded, because it was
+# conditioned on a prefix that never happened. When every draft
+# token is accepted, one bonus token is drawn from the target
+# distribution at the next position, so a round emits the
+# accepted prefix plus exactly one more token.
+#
+# Each shortcut breaks the distribution quietly. Accepting every
+# draft token serves the draft model. Resampling a rejection from
+# the target distribution instead of the residual double counts
+# the mass the draft already proposed. Emitting a token after a
+# rejection publishes text conditioned on a rejected prefix.
+# Skipping the bonus token wastes the one free token per round
+# and shifts every later position. None of these raise an error;
+# the text just stops being target distributed.
+#
+# The record states the draft model, target model, and tokenizer
+# revisions, the mode (sampling; a greedy trace follows a
+# different rule and is not judged here), gamma, and per round
+# the start position, the draft tokens, and one step per examined
+# draft token: position, draft token, draft distribution, target
+# distribution, uniform draw, and the accepted flag. A rejection
+# round also states the residual distribution and the resampled
+# token; an all accepted round states the bonus target
+# distribution and the bonus token. Every round states the
+# emitted tokens. Distributions are sparse dicts from token to
+# probability; a token absent from a distribution has probability
+# zero there. Positions must run consecutively within a round
+# and across rounds, so a round that starts where the previous
+# round did not end fails naming both positions.
+#
+# Verdicts name the evidence honestly. A record that breaks a
+# stated rule is a violation, and every violation found is named,
+# not just the first. Missing evidence (no revision, mode, gamma,
+# or rounds, a round without its start position, draft tokens,
+# steps, or emitted tokens, a step without its distributions,
+# uniform draw, or accepted flag, a rejection without its
+# residual distribution or resampled token, an all accepted round
+# without its bonus distribution or bonus token) is unknown, not
+# a pass. Malformed records (a distribution that does not sum to
+# 1, a probability outside [0, 1], a uniform draw outside [0, 1),
+# a draft token the draft distribution gives probability zero, a
+# bool where a token or number belongs) fail, because a record
+# that cannot be read is not thin evidence, it is wrong. Whether
+# the stated distributions are the ones the models actually
+# produced, whether the uniform draws were drawn fairly rather
+# than chosen after the fact, and whether the resampled and bonus
+# tokens were drawn from their distributions rather than picked
+# from inside their support are outside what these numbers can
+# settle; the report note says so.
+
+
+def _spec_token_ok(value):
+    return (isinstance(value, int)
+            and not isinstance(value, bool)) \
+        or (isinstance(value, str) and bool(value))
+
+
+def _validate_spec_args(draft_model_revision,
+                        target_model_revision,
+                        tokenizer_revision, gamma,
+                        eos_token, tolerance):
+    for label, value in (
+            ("draft_model_revision", draft_model_revision),
+            ("target_model_revision",
+             target_model_revision),
+            ("tokenizer_revision", tokenizer_revision)):
+        if not _is_token(value):
+            raise ValueError(
+                f"{label} must be a non-empty string or "
+                f"an int, got {value!r}; the trace is "
+                "pinned to it, so it has to name a "
+                "revision")
+    if isinstance(gamma, bool) \
+            or not isinstance(gamma, int) or gamma <= 0:
+        raise ValueError(
+            f"gamma must be a positive int, got {gamma!r}")
+    if eos_token is not None and not _spec_token_ok(eos_token):
+        raise ValueError(
+            "eos_token must be an int token id, a "
+            f"non-empty string, or None, got {eos_token!r}")
+    if isinstance(tolerance, bool) \
+            or not isinstance(tolerance, (int, float)) \
+            or not math.isfinite(tolerance) \
+            or tolerance < 0:
+        raise ValueError(
+            "tolerance must be a finite number at or "
+            f"above 0, got {tolerance!r}")
+
+
+def _spec_distribution(value, tolerance):
+    """A sparse token to probability dict, or None when the
+    value is not one: tokens are int ids or non-empty strings,
+    probabilities are finite numbers in [0, 1], and the total
+    sits within tolerance of 1."""
+    if not isinstance(value, dict) or not value:
+        return None
+    out = {}
+    for token, prob in value.items():
+        if not _spec_token_ok(token):
+            return None
+        if isinstance(prob, bool) \
+                or not isinstance(prob, (int, float)) \
+                or not math.isfinite(prob) \
+                or prob < 0 or prob > 1:
+            return None
+        out[token] = float(prob)
+    if abs(sum(out.values()) - 1.0) > tolerance:
+        return None
+    return out
+
+
+def _spec_scan(record, draft_model_revision,
+               target_model_revision, tokenizer_revision,
+               gamma, eos_token, tolerance):
+    violations = []
+    missing = []
+
+    def violate(kind, reason, **fields):
+        violations.append(
+            {"kind": kind,
+             "reason": "speculative decoding: " + reason,
+             **fields})
+
+    def miss(what, **fields):
+        entry = what
+        if fields:
+            entry = what + " (" + ", ".join(
+                f"{key}={value!r}"
+                for key, value in fields.items()) + ")"
+        if entry not in missing:
+            missing.append(entry)
+
+    stats = {
+        "rounds": 0,
+        "gamma": gamma,
+        "draft_tokens": 0,
+        "examined_tokens": 0,
+        "accepted_tokens": 0,
+        "rejected_rounds": 0,
+        "bonus_tokens": 0,
+        "emitted_tokens": 0,
+        "acceptance_rate": None,
+        "tokens_per_round": None,
+    }
+    if not isinstance(record, dict):
+        violate("malformed_record",
+                "record is not a dict stating the trace",
+                record_type=type(record).__name__)
+        return violations, missing, stats
+
+    pinned = (
+        ("draft_model_revision", draft_model_revision,
+         "draft_revision_mismatch",
+         "draft tokens were proposed by a different "
+         "draft model revision than the one stated"),
+        ("target_model_revision", target_model_revision,
+         "target_revision_mismatch",
+         "draft tokens were scored by a different "
+         "target model revision than the one stated"),
+        ("tokenizer_revision", tokenizer_revision,
+         "tokenizer_revision_mismatch",
+         "trace was recorded under a different "
+         "tokenizer revision than the one stated"),
+    )
+    for field, stated, kind, reason in pinned:
+        if field not in record:
+            miss(f"no {field}, so the trace cannot be "
+                 "pinned to the stated value")
+        elif record[field] != stated:
+            violate(kind, reason,
+                    **{field: repr(record[field]),
+                       "stated_" + field: repr(stated)})
+
+    if "mode" not in record:
+        miss("no mode, so whether the sampling "
+             "acceptance rule is the rule this trace "
+             "claims is unstated")
+    elif record["mode"] != "sampling":
+        violate("mode_mismatch",
+                "trace does not state sampling mode, so "
+                "the acceptance rule checked here is not "
+                "the rule it claims to follow",
+                mode=repr(record["mode"]))
+    if "gamma" not in record:
+        miss("no gamma, so the stated draft length "
+             "cannot be checked")
+    elif record["gamma"] != gamma \
+            or isinstance(record["gamma"], bool):
+        violate("gamma_mismatch",
+                "record states a different gamma than "
+                "the one stated",
+                gamma=repr(record["gamma"]),
+                stated_gamma=gamma)
+
+    rounds = record.get("rounds")
+    if "rounds" not in record or rounds == []:
+        miss("no rounds, so no acceptance decision "
+             "can be recomputed")
+        return violations, missing, stats
+    if not isinstance(rounds, (list, tuple)):
+        violate("malformed_record",
+                "rounds is not a list of round entries",
+                rounds_type=type(rounds).__name__)
+        return violations, missing, stats
+    stats["rounds"] = len(rounds)
+
+    expected_start = None
+    eos_seen = False
+    for r_index, entry in enumerate(rounds):
+        if eos_seen:
+            violate("rounds_after_eos",
+                    "a round runs after the end of "
+                    "sequence token was emitted",
+                    round=r_index)
+        if not isinstance(entry, dict):
+            violate("malformed_round",
+                    "round entry is not a dict stating "
+                    "the round",
+                    round=r_index)
+            expected_start = None
+            continue
+
+        start = entry.get("start_position")
+        start_ok = isinstance(start, int) \
+            and not isinstance(start, bool) and start >= 0
+        if "start_position" not in entry:
+            miss("round has no start_position, so "
+                 "position continuity cannot be checked",
+                 round=r_index)
+        elif not start_ok:
+            violate("malformed_round",
+                    "start_position is not a non-negative "
+                    "int",
+                    round=r_index,
+                    start_position=repr(start))
+        elif expected_start is not None \
+                and start != expected_start:
+            violate("position_gap",
+                    "round starts at a position the "
+                    "previous round did not end at, so "
+                    "tokens were skipped or repeated "
+                    "between rounds",
+                    round=r_index, start_position=start,
+                    expected_start_position=expected_start)
+
+        draft_tokens = entry.get("draft_tokens")
+        draft_ok = isinstance(draft_tokens, (list, tuple))
+        if "draft_tokens" not in entry:
+            miss("round has no draft_tokens, so what "
+                 "the draft model proposed is unstated",
+                 round=r_index)
+            draft_tokens = []
+        elif not draft_ok:
+            violate("malformed_round",
+                    "draft_tokens is not a list of tokens",
+                    round=r_index)
+            draft_tokens = []
+        else:
+            stats["draft_tokens"] += len(draft_tokens)
+            if len(draft_tokens) != gamma:
+                violate("draft_length_mismatch",
+                        "round proposes a number of draft "
+                        "tokens other than the stated "
+                        "gamma",
+                        round=r_index,
+                        draft_tokens=len(draft_tokens),
+                        stated_gamma=gamma)
+            for token in draft_tokens:
+                if not _spec_token_ok(token):
+                    violate("malformed_round",
+                            "draft token is not an int "
+                            "token id or a non-empty "
+                            "string",
+                            round=r_index,
+                            draft_token=repr(token))
+
+        steps = entry.get("steps")
+        if "steps" not in entry:
+            miss("round has no steps, so no acceptance "
+                 "decision can be recomputed",
+                 round=r_index)
+            steps = []
+        elif not isinstance(steps, (list, tuple)):
+            violate("malformed_round",
+                    "steps is not a list of step entries",
+                    round=r_index)
+            steps = []
+
+        accepted_prefix = []
+        rejection = None
+        examined = 0
+        for s_index, step in enumerate(steps):
+            if rejection is not None:
+                violate("step_after_rejection",
+                        "a draft token past the first "
+                        "rejection was examined, but it "
+                        "was conditioned on a prefix that "
+                        "never happened and must be "
+                        "discarded unexamined",
+                        round=r_index, step=s_index,
+                        rejection_step=rejection[0])
+                continue
+            if not isinstance(step, dict):
+                violate("malformed_step",
+                        "step entry is not a dict "
+                        "stating the decision",
+                        round=r_index, step=s_index)
+                continue
+            examined += 1
+            if s_index >= len(draft_tokens):
+                violate("step_without_draft_token",
+                        "step examines more draft tokens "
+                        "than the round proposed",
+                        round=r_index, step=s_index)
+                continue
+            token = draft_tokens[s_index]
+            if "draft_token" not in step:
+                miss("step has no draft_token, so which "
+                     "token was judged is unstated",
+                     round=r_index, step=s_index)
+            elif step["draft_token"] != token:
+                violate("draft_token_mismatch",
+                        "step judges a different token "
+                        "than the one the draft model "
+                        "proposed at this position",
+                        round=r_index, step=s_index,
+                        draft_token=repr(
+                            step["draft_token"]),
+                        proposed_token=repr(token))
+            if "position" not in step:
+                miss("step has no position, so where "
+                     "the token sits is unstated",
+                     round=r_index, step=s_index)
+            elif start_ok and step["position"] != \
+                    start + s_index:
+                violate("position_mismatch",
+                        "step position is not the round "
+                        "start plus its index, so the "
+                        "target scored a different "
+                        "position than the one emitted",
+                        round=r_index, step=s_index,
+                        position=repr(step["position"]),
+                        expected_position=start + s_index)
+
+            draft_dist = target_dist = None
+            for field in ("draft_dist", "target_dist"):
+                if field not in step:
+                    miss(f"step has no {field}, so the "
+                         "acceptance threshold cannot be "
+                         "recomputed",
+                         round=r_index, step=s_index)
+                    continue
+                parsed = _spec_distribution(
+                    step[field], tolerance)
+                if parsed is None:
+                    violate("malformed_distribution",
+                            f"{field} is not a sparse "
+                            "distribution summing to 1 "
+                            "over int or string tokens",
+                            round=r_index, step=s_index,
+                            field=field)
+                elif field == "draft_dist":
+                    draft_dist = parsed
+                else:
+                    target_dist = parsed
+
+            uniform = step.get("uniform")
+            uniform_ok = isinstance(
+                uniform, (int, float)) \
+                and not isinstance(uniform, bool) \
+                and math.isfinite(uniform) \
+                and 0 <= uniform < 1
+            if "uniform" not in step:
+                miss("step has no uniform draw, so the "
+                     "acceptance decision cannot be "
+                     "recomputed",
+                     round=r_index, step=s_index)
+            elif not uniform_ok:
+                violate("malformed_step",
+                        "uniform draw is not a number "
+                        "in [0, 1)",
+                        round=r_index, step=s_index,
+                        uniform=repr(uniform))
+            accepted = step.get("accepted")
+            if "accepted" not in step:
+                miss("step has no accepted flag, so "
+                     "the decision taken is unstated",
+                     round=r_index, step=s_index)
+                accepted = None
+            elif not isinstance(accepted, bool):
+                violate("malformed_step",
+                        "accepted flag is not a bool",
+                        round=r_index, step=s_index,
+                        accepted=repr(accepted))
+                accepted = None
+
+            if draft_dist is None or target_dist is None \
+                    or not _spec_token_ok(token):
+                continue
+            q = draft_dist.get(token, 0.0)
+            p = target_dist.get(token, 0.0)
+            if q <= 0:
+                violate("draft_token_zero_probability",
+                        "draft token carries probability "
+                        "zero under the draft "
+                        "distribution, so it cannot have "
+                        "been sampled from it",
+                        round=r_index, step=s_index,
+                        draft_token=repr(token))
+                continue
+            threshold = min(1.0, p / q)
+            if uniform_ok and accepted is not None:
+                expected = uniform < threshold
+                if accepted != expected:
+                    violate("acceptance_mismatch",
+                            "accepted flag does not match "
+                            "the uniform draw against "
+                            "min(1, p over q), so the "
+                            "output is not target "
+                            "distributed at this position",
+                            round=r_index, step=s_index,
+                            draft_token=repr(token),
+                            draft_probability=q,
+                            target_probability=p,
+                            threshold=threshold,
+                            uniform=float(uniform),
+                            accepted=accepted,
+                            expected_accepted=expected)
+            if accepted:
+                accepted_prefix.append(token)
+            elif accepted is False:
+                rejection = (s_index, token, draft_dist,
+                             target_dist)
+        stats["examined_tokens"] += examined
+        stats["accepted_tokens"] += len(accepted_prefix)
+
+        emitted = entry.get("emitted_tokens")
+        emitted_ok = isinstance(emitted, (list, tuple))
+        if "emitted_tokens" not in entry:
+            miss("round has no emitted_tokens, so what "
+                 "the round published is unstated",
+                 round=r_index)
+            emitted = None
+        elif not emitted_ok:
+            violate("malformed_round",
+                    "emitted_tokens is not a list of "
+                    "tokens",
+                    round=r_index)
+            emitted = None
+        else:
+            stats["emitted_tokens"] += len(emitted)
+            for token in emitted:
+                if not _spec_token_ok(token):
+                    violate("malformed_round",
+                            "emitted token is not an int "
+                            "token id or a non-empty "
+                            "string",
+                            round=r_index,
+                            emitted_token=repr(token))
+
+        replacement = None
+        replacement_known = False
+        if rejection is not None:
+            stats["rejected_rounds"] += 1
+            s_index, token, draft_dist, target_dist = \
+                rejection
+            residual = {}
+            mass = 0.0
+            for cand in set(draft_dist) | set(target_dist):
+                diff = target_dist.get(cand, 0.0) \
+                    - draft_dist.get(cand, 0.0)
+                if diff > 0:
+                    residual[cand] = diff
+                    mass += diff
+            if mass > 0:
+                residual = {cand: prob / mass
+                            for cand, prob
+                            in residual.items()}
+            if "residual_dist" not in entry:
+                miss("rejection round has no "
+                     "residual_dist, so the "
+                     "distribution the replacement was "
+                     "drawn from is unstated",
+                     round=r_index)
+            else:
+                stated = _spec_distribution(
+                    entry["residual_dist"], tolerance)
+                if stated is None:
+                    violate("malformed_distribution",
+                            "residual_dist is not a "
+                            "sparse distribution summing "
+                            "to 1 over int or string "
+                            "tokens",
+                            round=r_index,
+                            field="residual_dist")
+                else:
+                    worst = None
+                    for cand in set(stated) | set(residual):
+                        error = abs(
+                            stated.get(cand, 0.0)
+                            - residual.get(cand, 0.0))
+                        if worst is None \
+                                or error > worst[0]:
+                            worst = (error, cand)
+                    if worst is not None \
+                            and worst[0] > tolerance:
+                        violate("residual_mismatch",
+                                "stated residual "
+                                "distribution is not "
+                                "norm(max(0, p minus q)) "
+                                "at the rejection "
+                                "position, so the "
+                                "replacement was not drawn "
+                                "from the distribution "
+                                "that keeps the output "
+                                "target distributed",
+                                round=r_index,
+                                step=s_index,
+                                token=repr(worst[1]),
+                                stated_probability=stated.get(
+                                    worst[1], 0.0),
+                                expected_probability=
+                                residual.get(worst[1], 0.0),
+                                error=worst[0])
+            if "resampled_token" not in entry:
+                miss("rejection round has no "
+                     "resampled_token, so the "
+                     "replacement published is unstated",
+                     round=r_index)
+            else:
+                replacement = entry["resampled_token"]
+                replacement_known = True
+                if not _spec_token_ok(replacement):
+                    violate("malformed_round",
+                            "resampled token is not an "
+                            "int token id or a non-empty "
+                            "string",
+                            round=r_index,
+                            resampled_token=repr(
+                                replacement))
+                elif residual.get(replacement, 0.0) <= 0:
+                    violate(
+                        "resampled_outside_residual",
+                        "resampled token carries "
+                        "probability zero under the "
+                        "residual distribution, so it "
+                        "was drawn from some other "
+                        "distribution, such as the "
+                        "target itself",
+                        round=r_index, step=s_index,
+                        resampled_token=repr(replacement),
+                        target_probability=target_dist.get(
+                            replacement, 0.0),
+                        draft_probability=draft_dist.get(
+                            replacement, 0.0))
+            if "bonus_token" in entry:
+                violate("bonus_after_rejection",
+                        "round states a bonus token "
+                        "after a rejection, but the "
+                        "bonus token exists only when "
+                        "every draft token is accepted",
+                        round=r_index)
+        elif len(steps) >= len(draft_tokens) \
+                and draft_tokens:
+            # Every proposed token was examined and none
+            # was rejected: the round owes a bonus token.
+            if "bonus_target_dist" not in entry:
+                miss("all accepted round has no "
+                     "bonus_target_dist, so the "
+                     "distribution the bonus token was "
+                     "drawn from is unstated",
+                     round=r_index)
+                bonus_dist = None
+            else:
+                bonus_dist = _spec_distribution(
+                    entry["bonus_target_dist"], tolerance)
+                if bonus_dist is None:
+                    violate("malformed_distribution",
+                            "bonus_target_dist is not a "
+                            "sparse distribution summing "
+                            "to 1 over int or string "
+                            "tokens",
+                            round=r_index,
+                            field="bonus_target_dist")
+            if "bonus_token" not in entry:
+                miss("all accepted round has no "
+                     "bonus_token, so the free token "
+                     "the target pass already scored "
+                     "was dropped and every later "
+                     "position shifts",
+                     round=r_index)
+            else:
+                replacement = entry["bonus_token"]
+                replacement_known = True
+                stats["bonus_tokens"] += 1
+                if not _spec_token_ok(replacement):
+                    violate("malformed_round",
+                            "bonus token is not an int "
+                            "token id or a non-empty "
+                            "string",
+                            round=r_index,
+                            bonus_token=repr(replacement))
+                elif bonus_dist is not None \
+                        and bonus_dist.get(
+                            replacement, 0.0) <= 0:
+                    violate("bonus_outside_target",
+                            "bonus token carries "
+                            "probability zero under the "
+                            "bonus target distribution, "
+                            "so it was not drawn from "
+                            "the target at the next "
+                            "position",
+                            round=r_index,
+                            bonus_token=repr(replacement))
+            if "resampled_token" in entry:
+                violate("resample_without_rejection",
+                        "round states a resampled token "
+                        "but no draft token was "
+                        "rejected",
+                        round=r_index)
+        else:
+            if steps:
+                miss("round examines fewer draft "
+                     "tokens than it proposed with no "
+                     "rejection, so whether the rest "
+                     "were accepted is unstated",
+                     round=r_index)
+
+        if emitted is not None and replacement_known:
+            expected_emitted = accepted_prefix \
+                + [replacement]
+            if list(emitted) != expected_emitted:
+                violate("emitted_mismatch",
+                        "emitted tokens are not the "
+                        "accepted prefix plus the one "
+                        "replacement or bonus token, so "
+                        "a discarded draft token was "
+                        "published or an accepted token "
+                        "was dropped",
+                        round=r_index,
+                        emitted_tokens=repr(list(emitted)),
+                        expected_emitted_tokens=repr(
+                            expected_emitted))
+        if emitted is not None and eos_token is not None:
+            for token in emitted:
+                if eos_seen:
+                    violate("tokens_after_eos",
+                            "a token was emitted after "
+                            "the end of sequence token",
+                            round=r_index,
+                            emitted_token=repr(token))
+                    break
+                if token == eos_token:
+                    eos_seen = True
+        if start_ok and emitted is not None:
+            expected_start = start + len(emitted)
+        else:
+            expected_start = None
+
+    if stats["examined_tokens"]:
+        stats["acceptance_rate"] = \
+            stats["accepted_tokens"] \
+            / stats["examined_tokens"]
+    if stats["rounds"]:
+        stats["tokens_per_round"] = \
+            stats["emitted_tokens"] / stats["rounds"]
+    return violations, missing, stats
+
+
+def _spec_verdict(record, draft_model_revision,
+                  target_model_revision,
+                  tokenizer_revision, gamma, eos_token,
+                  tolerance):
+    _validate_spec_args(draft_model_revision,
+                        target_model_revision,
+                        tokenizer_revision, gamma,
+                        eos_token, tolerance)
+    violations, missing, stats = _spec_scan(
+        record, draft_model_revision,
+        target_model_revision, tokenizer_revision,
+        gamma, eos_token, tolerance)
+    if violations:
+        verdict = "fail"
+    elif missing:
+        verdict = "unknown"
+    else:
+        verdict = "pass"
+    stats = {**stats,
+             "violations": len(violations),
+             "missing_evidence": list(missing)}
+    return verdict, violations, missing, stats
+
+
+def verify_speculative_decoding(
+        record, draft_model_revision,
+        target_model_revision, tokenizer_revision, gamma,
+        eos_token=None, tolerance=1e-6):
+    """Verify a speculative decoding trace, naming every
+    violation found.
+
+    Returns a dict with ``verdict`` (``"pass"``, ``"fail"``,
+    or ``"unknown"`` on thin evidence), ``violations`` (one
+    entry per broken rule, with the round and step named),
+    ``missing_evidence`` (what the record does not state,
+    which is why an unknown is not a pass), and ``stats``.
+    The record states the draft model, target model, and
+    tokenizer revisions, mode ``"sampling"``, gamma, and per
+    round the start position, draft tokens, one step per
+    examined draft token (position, draft token, draft and
+    target distributions, uniform draw, accepted flag), the
+    residual distribution and resampled token after a
+    rejection or the bonus target distribution and bonus
+    token when every draft token is accepted, and the
+    emitted tokens. Acceptance is recomputed as the uniform
+    draw below min(1, p over q); the residual is recomputed
+    as norm(max(0, p minus q)); emitted tokens must be the
+    accepted prefix plus exactly one replacement or bonus
+    token, with positions consecutive across rounds. Bad
+    arguments (a non-positive gamma, a bad eos token, a
+    negative tolerance) raise ValueError instead of stating
+    nothing."""
+    verdict, violations, missing, stats = _spec_verdict(
+        record, draft_model_revision,
+        target_model_revision, tokenizer_revision, gamma,
+        eos_token, tolerance)
+    return {"verdict": verdict,
+            "violations": violations,
+            "missing_evidence": missing,
+            "stats": stats}
+
+
+def speculative_decoding_ok(
+        record, draft_model_revision,
+        target_model_revision, tokenizer_revision, gamma,
+        eos_token=None, tolerance=1e-6):
+    """Predicate form: (True, None) only when the trace
+    passes with full evidence. A fail returns (False,
+    counterexample) carrying every violation; an unknown on
+    thin evidence also returns False, with the missing
+    evidence named, because a contract that passes on no
+    evidence proves nothing. Use
+    ``verify_speculative_decoding`` when pass, fail, and
+    unknown must stay distinct."""
+    verdict, violations, missing, stats = _spec_verdict(
+        record, draft_model_revision,
+        target_model_revision, tokenizer_revision, gamma,
+        eos_token, tolerance)
+    if verdict == "pass":
+        return True, None
+    if verdict == "fail":
+        first = violations[0]
+        return False, {
+            **first,
+            "violation_count": len(violations),
+            "violations": violations,
+            "missing_evidence": missing,
+        }
+    return False, {
+        "reason": "speculative decoding: insufficient "
+                  "evidence to settle the statement "
+                  "(unknown, not a pass)",
+        "kind": "insufficient_evidence",
+        "missing_evidence": missing,
+        "violations": [],
+    }
+
+
+def speculative_decoding_stats(
+        record, draft_model_revision,
+        target_model_revision, tokenizer_revision, gamma,
+        eos_token=None, tolerance=1e-6):
+    """Speculative decoding arithmetic over a trace, without
+    a verdict: round and gamma counts, draft, examined,
+    accepted, and emitted token counts, rejected rounds,
+    bonus tokens, the acceptance rate over examined tokens,
+    emitted tokens per round, and the violation and missing
+    evidence counts. Raises ValueError for bad arguments;
+    use ``verify_speculative_decoding`` for the named
+    violations."""
+    _, _, _, stats = _spec_verdict(
+        record, draft_model_revision,
+        target_model_revision, tokenizer_revision, gamma,
+        eos_token, tolerance)
+    return stats
+
+
+def speculative_decoding_contract(
+        draft_model_revision, target_model_revision,
+        tokenizer_revision, gamma, eos_token=None,
+        tolerance=1e-6, name="speculative_decoding"):
+    """Contract for fn(spec, ...) -> trace record, where the
+    output record must pass the speculative decoding
+    statement with full evidence; an unknown on thin
+    evidence fails the contract, since check() passing on
+    no evidence would prove nothing. The statement is
+    snapshotted when the contract is built, so later
+    mutation cannot rewrite it, and a self-contradicting
+    statement raises ValueError there instead of failing
+    every check later. The input must be a dict stating a
+    non-empty rounds list; that precondition is what lets
+    check() shrink a counterexample without shrinking it
+    into a malformed input that fails for the wrong
+    reason."""
+    _validate_spec_args(draft_model_revision,
+                        target_model_revision,
+                        tokenizer_revision, gamma,
+                        eos_token, tolerance)
+    snapshot = copy.deepcopy(
+        (draft_model_revision, target_model_revision,
+         tokenizer_revision, gamma, eos_token, tolerance))
+
+    def requires(spec, *rest):
+        return isinstance(spec, dict) \
+            and isinstance(spec.get("rounds"), list) \
+            and bool(spec["rounds"])
+
+    def ensures(*args):
+        result = args[-1]
+        if not isinstance(result, dict):
+            return False
+        ok, _ = speculative_decoding_ok(result, *snapshot)
+        return ok
+
+    return Contract(requires=requires, ensures=ensures,
+                    name=name)
+
+
+def check_speculative_decoding(
+        record, draft_model_revision,
+        target_model_revision, tokenizer_revision, gamma,
+        eos_token=None, tolerance=1e-6) -> Report:
+    """Exact speculative decoding check over a trace you
+    already have. Verdict TESTED is a pass with full
+    evidence over these rounds, FAILED names every
+    violation in the counterexample, and UNKNOWN means the
+    record states too little to settle the statement (no
+    revision, mode, gamma, or rounds, a round without its
+    start position, draft tokens, steps, or emitted
+    tokens, a step without its distributions, uniform
+    draw, or accepted flag, a rejection without its
+    residual or resampled token, or an all accepted round
+    without its bonus distribution or bonus token), with
+    the missing evidence named instead of a pass dressed
+    as proof."""
+    verdict, violations, missing, stats = _spec_verdict(
+        record, draft_model_revision,
+        target_model_revision, tokenizer_revision, gamma,
+        eos_token, tolerance)
+    report = Report(
+        function="check_speculative_decoding",
+        verdict={"pass": Verdict.TESTED,
+                 "fail": Verdict.FAILED,
+                 "unknown": Verdict.UNKNOWN}[verdict],
+        cases_run=stats["rounds"])
+    if verdict == "fail":
+        report.counterexample = {
+            **violations[0],
+            "violation_count": len(violations),
+            "violations": violations,
+            "missing_evidence": missing,
+        }
+    elif verdict == "unknown":
+        report.counterexample = {
+            "reason": "speculative decoding: insufficient "
+                      "evidence to settle the statement "
+                      "(unknown, not a pass)",
+            "kind": "insufficient_evidence",
+            "missing_evidence": missing,
+        }
+    report.notes.append(
+        "exact over the trace given; whether the stated "
+        "distributions are the ones the models actually "
+        "produced, whether the uniform draws were drawn "
+        "fairly rather than chosen after the fact, and "
+        "whether the resampled and bonus tokens were "
+        "drawn from their distributions rather than "
+        "picked from inside their support are outside "
+        "what these numbers can settle, and future "
+        "rounds are not covered")
+    report.notes.append(
+        f"speculative decoding: rounds={stats['rounds']} "
+        f"gamma={stats['gamma']} "
+        f"accepted={stats['accepted_tokens']} "
+        f"examined={stats['examined_tokens']} "
+        f"acceptance_rate={stats['acceptance_rate']} "
+        f"emitted={stats['emitted_tokens']} "
+        f"tokens_per_round={stats['tokens_per_round']} "
+        f"violations={stats['violations']}")
+    return report

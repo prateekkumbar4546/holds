@@ -11,7 +11,9 @@ stated bounds of a reference batch, and next token candidates
 truncated to their nucleus at a stated top_p and renormalized,
 and a grammar constrained decoding trace whose mask runs
 before sampling, and a LoRA adapter merged into a base
-model at alpha over rank scaling, checked with
+model at alpha over rank scaling, and speculative decoding
+rounds whose acceptance, residual resampling, and bonus
+token keep the output target distributed, checked with
 holds.frames.
 
 The split functions are ordinary code. The contract next to each
@@ -33,6 +35,7 @@ from holds import (aggregation_contract, as_of_join_contract,
                    lag_contract, lora_merge_contract,
                    nucleus_contract, ordering_contract,
                    rolling_contract,
+                   speculative_decoding_contract,
                    reconciliation_contract,
                    schema_evolution_contract,
                    separation_contract)
@@ -1284,4 +1287,189 @@ def merge_lora_adapter(spec: dict):
         "merged": True,
         "adapter_active": False,
         "modules": modules,
+    }
+
+
+# Speculative decoding with a small draft model. The draft
+# proposes three tokens per round and the target scores them in
+# one pass. Round one accepts the first draft token, rejects the
+# second because its uniform draw sits above min(1, p over q),
+# resamples the replacement from the residual distribution, and
+# discards the third draft token unexamined. Round two accepts
+# all three and adds the bonus token the target pass already
+# scored. Emitted tokens are the accepted prefix plus exactly
+# one token per round, and positions run consecutively, so the
+# output stays target distributed while the draft does the
+# proposing.
+SPEC_DRAFT_REVISION = "draft-v2"
+SPEC_TARGET_REVISION = "target-v5"
+SPEC_TOKENIZER_REVISION = "tok-v3"
+SPEC_GAMMA = 3
+SPEC_SPEC = {
+    "draft_model_revision": SPEC_DRAFT_REVISION,
+    "target_model_revision": SPEC_TARGET_REVISION,
+    "tokenizer_revision": SPEC_TOKENIZER_REVISION,
+    "gamma": SPEC_GAMMA,
+    "rounds": [
+        {"start_position": 10,
+         "draft_tokens": [11, 12, 13],
+         "steps": [
+             {"draft_dist": {11: 0.5, 12: 0.5},
+              "target_dist": {11: 0.6, 12: 0.4},
+              "uniform": 0.9},
+             {"draft_dist": {12: 0.8, 14: 0.2},
+              "target_dist": {12: 0.2, 14: 0.8},
+              "uniform": 0.5},
+         ],
+         "resample_uniform": 0.3,
+         "bonus_target_dist": {18: 0.7, 19: 0.3},
+         "bonus_uniform": 0.2},
+        {"start_position": 12,
+         "draft_tokens": [15, 16, 17],
+         "steps": [
+             {"draft_dist": {15: 0.4, 16: 0.6},
+              "target_dist": {15: 0.5, 16: 0.5},
+              "uniform": 0.9},
+             {"draft_dist": {16: 0.5, 17: 0.5},
+              "target_dist": {16: 0.4, 17: 0.6},
+              "uniform": 0.5},
+             {"draft_dist": {17: 0.3, 18: 0.7},
+              "target_dist": {17: 0.6, 18: 0.4},
+              "uniform": 0.99},
+         ],
+         "resample_uniform": 0.3,
+         "bonus_target_dist": {18: 0.7, 19: 0.3},
+         "bonus_uniform": 0.2},
+    ],
+}
+
+_speculative = speculative_decoding_contract(
+    SPEC_DRAFT_REVISION, SPEC_TARGET_REVISION,
+    SPEC_TOKENIZER_REVISION, SPEC_GAMMA,
+    name="run_speculative_decoding")
+
+
+def _pick_from(dist, uniform):
+    # Inverse cumulative distribution over tokens in repr
+    # order, so the same uniform picks the same token in
+    # every process.
+    cumulative = 0.0
+    chosen = None
+    for token in sorted(dist, key=repr):
+        chosen = token
+        cumulative += dist[token]
+        if uniform < cumulative:
+            return token
+    return chosen
+
+
+def _speculative_ensures(spec, result):
+    # The contract judges the trace it is handed, so a run
+    # that rewrites the proposed tokens and then verifies
+    # the rewrite would pass. Conservation of the stated
+    # revisions, gamma, and draft tokens is the other half,
+    # as in the examples above.
+    if not isinstance(result, dict):
+        return False
+    for field in ("draft_model_revision",
+                  "target_model_revision",
+                  "tokenizer_revision", "gamma"):
+        if result.get(field) != spec.get(field):
+            return False
+    given = spec.get("rounds") or []
+    produced = result.get("rounds")
+    if not isinstance(produced, list) \
+            or len(produced) != len(given):
+        return False
+    for source, entry in zip(given, produced):
+        if entry.get("draft_tokens") \
+                != source.get("draft_tokens"):
+            return False
+        if entry.get("start_position") \
+                != source.get("start_position"):
+            return False
+    return _speculative.ensures(spec, result)
+
+
+@contract(requires=_speculative.requires,
+          ensures=_speculative_ensures,
+          name="run_speculative_decoding")
+def run_speculative_decoding(spec: dict):
+    """Run draft and target rounds and state the evidence:
+    the revisions, sampling mode, and gamma, per round the
+    start position and draft tokens, one step per examined
+    draft token with both distributions, the uniform draw,
+    and the accepted flag from min(1, p over q), the
+    residual distribution and resampled token after a
+    rejection, the bonus target distribution and bonus
+    token when every draft token is accepted, and the
+    emitted tokens as the accepted prefix plus one. The
+    contract fails naming each violation when a rejection
+    is accepted anyway, the replacement comes from outside
+    the residual, a discarded token is emitted, or the
+    bonus token is dropped."""
+    rounds = []
+    for source in spec["rounds"]:
+        start = source["start_position"]
+        draft_tokens = list(source["draft_tokens"])
+        steps = []
+        accepted_prefix = []
+        entry = {"start_position": start,
+                 "draft_tokens": draft_tokens}
+        replacement = None
+        for index, given in enumerate(source["steps"]):
+            token = draft_tokens[index]
+            draft_dist = dict(given["draft_dist"])
+            target_dist = dict(given["target_dist"])
+            uniform = given["uniform"]
+            threshold = min(
+                1.0,
+                target_dist.get(token, 0.0)
+                / draft_dist[token])
+            accepted = uniform < threshold
+            steps.append({
+                "position": start + index,
+                "draft_token": token,
+                "draft_dist": draft_dist,
+                "target_dist": target_dist,
+                "uniform": uniform,
+                "accepted": accepted,
+            })
+            if accepted:
+                accepted_prefix.append(token)
+                continue
+            residual = {}
+            mass = 0.0
+            for cand in set(draft_dist) | set(target_dist):
+                diff = target_dist.get(cand, 0.0) \
+                    - draft_dist.get(cand, 0.0)
+                if diff > 0:
+                    residual[cand] = diff
+                    mass += diff
+            residual = {cand: prob / mass
+                        for cand, prob in residual.items()}
+            entry["residual_dist"] = residual
+            replacement = _pick_from(
+                residual, source["resample_uniform"])
+            entry["resampled_token"] = replacement
+            break
+        if replacement is None:
+            bonus_dist = dict(source["bonus_target_dist"])
+            entry["bonus_target_dist"] = bonus_dist
+            replacement = _pick_from(
+                bonus_dist, source["bonus_uniform"])
+            entry["bonus_token"] = replacement
+        entry["steps"] = steps
+        entry["emitted_tokens"] = accepted_prefix \
+            + [replacement]
+        rounds.append(entry)
+    return {
+        "draft_model_revision":
+            spec["draft_model_revision"],
+        "target_model_revision":
+            spec["target_model_revision"],
+        "tokenizer_revision": spec["tokenizer_revision"],
+        "mode": "sampling",
+        "gamma": spec["gamma"],
+        "rounds": rounds,
     }

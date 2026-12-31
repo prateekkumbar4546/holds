@@ -83,7 +83,14 @@ stated base model and tokenizer revisions, rank, alpha,
 scaling, target modules, dtype, and device, unmerging
 restores the base, and the adapter is not still active
 after the merge, so serving cannot apply the update twice,
-and thin evidence is unknown).
+and thin evidence is unknown), and speculative decoding
+(a draft token accepted exactly when its uniform draw sits
+below min(1, p over q), a rejection resampled from the
+residual norm(max(0, p minus q)) with later draft tokens
+discarded, a bonus token from the target when every draft
+token is accepted, emitted tokens equal to the accepted
+prefix plus one, positions consecutive across rounds, and
+thin evidence is unknown).
 
 Standard library only. Runs on a laptop.
 """
@@ -180,6 +187,11 @@ from .frames import (
     verify_constrained_decoding,
     lora_merge_contract,
     lora_merge_ok,
+    speculative_decoding_contract,
+    speculative_decoding_ok,
+    speculative_decoding_stats,
+    check_speculative_decoding,
+    verify_speculative_decoding,
     lora_merge_stats,
     check_lora_merge,
     verify_lora_merge,
@@ -206,7 +218,7 @@ from .frames import (
     separation_contract,
 )
 
-__version__ = "0.25.0"
+__version__ = "0.26.0"
 __all__ = [
     "Contract",
     "ContractViolation",
@@ -319,6 +331,11 @@ __all__ = [
     "lora_merge_stats",
     "check_lora_merge",
     "verify_lora_merge",
+    "speculative_decoding_contract",
+    "speculative_decoding_ok",
+    "speculative_decoding_stats",
+    "check_speculative_decoding",
+    "verify_speculative_decoding",
     "join_cardinality",
     "join_contract",
     "check_join",

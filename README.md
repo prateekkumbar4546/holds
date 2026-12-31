@@ -89,7 +89,7 @@ It is deliberately honest about limits:
 4. CSV field round trip: quoting then decoding is identity,
    including commas, quotes, and line breaks.
 
-`examples/dataframe_contracts.py` adds twenty-two dataframe shaped
+`examples/dataframe_contracts.py` adds twenty-three dataframe shaped
 components over plain dict rows: group split (no group on both
 sides), time split (train strictly before the cutoff), feature
 selection (no target, no forbidden columns, nothing dropped), a
@@ -128,11 +128,16 @@ decoding trace published only while its mask runs before
 sampling and stays pinned to the schema version, and a
 LoRA adapter merged into a base model only while the
 merged weights recompute from base plus alpha over rank
-times B at A and the adapter is switched off.
+times B at A and the adapter is switched off, and
+speculative decoding rounds published only while each
+draft token is accepted exactly when its uniform draw
+sits below min(1, p over q), a rejection is resampled
+from the residual, and an all accepted round adds its
+bonus token.
 
 ## Seeded-bug benchmark
 
-`benchmarks/seeded_bugs.py` runs sixty-six plausible but wrong
+`benchmarks/seeded_bugs.py` runs sixty-nine plausible but wrong
 implementations against the same contracts: rounding the wrong
 way, float money math, sorting away the median anchor, dropping a
 chunk boundary, a batch shifted by a unit change, order ids cast
@@ -162,9 +167,11 @@ decoding trace sampling before masking or reusing a stale
 mask or running a mask built for the previous schema
 version, a LoRA merge applying alpha instead of alpha
 over rank or leaving the adapter active after merging or
-unmerging to the merged weight instead of the base, and
-similar.
-Current result: 66 of 66 caught, each with a concrete
+unmerging to the merged weight instead of the base, a
+speculative decoding trace accepting a rejected draft
+token or resampling a rejection from outside the residual
+or emitting a discarded draft token, and similar.
+Current result: 69 of 69 caught, each with a concrete
 counterexample. Results in `benchmarks/results.json`.
 
 One honest note from building it: the first quantile contract
@@ -818,6 +825,52 @@ over plain dict rows, no dataframe library needed:
   matrices are synthetic, with no real model and no
   GPU, and that limit is stated with the numbers.
 
+- Speculative decoding: a draft token must be accepted
+  exactly when its uniform draw sits below min(1, p over
+  q) for the stated draft and target distributions, so
+  accepting a rejection anyway, which serves the draft
+  distribution at that position, and rejecting a certain
+  accept both fail naming the round, step, threshold, and
+  draw. The first rejection stops the round: the stated
+  residual distribution must recompute as norm(max(0, p
+  minus q)), the resampled token must sit inside its
+  support, so resampling from the target itself fails,
+  and no later draft token may be examined or emitted,
+  because it was conditioned on a prefix that never
+  happened. An all accepted round must state its bonus
+  target distribution and a bonus token inside its
+  support. Emitted tokens must be the accepted prefix
+  plus exactly one replacement or bonus token, positions
+  must run consecutively within and across rounds, and
+  the trace is pinned to the stated draft model, target
+  model, and tokenizer revisions, sampling mode, and
+  gamma. Every violation found is named, not just the
+  first. Thin evidence (no revision, mode, gamma, or
+  rounds, a round without its start position, draft
+  tokens, steps, or emitted tokens, a step without its
+  distributions, uniform draw, or accepted flag, a
+  rejection without its residual or resampled token, or
+  an all accepted round without its bonus distribution
+  or bonus token) is unknown, not a pass, with the
+  missing evidence named; `verify_speculative_decoding`
+  returns pass, fail, or unknown with the full violation
+  list. Whether the stated distributions are the ones
+  the models actually produced, whether the uniform
+  draws were drawn fairly rather than chosen after the
+  fact, and whether the resampled and bonus tokens were
+  drawn from their distributions rather than picked from
+  inside their support are outside what these numbers
+  can settle; the report note says so. In the seeded
+  eval behind the tests, 300 seeded synthetic traces
+  with clean rounds pass 300 of 300, and an acceptance
+  flip, a resample outside the residual, an emitted
+  discarded token, a bonus token outside the target, a
+  position gap, and a revision mismatch are each
+  detected in 300 of 300 cases where the faulty record
+  differs from the clean one. The eval distributions are
+  synthetic, with no real model and no GPU, and that
+  limit is stated with the numbers.
+
 Each invariant is a predicate (`is_separated`, `schema_holds`,
 `leakage_free`, `unique_keys`, `point_in_time_ok`,
 `join_cardinality`, `dedupe_ok`, `idempotent_ok`,
@@ -827,7 +880,8 @@ Each invariant is a predicate (`is_separated`, `schema_holds`,
 `monotonic_ok`, `cadence_ok`,
 `schema_evolution_ok`, `as_of_join_ok`, `rolling_ok`,
 `lag_ok`, `category_drift_ok`, `nucleus_ok`,
-`constrained_decoding_ok`, `lora_merge_ok`), a contract
+`constrained_decoding_ok`, `lora_merge_ok`,
+`speculative_decoding_ok`), a contract
 factory for `check()`
 (`separation_contract`, `schema_contract`, `leakage_contract`,
 `unique_contract`, `point_in_time_contract`, `join_contract`,
@@ -841,7 +895,8 @@ factory for `check()`
 `as_of_join_contract`, `rolling_contract`, `lag_contract`,
 `category_drift_contract`, `nucleus_contract`,
 `constrained_decoding_contract`,
-`lora_merge_contract`),
+`lora_merge_contract`,
+`speculative_decoding_contract`),
 and a direct checker for data you already have
 (`check_separation`, `check_schema`, `check_leakage`,
 `check_unique`, `check_point_in_time`, `check_join`,
@@ -852,7 +907,8 @@ and a direct checker for data you already have
 `check_monotonic`, `check_cadence`,
 `check_schema_evolution`, `check_as_of_join`,
 `check_rolling`, `check_lag`, `check_category_drift`, `check_nucleus`,
-`check_constrained_decoding`, `check_lora_merge`).
+`check_constrained_decoding`, `check_lora_merge`,
+`check_speculative_decoding`).
 `drift_stats` gives the
 per-column PSI, bin
 shares, and quantile shifts without a verdict, the way
@@ -862,8 +918,9 @@ shares, and quantile shifts without a verdict, the way
 `interval_stats`, `monotonic_stats`, `cadence_stats`,
 `schema_evolution_stats`, `as_of_join_stats`,
 `rolling_stats`, `lag_stats`, `category_drift_stats`,
-`nucleus_stats`, `constrained_decoding_stats`, and
-`lora_merge_stats` give their
+`nucleus_stats`, `constrained_decoding_stats`,
+`lora_merge_stats`, and
+`speculative_decoding_stats` give their
 arithmetic.
 Direct checks return verdict TESTED with the row count: exact
 over these rows, silent about tomorrow's.
@@ -1286,6 +1343,33 @@ the scaling, and the largest merge and unmerge errors
 without a verdict, and `verify_lora_merge` returns pass,
 fail, or unknown with every violation named.
 
+The speculative decoding check, on a trace that accepts a
+draft token its uniform draw had rejected, so that
+position follows the draft distribution instead of the
+target (real output):
+
+```console
+>>> check_speculative_decoding(broken, SPEC_DRAFT_REVISION,
+...                            SPEC_TARGET_REVISION,
+...                            SPEC_TOKENIZER_REVISION,
+...                            SPEC_GAMMA).summary()
+"check_speculative_decoding: FAILED cases=2 counterexample={'kind': 'acceptance_mismatch', 'reason': 'speculative decoding: accepted flag does not match the uniform draw against min(1, p over q), so the output is not target distributed at this position', 'round': 0, 'step': 1, 'draft_token': '12', 'draft_probability': 0.8, 'target_probability': 0.2, 'threshold': 0.25, 'uniform': 0.5, 'accepted': True, 'expected_accepted': False, 'violation_count': 1, 'violations': [{'kind': 'acceptance_mismatch', 'reason': 'speculative decoding: accepted flag does not match the uniform draw against min(1, p over q), so the output is not target distributed at this position', 'round': 0, 'step': 1, 'draft_token': '12', 'draft_probability': 0.8, 'target_probability': 0.2, 'threshold': 0.25, 'uniform': 0.5, 'accepted': True, 'expected_accepted': False}], 'missing_evidence': ['round examines fewer draft tokens than it proposed with no rejection, so whether the rest were accepted is unstated (round=0)']}"
+>>> check_speculative_decoding(trace, SPEC_DRAFT_REVISION,
+...                            SPEC_TARGET_REVISION,
+...                            SPEC_TOKENIZER_REVISION,
+...                            SPEC_GAMMA).summary()
+'check_speculative_decoding: TESTED cases=2'
+```
+
+The emitted text reads fine either way; the
+counterexample still names the step whose acceptance
+broke the rule that keeps speculative output target
+distributed. `speculative_decoding_stats` gives the
+round, examined, accepted, and emitted counts, the
+acceptance rate, and tokens per round without a verdict,
+and `verify_speculative_decoding` returns pass, fail, or
+unknown with every violation named.
+
 And the transformed-target check, on a feature that is the
 target doubled under a new name (real output):
 
@@ -1367,7 +1451,7 @@ If you use this software, please cite it:
 @software{holds2026,
   author = {Kumbar, Prateek Kumar},
   title = {holds: contracts for Python data code},
-  version = {0.25.0},
+  version = {0.26.0},
   year = {2026},
   url = {https://github.com/prateekkumbar4546/holds}
 }

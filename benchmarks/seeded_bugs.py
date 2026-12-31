@@ -1,7 +1,7 @@
 """Seeded-bug benchmark: can contract checking catch plausible but
 wrong implementations?
 
-Sixty-six buggy variants: twelve of the case-study components,
+Sixty-nine buggy variants: twelve of the case-study components,
 each the kind of mistake a fast implementation makes (rounding
 the wrong way, sorting away the median anchor, dropping a chunk
 boundary row, and so on), three batch transforms that drift
@@ -46,7 +46,11 @@ version while every sampled token stays plausible on
 its own, and three LoRA merges that apply alpha instead
 of alpha over rank, leave the adapter active after
 merging so the update applies twice, or unmerge to the
-merged weight instead of restoring the base. Each
+merged weight instead of restoring the base, and three
+speculative decoding traces that accept a rejected draft
+token anyway, resample a rejection from outside the
+residual distribution, or emit a draft token discarded
+after a rejection. Each
 variant is checked against the same contract as the correct
 version. Detection means a concrete counterexample was found.
 
@@ -70,6 +74,7 @@ from holds import (Contract, check, check_as_of_join,
                    check_monotonic, check_ordering,
                    check_constrained_decoding,
                    check_lora_merge,
+                   check_speculative_decoding,
                    check_lag, check_nucleus, check_reconciliation,
                    check_rolling,
                    check_schema_evolution, ints,
@@ -119,6 +124,11 @@ from dataframe_contracts import (CHECKOUT_RULES, CHECKOUTS,
                                  publish_readings,
                                  publish_shipments,
                                  merge_lora_adapter,
+                                 run_speculative_decoding,
+                                 SPEC_DRAFT_REVISION,
+                                 SPEC_GAMMA, SPEC_SPEC,
+                                 SPEC_TARGET_REVISION,
+                                 SPEC_TOKENIZER_REVISION,
                                  truncate_nucleus)
 
 CAP = cap_value_cents.__contract__
@@ -142,6 +152,7 @@ PAYMENTS_CONTRACT = publish_payments.__contract__
 NUCLEUS_CONTRACT = truncate_nucleus.__contract__
 CONSTRAINED_CONTRACT = apply_grammar_mask.__contract__
 LORA_CONTRACT = merge_lora_adapter.__contract__
+SPEC_CONTRACT = run_speculative_decoding.__contract__
 
 
 def cap_rounds_up(equity, bps):
@@ -853,6 +864,39 @@ def lora_report(transform):
         LORA_DTYPE, LORA_DEVICE)
 
 
+def spec_accepts_rejection(spec):
+    # The rejected draft token is accepted anyway, so
+    # that position follows the draft distribution.
+    out = run_speculative_decoding(spec)
+    out["rounds"][0]["steps"][1]["accepted"] = True
+    return out
+
+
+def spec_resamples_outside_residual(spec):
+    # The replacement is the rejected token itself, which
+    # the residual distribution gives probability zero.
+    out = run_speculative_decoding(spec)
+    out["rounds"][0]["resampled_token"] = 12
+    out["rounds"][0]["emitted_tokens"] = [11, 12]
+    return out
+
+
+def spec_emits_discarded(spec):
+    # A draft token proposed after the rejection is
+    # emitted even though its prefix never happened.
+    out = run_speculative_decoding(spec)
+    out["rounds"][0]["emitted_tokens"] = [11, 14, 13]
+    return out
+
+
+def spec_report(transform):
+    import copy
+    return check_speculative_decoding(
+        transform(copy.deepcopy(SPEC_SPEC)),
+        SPEC_DRAFT_REVISION, SPEC_TARGET_REVISION,
+        SPEC_TOKENIZER_REVISION, SPEC_GAMMA)
+
+
 def lag_report(transform):
     rows = [dict(row) for row in SALES_DAYS]
     return check_lag(
@@ -1096,6 +1140,16 @@ VARIANTS = [
     ("lora unmerge keeps merged",
      lora_unmerge_keeps_merged, LORA_CONTRACT,
      lambda: lora_report(lora_unmerge_keeps_merged)),
+    ("speculative accepts rejection",
+     spec_accepts_rejection, SPEC_CONTRACT,
+     lambda: spec_report(spec_accepts_rejection)),
+    ("speculative resamples outside residual",
+     spec_resamples_outside_residual, SPEC_CONTRACT,
+     lambda: spec_report(
+         spec_resamples_outside_residual)),
+    ("speculative emits discarded token",
+     spec_emits_discarded, SPEC_CONTRACT,
+     lambda: spec_report(spec_emits_discarded)),
 ]
 
 

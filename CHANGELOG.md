@@ -1,5 +1,77 @@
 # Changelog
 
+## 0.26.0
+
+- Speculative decoding contracts in `holds.frames`:
+  `verify_speculative_decoding`,
+  `speculative_decoding_ok`,
+  `speculative_decoding_stats`,
+  `speculative_decoding_contract`, and
+  `check_speculative_decoding` verify a draft and
+  target trace against stated draft model, target
+  model, and tokenizer revisions and a stated gamma.
+  A draft token must be accepted exactly when its
+  uniform draw sits below min(1, p over q) for the
+  stated draft and target distributions, so accepting
+  a rejection anyway and rejecting a certain accept
+  fail naming the round, step, threshold, and draw.
+  The first rejection stops the round: the stated
+  residual distribution must recompute as norm(max(0,
+  p minus q)) within a stated tolerance (default
+  1e-6), the resampled token must sit inside its
+  support, and no later draft token may be examined
+  or emitted. An all accepted round must state its
+  bonus target distribution and a bonus token inside
+  its support, and a bonus token after a rejection
+  fails. Emitted tokens must be the accepted prefix
+  plus exactly one replacement or bonus token,
+  positions must run consecutively within and across
+  rounds, the mode must state sampling, and with an
+  end of sequence token stated nothing may be emitted
+  after it. Every violation found is named, not just
+  the first. Thin evidence (no revision, mode, gamma,
+  or rounds, a round without its start position,
+  draft tokens, steps, or emitted tokens, a step
+  without its distributions, uniform draw, or
+  accepted flag, a rejection without its residual or
+  resampled token, or an all accepted round without
+  its bonus distribution or bonus token) returns
+  unknown with the missing evidence named, never a
+  pass; malformed distributions, uniform draws
+  outside [0, 1), and draft tokens at probability
+  zero under the draft distribution fail.
+  `speculative_decoding_stats` reports round, draft,
+  examined, accepted, and emitted counts, rejected
+  rounds, bonus tokens, the acceptance rate, and
+  tokens per round, without a verdict. Whether the
+  stated distributions are the ones the models
+  actually produced, whether the uniform draws were
+  drawn fairly, and whether the resampled and bonus
+  tokens were drawn from their distributions rather
+  than picked from inside their support are outside
+  what these numbers can settle; the report note
+  says so.
+- Worked example: two rounds at gamma 3, the first
+  rejecting its second draft token and resampling
+  from the residual, the second accepting all three
+  and adding the bonus token, in
+  `examples/dataframe_contracts.py`.
+- Seeded-bug benchmark: three speculative decoding
+  faults added (accepting a rejected draft token,
+  resampling from outside the residual, emitting a
+  discarded draft token), 69 of 69 caught. Seeded
+  random eval in the tests: 300 seeded synthetic
+  traces with clean rounds pass 300 of 300, and an
+  acceptance flip, a resample outside the residual,
+  an emitted discarded token, a bonus token outside
+  the target, a position gap, and a revision mismatch
+  are each detected in 300 of 300 cases where the
+  faulty record differs from the clean one. The eval
+  distributions are synthetic, with no real model and
+  no GPU.
+- Tests: 597 total (17 new speculative decoding
+  tests), 4 SMT tests skip when z3-solver is absent.
+
 ## 0.25.0
 
 - LoRA adapter merge contracts in `holds.frames`:

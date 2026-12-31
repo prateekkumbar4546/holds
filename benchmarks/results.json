@@ -1,6 +1,6 @@
 {
-  "caught": 66,
-  "total": 66,
+  "caught": 69,
+  "total": 69,
   "variants": [
     {
       "variant": "cap rounds up",
@@ -1846,6 +1846,103 @@
             "module": "v_proj",
             "error": 0.5,
             "tolerance": 1e-06
+          }
+        ],
+        "missing_evidence": []
+      }
+    },
+    {
+      "variant": "speculative accepts rejection",
+      "detected": true,
+      "verdict": "FAILED",
+      "cases_run": 2,
+      "counterexample": {
+        "kind": "acceptance_mismatch",
+        "reason": "speculative decoding: accepted flag does not match the uniform draw against min(1, p over q), so the output is not target distributed at this position",
+        "round": 0,
+        "step": 1,
+        "draft_token": "12",
+        "draft_probability": 0.8,
+        "target_probability": 0.2,
+        "threshold": 0.25,
+        "uniform": 0.5,
+        "accepted": true,
+        "expected_accepted": false,
+        "violation_count": 1,
+        "violations": [
+          {
+            "kind": "acceptance_mismatch",
+            "reason": "speculative decoding: accepted flag does not match the uniform draw against min(1, p over q), so the output is not target distributed at this position",
+            "round": 0,
+            "step": 1,
+            "draft_token": "12",
+            "draft_probability": 0.8,
+            "target_probability": 0.2,
+            "threshold": 0.25,
+            "uniform": 0.5,
+            "accepted": true,
+            "expected_accepted": false
+          }
+        ],
+        "missing_evidence": [
+          "round examines fewer draft tokens than it proposed with no rejection, so whether the rest were accepted is unstated (round=0)"
+        ]
+      }
+    },
+    {
+      "variant": "speculative resamples outside residual",
+      "detected": true,
+      "verdict": "FAILED",
+      "cases_run": 2,
+      "counterexample": {
+        "kind": "resampled_outside_residual",
+        "reason": "speculative decoding: resampled token carries probability zero under the residual distribution, so it was drawn from some other distribution, such as the target itself",
+        "round": 0,
+        "step": 1,
+        "resampled_token": "12",
+        "target_probability": 0.2,
+        "draft_probability": 0.8,
+        "violation_count": 1,
+        "violations": [
+          {
+            "kind": "resampled_outside_residual",
+            "reason": "speculative decoding: resampled token carries probability zero under the residual distribution, so it was drawn from some other distribution, such as the target itself",
+            "round": 0,
+            "step": 1,
+            "resampled_token": "12",
+            "target_probability": 0.2,
+            "draft_probability": 0.8
+          }
+        ],
+        "missing_evidence": []
+      }
+    },
+    {
+      "variant": "speculative emits discarded token",
+      "detected": true,
+      "verdict": "FAILED",
+      "cases_run": 2,
+      "counterexample": {
+        "kind": "emitted_mismatch",
+        "reason": "speculative decoding: emitted tokens are not the accepted prefix plus the one replacement or bonus token, so a discarded draft token was published or an accepted token was dropped",
+        "round": 0,
+        "emitted_tokens": "[11, 14, 13]",
+        "expected_emitted_tokens": "[11, 14]",
+        "violation_count": 2,
+        "violations": [
+          {
+            "kind": "emitted_mismatch",
+            "reason": "speculative decoding: emitted tokens are not the accepted prefix plus the one replacement or bonus token, so a discarded draft token was published or an accepted token was dropped",
+            "round": 0,
+            "emitted_tokens": "[11, 14, 13]",
+            "expected_emitted_tokens": "[11, 14]"
+          },
+          {
+            "kind": "position_gap",
+            "reason": "speculative decoding: round starts at a position the previous round did not end at, so tokens were skipped or repeated between rounds",
+            "round": 1,
+            "start_position": 12,
+            "expected_start_position": 13
           }
         ],
         "missing_evidence": []
