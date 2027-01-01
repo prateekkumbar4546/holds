@@ -181,6 +181,13 @@ when they slip:
   tokens recomputing from them, and only unreferenced
   blocks are evicted. Thin evidence is unknown, not a
   pass.
+- mixture of experts routing: assignments are the top k
+  experts by router probability, gate weights renormalize
+  the selected mass to 1, capacity per expert recomputes
+  from the capacity factor, admission runs in token order
+  until each expert buffer fills, and expert loads and
+  the auxiliary load balancing loss recompute from the
+  assignments. Thin evidence is unknown, not a pass.
 - deduplication and idempotency: a dedupe keeps exactly the
   stated occurrence of each key, in order, with its payload
   untouched, and no distinct row dropped or invented. A pipeline
@@ -14012,5 +14019,872 @@ def check_prefix_cache(record, model_revision,
         f"cache_hit_rate={stats['cache_hit_rate']} "
         f"shared_blocks={stats['shared_blocks']} "
         f"evictions={stats['evictions']} "
+        f"violations={stats['violations']}")
+    return report
+
+
+# Mixture of experts (MoE) routing contracts.
+#
+# A sparse MoE layer sends each token to a small number of
+# experts chosen by a router, instead of running every expert
+# for every token. That saving is the point, and every part
+# of it can break quietly. Routing a token to an expert
+# outside its top k serves a different model than the router
+# stated. Gate weights that are the raw router probabilities
+# instead of the renormalized selected mass shrink the expert
+# contribution by whatever mass the unselected experts held.
+# An expert admitted past its capacity overruns the fixed
+# size buffer the capacity exists to bound, and a token
+# dropped while its expert still had room loses the expert
+# contribution for no stated reason. Expert loads that do
+# not recompute from the assignments hide both. An auxiliary
+# load balancing loss that does not recompute from the
+# routing fractions and mean router probabilities trains
+# against a balance objective nobody stated.
+#
+# The record is one routed batch stating the model and
+# tokenizer revisions, the number of experts, top k, the
+# capacity factor, and the capacity per expert, the tokens
+# in batch order (id, the full router probability vector
+# over the experts, and one assignment per selected expert
+# stating the expert, the gate weight, whether the
+# assignment was admitted under capacity, and its slot in
+# the expert buffer, None when dropped), the admitted load
+# per expert, the admitted and dropped assignment counts,
+# and the auxiliary load balancing loss. The stated routing
+# policy is fixed so it can be recomputed: assignments are
+# the top k experts by router probability, in descending
+# probability order, with a tie at the boundary allowed
+# either way; gate weights are the selected probabilities
+# renormalized to sum to 1; capacity per expert is the
+# capacity factor times the assignments per expert at
+# perfect balance, rounded up and at least 1; assignments
+# are admitted in token order, then assignment order, until
+# an expert buffer fills, and the rest are dropped; the
+# auxiliary loss is the number of experts times the sum
+# over experts of the assigned fraction times the mean
+# router probability. A dropless policy, expert choice
+# routing, or unrenormalized gate weights are different
+# policies and need a different contract; this one states
+# the policy above and checks a batch against it.
+#
+# Verdicts name the evidence honestly. A record that breaks
+# a stated rule is a violation, and every violation found
+# is named, not just the first. Missing evidence (no
+# revision, expert count, top k, capacity factor or
+# capacity, tokens, expert loads, admitted or dropped
+# counts, or auxiliary loss, a token without its id, router
+# probabilities, or assignments, an assignment without its
+# expert, weight, admitted flag, or slot) is unknown, not a
+# pass. Malformed records (router probabilities of the
+# wrong length, outside 0 to 1, or not summing to 1, a bool
+# where a probability belongs, a duplicated token id, an
+# expert outside the stated range, the same expert assigned
+# twice to one token) fail, because a record that cannot be
+# read is not thin evidence, it is wrong. Whether the
+# stated router probabilities are the ones the model
+# actually produced, whether the expert outputs were really
+# combined with the stated weights, and whether a dropped
+# token really bypassed its expert are outside what these
+# numbers can settle; the report note says so.
+
+
+def _moe_number_ok(value):
+    return isinstance(value, (int, float)) \
+        and not isinstance(value, bool) \
+        and math.isfinite(value)
+
+
+def _validate_moe_args(model_revision, tokenizer_revision,
+                       num_experts, top_k, capacity_factor,
+                       tolerance):
+    for label, value in (
+            ("model_revision", model_revision),
+            ("tokenizer_revision", tokenizer_revision)):
+        if not _is_token(value):
+            raise ValueError(
+                f"{label} must be a non-empty string or "
+                f"an int, got {value!r}; the batch is "
+                "pinned to it, so it has to name a "
+                "revision")
+    if isinstance(num_experts, bool) \
+            or not isinstance(num_experts, int) \
+            or num_experts < 2:
+        raise ValueError(
+            f"num_experts must be an int of at least 2, "
+            f"got {num_experts!r}")
+    if isinstance(top_k, bool) \
+            or not isinstance(top_k, int) \
+            or not 1 <= top_k <= num_experts:
+        raise ValueError(
+            f"top_k must be an int between 1 and "
+            f"num_experts, got {top_k!r}")
+    if not _moe_number_ok(capacity_factor) \
+            or capacity_factor <= 0:
+        raise ValueError(
+            f"capacity_factor must be a positive finite "
+            f"number, got {capacity_factor!r}")
+    if not _moe_number_ok(tolerance) or tolerance < 0:
+        raise ValueError(
+            f"tolerance must be a nonnegative finite "
+            f"number, got {tolerance!r}")
+
+
+def _moe_capacity(num_tokens, num_experts, top_k,
+                  capacity_factor):
+    exact = Fraction(str(capacity_factor)) \
+        * num_tokens * top_k / num_experts
+    return max(1, -(-exact.numerator // exact.denominator))
+
+
+def _moe_scan(record, model_revision, tokenizer_revision,
+              num_experts, top_k, capacity_factor,
+              tolerance):
+    violations = []
+    missing = []
+    stats = {
+        "tokens": 0,
+        "num_experts": num_experts,
+        "top_k": top_k,
+        "capacity_factor": capacity_factor,
+        "capacity_per_expert": 0,
+        "assignments": 0,
+        "admitted_assignments": 0,
+        "dropped_assignments": 0,
+        "drop_rate": 0.0,
+        "expert_loads": [0] * num_experts,
+        "assigned_counts": [0] * num_experts,
+        "max_load": 0,
+        "mean_load": 0.0,
+        "load_imbalance": 0.0,
+        "utilization": 0.0,
+        "aux_loss": 0.0,
+    }
+
+    def violate(kind, reason, **fields):
+        violations.append({"kind": kind, "reason": reason,
+                           **fields})
+
+    def miss(text):
+        if text not in missing:
+            missing.append(text)
+
+    if not isinstance(record, dict):
+        violate("malformed_record",
+                "MoE routing record is not a dict, so "
+                "nothing in it can be recomputed",
+                record_type=type(record).__name__)
+        return violations, missing, stats
+
+    for field, expected in (
+            ("model_revision", model_revision),
+            ("tokenizer_revision", tokenizer_revision),
+            ("num_experts", num_experts),
+            ("top_k", top_k)):
+        if field not in record:
+            miss(f"record does not state {field}")
+        elif record[field] != expected \
+                or isinstance(record[field], bool):
+            violate(f"{field}_mismatch",
+                    f"record states {field} "
+                    f"{record[field]!r}, not the stated "
+                    f"{expected!r}",
+                    field=field,
+                    expected=repr(expected),
+                    actual=repr(record[field]))
+    if "capacity_factor" not in record:
+        miss("record does not state capacity_factor")
+    elif not _moe_number_ok(record["capacity_factor"]) \
+            or Fraction(str(record["capacity_factor"])) \
+            != Fraction(str(capacity_factor)):
+        violate("capacity_factor_mismatch",
+                "record states capacity_factor "
+                f"{record['capacity_factor']!r}, not the "
+                f"stated {capacity_factor!r}",
+                expected=repr(capacity_factor),
+                actual=repr(record["capacity_factor"]))
+    for field in ("capacity_per_expert", "tokens",
+                  "expert_loads", "admitted_assignments",
+                  "dropped_assignments", "aux_loss"):
+        if field not in record:
+            miss(f"record does not state {field}")
+
+    tokens = record.get("tokens")
+    if tokens is not None and not isinstance(tokens, list):
+        violate("malformed_record",
+                "tokens is not a list, so the batch "
+                "order capacity admission runs in is "
+                "not stated",
+                tokens_type=type(tokens).__name__)
+        tokens = None
+    if isinstance(tokens, list) and not tokens:
+        miss("record states no tokens, so there is no "
+             "routing to check")
+        tokens = None
+    if tokens is None:
+        return violations, missing, stats
+
+    stats["tokens"] = len(tokens)
+    capacity = _moe_capacity(len(tokens), num_experts,
+                             top_k, capacity_factor)
+    stats["capacity_per_expert"] = capacity
+    stated_capacity = record.get("capacity_per_expert")
+    if stated_capacity is not None:
+        if isinstance(stated_capacity, bool) \
+                or not isinstance(stated_capacity, int) \
+                or stated_capacity < 0:
+            violate("malformed_record",
+                    "capacity_per_expert is not a "
+                    "nonnegative int",
+                    capacity_per_expert=repr(
+                        stated_capacity))
+        elif stated_capacity != capacity:
+            violate("capacity_mismatch",
+                    "stated capacity per expert does not "
+                    "recompute as the capacity factor "
+                    "times the assignments per expert at "
+                    "perfect balance, rounded up",
+                    capacity_per_expert=stated_capacity,
+                    expected_capacity=capacity,
+                    tokens=len(tokens))
+
+    seen_token_ids = set()
+    parsed = []
+    all_probs_valid = True
+    incomplete = False
+    for index, token in enumerate(tokens):
+        entry = {"token_id": None, "probs": None,
+                 "assignments": []}
+        parsed.append(entry)
+        if not isinstance(token, dict):
+            incomplete = True
+            violate("malformed_token",
+                    "a token is not a dict, so its "
+                    "routing cannot be recomputed",
+                    token_index=index)
+            all_probs_valid = False
+            continue
+        for field in ("token_id", "router_probs",
+                      "assignments"):
+            if field not in token:
+                incomplete = True
+                miss(f"token {index} does not state "
+                     f"{field}")
+        token_id = token.get("token_id")
+        if token_id is not None:
+            if not ((isinstance(token_id, int)
+                     and not isinstance(token_id, bool)
+                     and token_id >= 0)
+                    or (isinstance(token_id, str)
+                        and bool(token_id))):
+                violate("malformed_token",
+                        "token_id is not a nonnegative "
+                        "int or a non-empty string",
+                        token_index=index,
+                        token_id=repr(token_id))
+            elif repr(token_id) in seen_token_ids:
+                violate("duplicate_token_id",
+                        "two tokens state the same "
+                        "token_id, so an assignment "
+                        "cannot be tied to one token",
+                        token_id=repr(token_id))
+            else:
+                seen_token_ids.add(repr(token_id))
+                entry["token_id"] = token_id
+        probs = token.get("router_probs")
+        if probs is not None:
+            if not isinstance(probs, (list, tuple)) \
+                    or len(probs) != num_experts \
+                    or not all(_moe_number_ok(prob)
+                               and 0 <= prob <= 1
+                               for prob in probs):
+                violate("malformed_router_probs",
+                        "router_probs is not one "
+                        "probability in 0 to 1 per "
+                        "stated expert",
+                        token_index=index,
+                        token_id=repr(token_id))
+                all_probs_valid = False
+            else:
+                entry["probs"] = [float(prob)
+                                   for prob in probs]
+                total = sum(entry["probs"])
+                if abs(total - 1.0) > tolerance:
+                    violate("router_probs_not_normalized",
+                            "router probabilities do not "
+                            "sum to 1, so top k and the "
+                            "gate weights are computed "
+                            "from a distribution that is "
+                            "not one",
+                            token_index=index,
+                            token_id=repr(token_id),
+                            prob_sum=total)
+        else:
+            all_probs_valid = False
+        assignments = token.get("assignments")
+        if assignments is None:
+            continue
+        if not isinstance(assignments, list):
+            violate("malformed_assignments",
+                    "assignments is not a list",
+                    token_index=index,
+                    token_id=repr(token_id))
+            continue
+        if len(assignments) != top_k:
+            violate("assignment_count_mismatch",
+                    "a token does not state exactly "
+                    "top_k assignments",
+                    token_index=index,
+                    token_id=repr(token_id),
+                    assignments=len(assignments),
+                    top_k=top_k)
+        seen_experts = set()
+        for position, assignment in enumerate(assignments):
+            parsed_assignment = {"expert": None,
+                                 "weight": None,
+                                 "admitted": None,
+                                 "slot": None,
+                                 "slot_stated": False}
+            entry["assignments"].append(parsed_assignment)
+            if not isinstance(assignment, dict):
+                incomplete = True
+                violate("malformed_assignment",
+                        "an assignment is not a dict",
+                        token_index=index,
+                        token_id=repr(token_id),
+                        position=position)
+                continue
+            for field in ("expert", "weight", "admitted",
+                          "slot"):
+                if field not in assignment:
+                    incomplete = True
+                    miss(f"token {index} assignment "
+                         f"{position} does not state "
+                         f"{field}")
+            expert = assignment.get("expert")
+            if expert is not None:
+                if isinstance(expert, bool) \
+                        or not isinstance(expert, int):
+                    violate("malformed_assignment",
+                            "expert is not an int",
+                            token_index=index,
+                            token_id=repr(token_id),
+                            position=position,
+                            expert=repr(expert))
+                elif not 0 <= expert < num_experts:
+                    violate("expert_out_of_range",
+                            "an assignment names an "
+                            "expert outside the stated "
+                            "expert range",
+                            token_index=index,
+                            token_id=repr(token_id),
+                            position=position,
+                            expert=expert,
+                            num_experts=num_experts)
+                elif expert in seen_experts:
+                    violate("duplicate_expert_assignment",
+                            "a token is assigned to the "
+                            "same expert twice, so one "
+                            "expert contribution is "
+                            "counted twice and another "
+                            "selected expert never runs",
+                            token_index=index,
+                            token_id=repr(token_id),
+                            expert=expert)
+                else:
+                    seen_experts.add(expert)
+                    parsed_assignment["expert"] = expert
+            weight = assignment.get("weight")
+            if weight is not None:
+                if not _moe_number_ok(weight) \
+                        or not 0 <= weight <= 1:
+                    violate("malformed_assignment",
+                            "gate weight is not a number "
+                            "in 0 to 1",
+                            token_index=index,
+                            token_id=repr(token_id),
+                            position=position,
+                            weight=repr(weight))
+                else:
+                    parsed_assignment["weight"] = float(
+                        weight)
+            admitted = assignment.get("admitted")
+            if admitted is not None:
+                if not isinstance(admitted, bool):
+                    violate("malformed_assignment",
+                            "admitted is not a bool, so "
+                            "whether the assignment ran "
+                            "under capacity is not "
+                            "stated",
+                            token_index=index,
+                            token_id=repr(token_id),
+                            position=position,
+                            admitted=repr(admitted))
+                else:
+                    parsed_assignment["admitted"] = admitted
+            if "slot" in assignment:
+                parsed_assignment["slot_stated"] = True
+                slot = assignment["slot"]
+                if admitted is True:
+                    if isinstance(slot, bool) \
+                            or not isinstance(slot, int) \
+                            or slot < 0:
+                        violate("malformed_assignment",
+                                "an admitted assignment "
+                                "does not state a "
+                                "nonnegative int slot in "
+                                "its expert buffer",
+                                token_index=index,
+                                token_id=repr(token_id),
+                                position=position,
+                                slot=repr(slot))
+                    else:
+                        parsed_assignment["slot"] = slot
+                elif admitted is False and slot is not None:
+                    violate("dropped_assignment_has_slot",
+                            "a dropped assignment states "
+                            "a slot in its expert buffer, "
+                            "so it is counted as both "
+                            "dropped and resident",
+                            token_index=index,
+                            token_id=repr(token_id),
+                            position=position,
+                            slot=repr(slot))
+
+    for index, entry in enumerate(parsed):
+        probs = entry["probs"]
+        assignments = entry["assignments"]
+        experts = [item["expert"] for item in assignments]
+        if probs is None or len(assignments) != top_k \
+                or any(expert is None
+                       for expert in experts):
+            continue
+        selected = [probs[expert] for expert in experts]
+        unselected = [prob for expert, prob
+                      in enumerate(probs)
+                      if expert not in experts]
+        if unselected and min(selected) \
+                < max(unselected) - tolerance:
+            worst = experts[selected.index(min(selected))]
+            best_unselected = max(
+                (expert for expert in range(num_experts)
+                 if expert not in experts),
+                key=lambda expert: probs[expert])
+            violate("not_top_k",
+                    "a token is routed to an expert "
+                    "outside its top k by router "
+                    "probability, so it runs a "
+                    "different expert than the router "
+                    "stated",
+                    token_index=index,
+                    token_id=repr(entry["token_id"]),
+                    selected_experts=list(experts),
+                    worst_selected_expert=worst,
+                    worst_selected_prob=min(selected),
+                    best_unselected_expert=best_unselected,
+                    best_unselected_prob=max(unselected))
+        for position in range(1, len(selected)):
+            if selected[position] \
+                    > selected[position - 1] + tolerance:
+                violate("assignment_order_mismatch",
+                        "assignments are not in "
+                        "descending router probability "
+                        "order, so the stated rank of "
+                        "each expert is wrong",
+                        token_index=index,
+                        token_id=repr(entry["token_id"]),
+                        position=position,
+                        prob=selected[position],
+                        previous_prob=selected[position - 1])
+        mass = sum(selected)
+        if mass <= 0:
+            violate("zero_selected_mass",
+                    "the selected experts carry no "
+                    "router probability mass, so gate "
+                    "weights cannot renormalize from "
+                    "them",
+                    token_index=index,
+                    token_id=repr(entry["token_id"]))
+            continue
+        for position, item in enumerate(assignments):
+            if item["weight"] is None:
+                continue
+            expected_weight = selected[position] / mass
+            if abs(item["weight"] - expected_weight) \
+                    > tolerance:
+                violate("gate_weight_mismatch",
+                        "a gate weight does not "
+                        "recompute as the selected "
+                        "router probability divided by "
+                        "the selected mass, so the "
+                        "expert contribution is scaled "
+                        "by a weight nobody stated",
+                        token_index=index,
+                        token_id=repr(entry["token_id"]),
+                        position=position,
+                        expert=item["expert"],
+                        weight=item["weight"],
+                        expected_weight=expected_weight)
+
+    admitted_per_expert = [0] * num_experts
+    assigned_counts = [0] * num_experts
+    admitted_total = 0
+    dropped_total = 0
+    for index, entry in enumerate(parsed):
+        for position, item in enumerate(
+                entry["assignments"]):
+            expert = item["expert"]
+            if expert is None:
+                continue
+            assigned_counts[expert] += 1
+            expected_admitted = \
+                admitted_per_expert[expert] < capacity
+            expected_slot = admitted_per_expert[expert] \
+                if expected_admitted else None
+            if not incomplete \
+                    and item["admitted"] is not None \
+                    and item["admitted"] \
+                    != expected_admitted:
+                violate("capacity_admission_mismatch",
+                        "an assignment is admitted past "
+                        "its expert capacity, or dropped "
+                        "while its expert still had "
+                        "room, under admission in token "
+                        "order",
+                        token_index=index,
+                        token_id=repr(entry["token_id"]),
+                        position=position,
+                        expert=expert,
+                        admitted=item["admitted"],
+                        expected_admitted=expected_admitted,
+                        capacity_per_expert=capacity,
+                        admitted_before=(
+                            admitted_per_expert[expert]))
+            elif not incomplete and expected_admitted \
+                    and item["slot"] is not None \
+                    and item["slot"] != expected_slot:
+                violate("slot_mismatch",
+                        "an admitted assignment does "
+                        "not state the slot its order "
+                        "of admission gives it in the "
+                        "expert buffer",
+                        token_index=index,
+                        token_id=repr(entry["token_id"]),
+                        position=position,
+                        expert=expert,
+                        slot=item["slot"],
+                        expected_slot=expected_slot)
+            if expected_admitted:
+                admitted_per_expert[expert] += 1
+                admitted_total += 1
+            else:
+                dropped_total += 1
+
+    stats["assignments"] = admitted_total + dropped_total
+    stats["admitted_assignments"] = admitted_total
+    stats["dropped_assignments"] = dropped_total
+    if stats["assignments"]:
+        stats["drop_rate"] = dropped_total \
+            / stats["assignments"]
+    stats["expert_loads"] = list(admitted_per_expert)
+    stats["assigned_counts"] = list(assigned_counts)
+    stats["max_load"] = max(admitted_per_expert)
+    stats["mean_load"] = admitted_total / num_experts
+    if stats["mean_load"]:
+        stats["load_imbalance"] = stats["max_load"] \
+            / stats["mean_load"]
+    stats["utilization"] = admitted_total \
+        / (num_experts * capacity)
+    if all_probs_valid:
+        mean_probs = [
+            sum(entry["probs"][expert] for entry in parsed)
+            / len(parsed)
+            for expert in range(num_experts)]
+        denominator = len(parsed) * top_k
+        stats["aux_loss"] = num_experts * sum(
+            (assigned_counts[expert] / denominator)
+            * mean_probs[expert]
+            for expert in range(num_experts))
+
+    # Summary comparisons run only on complete token
+    # evidence: with a token or assignment field missing,
+    # the recomputed loads and counts describe a partial
+    # batch, and the verdict is already unknown on the
+    # missing evidence rather than failed on arithmetic
+    # the record never gave the inputs for.
+    stated_loads = record.get("expert_loads")
+    if stated_loads is not None and not incomplete:
+        if not isinstance(stated_loads, (list, tuple)) \
+                or len(stated_loads) != num_experts \
+                or not all(isinstance(load, int)
+                           and not isinstance(load, bool)
+                           and load >= 0
+                           for load in stated_loads):
+            violate("malformed_record",
+                    "expert_loads is not one "
+                    "nonnegative int per stated expert",
+                    expert_loads=repr(stated_loads))
+        elif list(stated_loads) != admitted_per_expert:
+            violate("expert_load_mismatch",
+                    "stated expert loads do not "
+                    "recompute as the admitted "
+                    "assignments per expert, so an "
+                    "overloaded or idle expert is "
+                    "hidden by the summary",
+                    expert_loads=list(stated_loads),
+                    expected_expert_loads=list(
+                        admitted_per_expert))
+    for field, expected in (
+            ("admitted_assignments", admitted_total),
+            ("dropped_assignments", dropped_total)):
+        stated = record.get(field)
+        if stated is None or incomplete:
+            continue
+        if isinstance(stated, bool) \
+                or not isinstance(stated, int) \
+                or stated < 0:
+            violate("malformed_record",
+                    f"{field} is not a nonnegative int",
+                    **{field: repr(stated)})
+        elif stated != expected:
+            violate(f"{field[:-1]}_count_mismatch",
+                    f"stated {field} does not "
+                    "recompute from the assignments "
+                    "under capacity",
+                    **{field: stated,
+                       f"expected_{field}": expected})
+    stated_aux = record.get("aux_loss")
+    if stated_aux is not None and all_probs_valid \
+            and not incomplete:
+        if not _moe_number_ok(stated_aux) or stated_aux < 0:
+            violate("malformed_record",
+                    "aux_loss is not a nonnegative "
+                    "finite number",
+                    aux_loss=repr(stated_aux))
+        elif abs(stated_aux - stats["aux_loss"]) \
+                > tolerance * max(1.0, stats["aux_loss"]):
+            violate("aux_loss_mismatch",
+                    "stated auxiliary load balancing "
+                    "loss does not recompute as the "
+                    "number of experts times the sum "
+                    "of assigned fraction times mean "
+                    "router probability per expert",
+                    aux_loss=stated_aux,
+                    expected_aux_loss=stats["aux_loss"])
+    return violations, missing, stats
+
+
+def _moe_verdict(record, model_revision,
+                 tokenizer_revision, num_experts, top_k,
+                 capacity_factor, tolerance):
+    _validate_moe_args(model_revision, tokenizer_revision,
+                       num_experts, top_k, capacity_factor,
+                       tolerance)
+    violations, missing, stats = _moe_scan(
+        record, model_revision, tokenizer_revision,
+        num_experts, top_k, capacity_factor, tolerance)
+    if violations:
+        verdict = "fail"
+    elif missing:
+        verdict = "unknown"
+    else:
+        verdict = "pass"
+    stats = {**stats,
+             "violations": len(violations),
+             "missing_evidence": list(missing)}
+    return verdict, violations, missing, stats
+
+
+def verify_moe_routing(record, model_revision,
+                       tokenizer_revision, num_experts,
+                       top_k, capacity_factor,
+                       tolerance=1e-6):
+    """Verify a mixture of experts routing batch, naming
+    every violation found.
+
+    Returns a dict with ``verdict`` (``"pass"``, ``"fail"``,
+    or ``"unknown"`` on thin evidence), ``violations`` (one
+    entry per broken rule, with the token and expert
+    named), ``missing_evidence`` (what the record does not
+    state, which is why an unknown is not a pass), and
+    ``stats``. The record states the model and tokenizer
+    revisions, number of experts, top k, capacity factor,
+    and capacity per expert, the tokens in batch order (id,
+    full router probability vector, and one assignment per
+    selected expert stating expert, gate weight, admitted
+    flag, and buffer slot or None when dropped), the
+    admitted load per expert, the admitted and dropped
+    counts, and the auxiliary load balancing loss.
+    Assignments must be the top k experts by router
+    probability in descending order, gate weights must
+    renormalize the selected mass to 1, capacity must
+    recompute from the capacity factor, admission must run
+    in token order until each expert buffer fills, and the
+    loads, counts, and auxiliary loss must recompute from
+    the assignments. Bad arguments (fewer than two experts,
+    a top k outside the expert range, a non-positive
+    capacity factor) raise ValueError instead of stating
+    nothing."""
+    verdict, violations, missing, stats = _moe_verdict(
+        record, model_revision, tokenizer_revision,
+        num_experts, top_k, capacity_factor, tolerance)
+    return {"verdict": verdict,
+            "violations": violations,
+            "missing_evidence": missing,
+            "stats": stats}
+
+
+def moe_routing_ok(record, model_revision,
+                   tokenizer_revision, num_experts, top_k,
+                   capacity_factor, tolerance=1e-6):
+    """Predicate form: (True, None) only when the batch
+    passes with full evidence. A fail returns (False,
+    counterexample) carrying every violation; an unknown on
+    thin evidence also returns False, with the missing
+    evidence named, because a contract that passes on no
+    evidence proves nothing. Use ``verify_moe_routing``
+    when pass, fail, and unknown must stay distinct."""
+    verdict, violations, missing, stats = _moe_verdict(
+        record, model_revision, tokenizer_revision,
+        num_experts, top_k, capacity_factor, tolerance)
+    if verdict == "pass":
+        return True, None
+    if verdict == "fail":
+        first = violations[0]
+        return False, {
+            **first,
+            "violation_count": len(violations),
+            "violations": violations,
+            "missing_evidence": missing,
+        }
+    return False, {
+        "reason": "MoE routing: insufficient evidence "
+                  "to settle the statement (unknown, "
+                  "not a pass)",
+        "kind": "insufficient_evidence",
+        "missing_evidence": missing,
+        "violations": [],
+    }
+
+
+def moe_routing_stats(record, model_revision,
+                      tokenizer_revision, num_experts,
+                      top_k, capacity_factor,
+                      tolerance=1e-6):
+    """MoE routing arithmetic over a batch, without a
+    verdict: token, expert, and assignment counts, capacity
+    per expert, admitted and dropped counts and drop rate,
+    admitted loads and assigned counts per expert, largest
+    and mean load, load imbalance, buffer utilization, the
+    recomputed auxiliary load balancing loss, and the
+    violation and missing evidence counts. Raises
+    ValueError for bad arguments; use
+    ``verify_moe_routing`` for the named violations."""
+    _, _, _, stats = _moe_verdict(
+        record, model_revision, tokenizer_revision,
+        num_experts, top_k, capacity_factor, tolerance)
+    return stats
+
+
+def moe_routing_contract(model_revision,
+                         tokenizer_revision, num_experts,
+                         top_k, capacity_factor,
+                         tolerance=1e-6,
+                         name="moe_routing"):
+    """Contract for fn(spec, ...) -> routing record, where
+    the output record must pass the MoE routing statement
+    with full evidence; an unknown on thin evidence fails
+    the contract, since check() passing on no evidence
+    would prove nothing. The statement is snapshotted when
+    the contract is built, so later mutation cannot rewrite
+    it, and a self-contradicting statement raises
+    ValueError there instead of failing every check later.
+    The input must be a dict stating a non-empty tokens
+    list; that precondition is what lets check() shrink a
+    counterexample without shrinking it into a malformed
+    input that fails for the wrong reason."""
+    _validate_moe_args(model_revision, tokenizer_revision,
+                       num_experts, top_k, capacity_factor,
+                       tolerance)
+    snapshot = copy.deepcopy(
+        (model_revision, tokenizer_revision, num_experts,
+         top_k, capacity_factor, tolerance))
+
+    def requires(spec, *rest):
+        return isinstance(spec, dict) \
+            and isinstance(spec.get("tokens"), list) \
+            and bool(spec["tokens"])
+
+    def ensures(*args):
+        result = args[-1]
+        if not isinstance(result, dict):
+            return False
+        ok, _ = moe_routing_ok(result, *snapshot)
+        return ok
+
+    return Contract(requires=requires, ensures=ensures,
+                    name=name)
+
+
+def check_moe_routing(record, model_revision,
+                      tokenizer_revision, num_experts,
+                      top_k, capacity_factor,
+                      tolerance=1e-6):
+    """Exact MoE routing check over a batch you already
+    have. Verdict TESTED is a pass with full evidence over
+    these tokens, FAILED names every violation in the
+    counterexample, and UNKNOWN means the record states too
+    little to settle the statement (no revision, expert
+    count, top k, capacity factor or capacity, tokens,
+    expert loads, admitted or dropped counts, or auxiliary
+    loss, a token without its id, router probabilities, or
+    assignments, or an assignment without its expert,
+    weight, admitted flag, or slot), with the missing
+    evidence named instead of a pass dressed as proof."""
+    verdict, violations, missing, stats = _moe_verdict(
+        record, model_revision, tokenizer_revision,
+        num_experts, top_k, capacity_factor, tolerance)
+    report = Report(
+        function="check_moe_routing",
+        verdict={"pass": Verdict.TESTED,
+                 "fail": Verdict.FAILED,
+                 "unknown": Verdict.UNKNOWN}[verdict],
+        cases_run=stats["tokens"])
+    if verdict == "fail":
+        report.counterexample = {
+            **violations[0],
+            "violation_count": len(violations),
+            "violations": violations,
+            "missing_evidence": missing,
+        }
+    elif verdict == "unknown":
+        report.counterexample = {
+            "reason": "MoE routing: insufficient "
+                      "evidence to settle the statement "
+                      "(unknown, not a pass)",
+            "kind": "insufficient_evidence",
+            "missing_evidence": missing,
+        }
+    report.notes.append(
+        "exact over the batch given, under the stated "
+        "policy of top k routing, renormalized gate "
+        "weights, and admission in token order under "
+        "capacity; whether the stated router "
+        "probabilities are the ones the model actually "
+        "produced, whether the expert outputs were "
+        "really combined with the stated weights, and "
+        "whether a dropped token really bypassed its "
+        "expert are outside what these numbers can "
+        "settle, and later batches are not covered")
+    report.notes.append(
+        f"MoE routing: tokens={stats['tokens']} "
+        f"experts={stats['num_experts']} "
+        f"top_k={stats['top_k']} "
+        f"capacity={stats['capacity_per_expert']} "
+        f"admitted={stats['admitted_assignments']} "
+        f"dropped={stats['dropped_assignments']} "
+        f"drop_rate={stats['drop_rate']} "
+        f"expert_loads={stats['expert_loads']} "
+        f"aux_loss={stats['aux_loss']} "
         f"violations={stats['violations']}")
     return report

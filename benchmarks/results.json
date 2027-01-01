@@ -1,6 +1,6 @@
 {
-  "caught": 72,
-  "total": 72,
+  "caught": 75,
+  "total": 75,
   "variants": [
     {
       "variant": "cap rounds up",
@@ -2017,6 +2017,374 @@
             "reason": "prefix cache: an evicted block is still referenced by a live request in the snapshot",
             "block_id": "0",
             "references": 3
+          }
+        ],
+        "missing_evidence": []
+      }
+    },
+    {
+      "variant": "moe admits past capacity",
+      "detected": true,
+      "verdict": "FAILED",
+      "cases_run": 8,
+      "counterexample": {
+        "kind": "capacity_admission_mismatch",
+        "reason": "an assignment is admitted past its expert capacity, or dropped while its expert still had room, under admission in token order",
+        "token_index": 4,
+        "token_id": "'tok-4'",
+        "position": 0,
+        "expert": 0,
+        "admitted": true,
+        "expected_admitted": false,
+        "capacity_per_expert": 4,
+        "admitted_before": 4,
+        "violation_count": 1,
+        "violations": [
+          {
+            "kind": "capacity_admission_mismatch",
+            "reason": "an assignment is admitted past its expert capacity, or dropped while its expert still had room, under admission in token order",
+            "token_index": 4,
+            "token_id": "'tok-4'",
+            "position": 0,
+            "expert": 0,
+            "admitted": true,
+            "expected_admitted": false,
+            "capacity_per_expert": 4,
+            "admitted_before": 4
+          }
+        ],
+        "missing_evidence": []
+      }
+    },
+    {
+      "variant": "moe weights not renormalized",
+      "detected": true,
+      "verdict": "FAILED",
+      "cases_run": 8,
+      "counterexample": {
+        "kind": "gate_weight_mismatch",
+        "reason": "a gate weight does not recompute as the selected router probability divided by the selected mass, so the expert contribution is scaled by a weight nobody stated",
+        "token_index": 0,
+        "token_id": "'tok-0'",
+        "position": 0,
+        "expert": 0,
+        "weight": 0.55,
+        "expected_weight": 0.6875,
+        "violation_count": 16,
+        "violations": [
+          {
+            "kind": "gate_weight_mismatch",
+            "reason": "a gate weight does not recompute as the selected router probability divided by the selected mass, so the expert contribution is scaled by a weight nobody stated",
+            "token_index": 0,
+            "token_id": "'tok-0'",
+            "position": 0,
+            "expert": 0,
+            "weight": 0.55,
+            "expected_weight": 0.6875
+          },
+          {
+            "kind": "gate_weight_mismatch",
+            "reason": "a gate weight does not recompute as the selected router probability divided by the selected mass, so the expert contribution is scaled by a weight nobody stated",
+            "token_index": 0,
+            "token_id": "'tok-0'",
+            "position": 1,
+            "expert": 1,
+            "weight": 0.25,
+            "expected_weight": 0.3125
+          },
+          {
+            "kind": "gate_weight_mismatch",
+            "reason": "a gate weight does not recompute as the selected router probability divided by the selected mass, so the expert contribution is scaled by a weight nobody stated",
+            "token_index": 1,
+            "token_id": "'tok-1'",
+            "position": 0,
+            "expert": 0,
+            "weight": 0.5,
+            "expected_weight": 0.625
+          },
+          {
+            "kind": "gate_weight_mismatch",
+            "reason": "a gate weight does not recompute as the selected router probability divided by the selected mass, so the expert contribution is scaled by a weight nobody stated",
+            "token_index": 1,
+            "token_id": "'tok-1'",
+            "position": 1,
+            "expert": 1,
+            "weight": 0.3,
+            "expected_weight": 0.37499999999999994
+          },
+          {
+            "kind": "gate_weight_mismatch",
+            "reason": "a gate weight does not recompute as the selected router probability divided by the selected mass, so the expert contribution is scaled by a weight nobody stated",
+            "token_index": 2,
+            "token_id": "'tok-2'",
+            "position": 0,
+            "expert": 0,
+            "weight": 0.45,
+            "expected_weight": 0.6428571428571429
+          },
+          {
+            "kind": "gate_weight_mismatch",
+            "reason": "a gate weight does not recompute as the selected router probability divided by the selected mass, so the expert contribution is scaled by a weight nobody stated",
+            "token_index": 2,
+            "token_id": "'tok-2'",
+            "position": 1,
+            "expert": 2,
+            "weight": 0.25,
+            "expected_weight": 0.35714285714285715
+          },
+          {
+            "kind": "gate_weight_mismatch",
+            "reason": "a gate weight does not recompute as the selected router probability divided by the selected mass, so the expert contribution is scaled by a weight nobody stated",
+            "token_index": 3,
+            "token_id": "'tok-3'",
+            "position": 0,
+            "expert": 0,
+            "weight": 0.6,
+            "expected_weight": 0.7999999999999999
+          },
+          {
+            "kind": "gate_weight_mismatch",
+            "reason": "a gate weight does not recompute as the selected router probability divided by the selected mass, so the expert contribution is scaled by a weight nobody stated",
+            "token_index": 3,
+            "token_id": "'tok-3'",
+            "position": 1,
+            "expert": 1,
+            "weight": 0.15,
+            "expected_weight": 0.19999999999999998
+          },
+          {
+            "kind": "gate_weight_mismatch",
+            "reason": "a gate weight does not recompute as the selected router probability divided by the selected mass, so the expert contribution is scaled by a weight nobody stated",
+            "token_index": 4,
+            "token_id": "'tok-4'",
+            "position": 0,
+            "expert": 0,
+            "weight": 0.4,
+            "expected_weight": 0.5333333333333333
+          },
+          {
+            "kind": "gate_weight_mismatch",
+            "reason": "a gate weight does not recompute as the selected router probability divided by the selected mass, so the expert contribution is scaled by a weight nobody stated",
+            "token_index": 4,
+            "token_id": "'tok-4'",
+            "position": 1,
+            "expert": 1,
+            "weight": 0.35,
+            "expected_weight": 0.4666666666666666
+          },
+          {
+            "kind": "gate_weight_mismatch",
+            "reason": "a gate weight does not recompute as the selected router probability divided by the selected mass, so the expert contribution is scaled by a weight nobody stated",
+            "token_index": 5,
+            "token_id": "'tok-5'",
+            "position": 0,
+            "expert": 2,
+            "weight": 0.5,
+            "expected_weight": 0.7142857142857143
+          },
+          {
+            "kind": "gate_weight_mismatch",
+            "reason": "a gate weight does not recompute as the selected router probability divided by the selected mass, so the expert contribution is scaled by a weight nobody stated",
+            "token_index": 5,
+            "token_id": "'tok-5'",
+            "position": 1,
+            "expert": 1,
+            "weight": 0.2,
+            "expected_weight": 0.28571428571428575
+          },
+          {
+            "kind": "gate_weight_mismatch",
+            "reason": "a gate weight does not recompute as the selected router probability divided by the selected mass, so the expert contribution is scaled by a weight nobody stated",
+            "token_index": 6,
+            "token_id": "'tok-6'",
+            "position": 0,
+            "expert": 3,
+            "weight": 0.5,
+            "expected_weight": 0.625
+          },
+          {
+            "kind": "gate_weight_mismatch",
+            "reason": "a gate weight does not recompute as the selected router probability divided by the selected mass, so the expert contribution is scaled by a weight nobody stated",
+            "token_index": 6,
+            "token_id": "'tok-6'",
+            "position": 1,
+            "expert": 2,
+            "weight": 0.3,
+            "expected_weight": 0.37499999999999994
+          },
+          {
+            "kind": "gate_weight_mismatch",
+            "reason": "a gate weight does not recompute as the selected router probability divided by the selected mass, so the expert contribution is scaled by a weight nobody stated",
+            "token_index": 7,
+            "token_id": "'tok-7'",
+            "position": 0,
+            "expert": 3,
+            "weight": 0.55,
+            "expected_weight": 0.6875
+          },
+          {
+            "kind": "gate_weight_mismatch",
+            "reason": "a gate weight does not recompute as the selected router probability divided by the selected mass, so the expert contribution is scaled by a weight nobody stated",
+            "token_index": 7,
+            "token_id": "'tok-7'",
+            "position": 1,
+            "expert": 2,
+            "weight": 0.25,
+            "expected_weight": 0.3125
+          }
+        ],
+        "missing_evidence": []
+      }
+    },
+    {
+      "variant": "moe routes outside top k",
+      "detected": true,
+      "verdict": "FAILED",
+      "cases_run": 8,
+      "counterexample": {
+        "kind": "not_top_k",
+        "reason": "a token is routed to an expert outside its top k by router probability, so it runs a different expert than the router stated",
+        "token_index": 0,
+        "token_id": "'tok-0'",
+        "selected_experts": [
+          0,
+          3
+        ],
+        "worst_selected_expert": 3,
+        "worst_selected_prob": 0.08,
+        "best_unselected_expert": 1,
+        "best_unselected_prob": 0.25,
+        "violation_count": 13,
+        "violations": [
+          {
+            "kind": "not_top_k",
+            "reason": "a token is routed to an expert outside its top k by router probability, so it runs a different expert than the router stated",
+            "token_index": 0,
+            "token_id": "'tok-0'",
+            "selected_experts": [
+              0,
+              3
+            ],
+            "worst_selected_expert": 3,
+            "worst_selected_prob": 0.08,
+            "best_unselected_expert": 1,
+            "best_unselected_prob": 0.25
+          },
+          {
+            "kind": "gate_weight_mismatch",
+            "reason": "a gate weight does not recompute as the selected router probability divided by the selected mass, so the expert contribution is scaled by a weight nobody stated",
+            "token_index": 0,
+            "token_id": "'tok-0'",
+            "position": 0,
+            "expert": 0,
+            "weight": 0.6875,
+            "expected_weight": 0.8730158730158731
+          },
+          {
+            "kind": "gate_weight_mismatch",
+            "reason": "a gate weight does not recompute as the selected router probability divided by the selected mass, so the expert contribution is scaled by a weight nobody stated",
+            "token_index": 0,
+            "token_id": "'tok-0'",
+            "position": 1,
+            "expert": 3,
+            "weight": 0.3125,
+            "expected_weight": 0.12698412698412698
+          },
+          {
+            "kind": "slot_mismatch",
+            "reason": "an admitted assignment does not state the slot its order of admission gives it in the expert buffer",
+            "token_index": 1,
+            "token_id": "'tok-1'",
+            "position": 1,
+            "expert": 1,
+            "slot": 1,
+            "expected_slot": 0
+          },
+          {
+            "kind": "slot_mismatch",
+            "reason": "an admitted assignment does not state the slot its order of admission gives it in the expert buffer",
+            "token_index": 3,
+            "token_id": "'tok-3'",
+            "position": 1,
+            "expert": 1,
+            "slot": 2,
+            "expected_slot": 1
+          },
+          {
+            "kind": "slot_mismatch",
+            "reason": "an admitted assignment does not state the slot its order of admission gives it in the expert buffer",
+            "token_index": 4,
+            "token_id": "'tok-4'",
+            "position": 1,
+            "expert": 1,
+            "slot": 3,
+            "expected_slot": 2
+          },
+          {
+            "kind": "capacity_admission_mismatch",
+            "reason": "an assignment is admitted past its expert capacity, or dropped while its expert still had room, under admission in token order",
+            "token_index": 5,
+            "token_id": "'tok-5'",
+            "position": 1,
+            "expert": 1,
+            "admitted": false,
+            "expected_admitted": true,
+            "capacity_per_expert": 4,
+            "admitted_before": 3
+          },
+          {
+            "kind": "slot_mismatch",
+            "reason": "an admitted assignment does not state the slot its order of admission gives it in the expert buffer",
+            "token_index": 6,
+            "token_id": "'tok-6'",
+            "position": 0,
+            "expert": 3,
+            "slot": 0,
+            "expected_slot": 1
+          },
+          {
+            "kind": "slot_mismatch",
+            "reason": "an admitted assignment does not state the slot its order of admission gives it in the expert buffer",
+            "token_index": 7,
+            "token_id": "'tok-7'",
+            "position": 0,
+            "expert": 3,
+            "slot": 1,
+            "expected_slot": 2
+          },
+          {
+            "kind": "expert_load_mismatch",
+            "reason": "stated expert loads do not recompute as the admitted assignments per expert, so an overloaded or idle expert is hidden by the summary",
+            "expert_loads": [
+              4,
+              4,
+              4,
+              2
+            ],
+            "expected_expert_loads": [
+              4,
+              4,
+              4,
+              3
+            ]
+          },
+          {
+            "kind": "admitted_assignment_count_mismatch",
+            "reason": "stated admitted_assignments does not recompute from the assignments under capacity",
+            "admitted_assignments": 14,
+            "expected_admitted_assignments": 15
+          },
+          {
+            "kind": "dropped_assignment_count_mismatch",
+            "reason": "stated dropped_assignments does not recompute from the assignments under capacity",
+            "dropped_assignments": 2,
+            "expected_dropped_assignments": 1
+          },
+          {
+            "kind": "aux_loss_mismatch",
+            "reason": "stated auxiliary load balancing loss does not recompute as the number of experts times the sum of assigned fraction times mean router probability per expert",
+            "aux_loss": 1.0309375,
+            "expected_aux_loss": 1.0318749999999999
           }
         ],
         "missing_evidence": []

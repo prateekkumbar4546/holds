@@ -89,7 +89,7 @@ It is deliberately honest about limits:
 4. CSV field round trip: quoting then decoding is identity,
    including commas, quotes, and line breaks.
 
-`examples/dataframe_contracts.py` adds twenty-four dataframe shaped
+`examples/dataframe_contracts.py` adds twenty-five dataframe shaped
 components over plain dict rows: group split (no group on both
 sides), time split (train strictly before the cutoff), feature
 selection (no target, no forbidden columns, nothing dropped), a
@@ -136,11 +136,14 @@ from the residual, and an all accepted round adds its
 bonus token, and a paged prefix cache snapshot published
 only while each shared prefix lives in one physical block
 with reference counts and cache hits that recompute from
-the live requests.
+the live requests, and a mixture of experts routing batch
+published only while its top k assignments, renormalized
+gate weights, capacity admission, and expert loads
+recompute from the router probabilities.
 
 ## Seeded-bug benchmark
 
-`benchmarks/seeded_bugs.py` runs seventy-two plausible but wrong
+`benchmarks/seeded_bugs.py` runs seventy-five plausible but wrong
 implementations against the same contracts: rounding the wrong
 way, float money math, sorting away the median anchor, dropping a
 chunk boundary, a batch shifted by a unit change, order ids cast
@@ -175,8 +178,11 @@ speculative decoding trace accepting a rejected draft
 token or resampling a rejection from outside the residual
 or emitting a discarded draft token, a prefix cache
 storing a shared prefix twice or letting a reference
-count drift or evicting a block still in use, and similar.
-Current result: 72 of 72 caught, each with a concrete
+count drift or evicting a block still in use, a mixture
+of experts batch admitting past expert capacity or
+stating raw router probabilities as gate weights or
+routing outside the top k, and similar.
+Current result: 75 of 75 caught, each with a concrete
 counterexample. Results in `benchmarks/results.json`.
 
 One honest note from building it: the first quantile contract
@@ -933,6 +939,60 @@ over plain dict rows, no dataframe library needed:
   are synthetic, with no real model, no GPU, and no real
   KV tensors, and that limit is stated with the numbers.
 
+- Mixture of experts routing: assignments must be the top
+  k experts by router probability, in descending order,
+  with a tie at the boundary allowed either way, so
+  routing a token to an expert outside its top k fails
+  naming the token, the worst selected expert, and the
+  best unselected one. Gate weights must renormalize the
+  selected router probabilities to sum to 1 within a
+  stated tolerance (default 1e-6), so stating the raw
+  router probabilities as weights, which shrinks each
+  expert contribution by the mass the unselected experts
+  held, fails naming the expected weight. Capacity per
+  expert must recompute as the capacity factor times the
+  assignments per expert at perfect balance, rounded up
+  and at least 1, and admission must run in token order,
+  then assignment order, until each expert buffer fills,
+  with each admitted assignment stating its slot and a
+  dropped assignment stating none, so admitting past
+  capacity, dropping while an expert still had room, and
+  a slot that does not match the order of admission fail
+  naming the token and expert. The admitted load per
+  expert, the admitted and dropped counts, and the
+  auxiliary load balancing loss, the number of experts
+  times the sum of assigned fraction times mean router
+  probability per expert, must recompute from the
+  assignments, so a summary that hides an overloaded
+  expert fails beside the recomputed numbers. The batch
+  is pinned to the stated model and tokenizer revisions,
+  expert count, top k, and capacity factor. A dropless
+  policy, expert choice routing, or unrenormalized gate
+  weights are different policies and need a different
+  contract; this one states the policy above. Every
+  violation found is named, not just the first. Thin
+  evidence (no revision, expert count, top k, capacity
+  factor or capacity, tokens, expert loads, admitted or
+  dropped counts, or auxiliary loss, a token without its
+  id, router probabilities, or assignments, an assignment
+  without its expert, weight, admitted flag, or slot) is
+  unknown, not a pass, with the missing evidence named;
+  `verify_moe_routing` returns pass, fail, or unknown
+  with the full violation list. Whether the stated router
+  probabilities are the ones the model actually produced,
+  whether the expert outputs were really combined with
+  the stated weights, and whether a dropped token really
+  bypassed its expert are outside what these numbers can
+  settle; the report note says so. In the seeded eval
+  behind the tests, 300 seeded synthetic batches with
+  clean routing pass 300 of 300, and a perturbed gate
+  weight, a wrong expert, a drifting expert load, an
+  overstated capacity, a wrong auxiliary loss, and a
+  revision mismatch are each detected in 300 of 300
+  cases. The eval probabilities are synthetic, with no
+  real model and no GPU, and that limit is stated with
+  the numbers.
+
 Each invariant is a predicate (`is_separated`, `schema_holds`,
 `leakage_free`, `unique_keys`, `point_in_time_ok`,
 `join_cardinality`, `dedupe_ok`, `idempotent_ok`,
@@ -943,7 +1003,8 @@ Each invariant is a predicate (`is_separated`, `schema_holds`,
 `schema_evolution_ok`, `as_of_join_ok`, `rolling_ok`,
 `lag_ok`, `category_drift_ok`, `nucleus_ok`,
 `constrained_decoding_ok`, `lora_merge_ok`,
-`speculative_decoding_ok`, `prefix_cache_ok`),
+`speculative_decoding_ok`, `prefix_cache_ok`,
+`moe_routing_ok`),
 a contract
 factory for `check()`
 (`separation_contract`, `schema_contract`, `leakage_contract`,
@@ -960,7 +1021,7 @@ factory for `check()`
 `constrained_decoding_contract`,
 `lora_merge_contract`,
 `speculative_decoding_contract`,
-`prefix_cache_contract`),
+`prefix_cache_contract`, `moe_routing_contract`),
 and a direct checker for data you already have
 (`check_separation`, `check_schema`, `check_leakage`,
 `check_unique`, `check_point_in_time`, `check_join`,
@@ -973,7 +1034,7 @@ and a direct checker for data you already have
 `check_rolling`, `check_lag`, `check_category_drift`, `check_nucleus`,
 `check_constrained_decoding`, `check_lora_merge`,
 `check_speculative_decoding`,
-`check_prefix_cache`).
+`check_prefix_cache`, `check_moe_routing`).
 `drift_stats` gives the
 per-column PSI, bin
 shares, and quantile shifts without a verdict, the way
@@ -985,8 +1046,8 @@ shares, and quantile shifts without a verdict, the way
 `rolling_stats`, `lag_stats`, `category_drift_stats`,
 `nucleus_stats`, `constrained_decoding_stats`,
 `lora_merge_stats`,
-`speculative_decoding_stats`, and
-`prefix_cache_stats` give their
+`speculative_decoding_stats`,
+`prefix_cache_stats`, and `moe_routing_stats` give their
 arithmetic.
 Direct checks return verdict TESTED with the row count: exact
 over these rows, silent about tomorrow's.
@@ -1517,7 +1578,7 @@ If you use this software, please cite it:
 @software{holds2026,
   author = {Kumbar, Prateek Kumar},
   title = {holds: contracts for Python data code},
-  version = {0.27.0},
+  version = {0.28.0},
   year = {2026},
   url = {https://github.com/prateekkumbar4546/holds}
 }

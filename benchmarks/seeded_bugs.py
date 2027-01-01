@@ -1,7 +1,7 @@
 """Seeded-bug benchmark: can contract checking catch plausible but
 wrong implementations?
 
-Seventy-two buggy variants: twelve of the case-study components,
+Seventy-five buggy variants: twelve of the case-study components,
 each the kind of mistake a fast implementation makes (rounding
 the wrong way, sorting away the median anchor, dropping a chunk
 boundary row, and so on), three batch transforms that drift
@@ -50,9 +50,13 @@ merged weight instead of restoring the base, and three
 speculative decoding traces that accept a rejected draft
 token anyway, resample a rejection from outside the
 residual distribution, or emit a draft token discarded
-after a rejection, and three prefix cache snapshots that
+after a rejection, three prefix cache snapshots that
 store a shared prefix twice, let a reference count drift
-from the live requests, or evict a block still in use.
+from the live requests, or evict a block still in use, and
+three mixture of experts routing batches that admit an
+assignment past expert capacity, state raw router
+probabilities as gate weights without renormalizing, or
+route a token to an expert outside its top k.
 Each
 variant is checked against the same contract as the correct
 version. Detection means a concrete counterexample was found.
@@ -79,6 +83,7 @@ from holds import (Contract, check, check_as_of_join,
                    check_lora_merge,
                    check_speculative_decoding,
                    check_prefix_cache,
+                   check_moe_routing,
                    check_lag, check_nucleus, check_reconciliation,
                    check_rolling,
                    check_schema_evolution, ints,
@@ -129,6 +134,12 @@ from dataframe_contracts import (CHECKOUT_RULES, CHECKOUTS,
                                  publish_shipments,
                                  merge_lora_adapter,
                                  build_prefix_cache,
+                                 route_moe_tokens,
+                                 MOE_CAPACITY_FACTOR,
+                                 MOE_MODEL_REVISION,
+                                 MOE_NUM_EXPERTS, MOE_SPEC,
+                                 MOE_TOKENIZER_REVISION,
+                                 MOE_TOP_K,
                                  PREFIX_BLOCK_SIZE,
                                  PREFIX_CAPACITY_BLOCKS,
                                  PREFIX_MODEL_REVISION,
@@ -164,6 +175,7 @@ CONSTRAINED_CONTRACT = apply_grammar_mask.__contract__
 LORA_CONTRACT = merge_lora_adapter.__contract__
 SPEC_CONTRACT = run_speculative_decoding.__contract__
 PREFIX_CONTRACT = build_prefix_cache.__contract__
+MOE_CONTRACT = route_moe_tokens.__contract__
 
 
 def cap_rounds_up(equity, bps):
@@ -944,6 +956,45 @@ def prefix_report(transform):
         PREFIX_BLOCK_SIZE, PREFIX_CAPACITY_BLOCKS)
 
 
+def moe_admits_past_capacity(spec):
+    # The fifth assignment to an expert buffer of four is
+    # admitted anyway, overrunning the fixed size buffer
+    # the capacity exists to bound.
+    out = route_moe_tokens(spec)
+    assignment = out["tokens"][4]["assignments"][0]
+    assignment["admitted"] = True
+    assignment["slot"] = 4
+    return out
+
+
+def moe_weights_not_renormalized(spec):
+    # Gate weights are the raw router probabilities, so
+    # each expert contribution is shrunk by the mass the
+    # unselected experts held.
+    out = route_moe_tokens(spec)
+    for token in out["tokens"]:
+        for assignment in token["assignments"]:
+            assignment["weight"] = token["router_probs"][
+                assignment["expert"]]
+    return out
+
+
+def moe_routes_outside_top_k(spec):
+    # The first token second assignment goes to its least
+    # likely expert instead of its second most likely.
+    out = route_moe_tokens(spec)
+    out["tokens"][0]["assignments"][1]["expert"] = 3
+    return out
+
+
+def moe_report(transform):
+    import copy
+    return check_moe_routing(
+        transform(copy.deepcopy(MOE_SPEC)),
+        MOE_MODEL_REVISION, MOE_TOKENIZER_REVISION,
+        MOE_NUM_EXPERTS, MOE_TOP_K, MOE_CAPACITY_FACTOR)
+
+
 def lag_report(transform):
     rows = [dict(row) for row in SALES_DAYS]
     return check_lag(
@@ -1206,6 +1257,15 @@ VARIANTS = [
     ("prefix evicts in use",
      prefix_evicts_in_use, PREFIX_CONTRACT,
      lambda: prefix_report(prefix_evicts_in_use)),
+    ("moe admits past capacity",
+     moe_admits_past_capacity, MOE_CONTRACT,
+     lambda: moe_report(moe_admits_past_capacity)),
+    ("moe weights not renormalized",
+     moe_weights_not_renormalized, MOE_CONTRACT,
+     lambda: moe_report(moe_weights_not_renormalized)),
+    ("moe routes outside top k",
+     moe_routes_outside_top_k, MOE_CONTRACT,
+     lambda: moe_report(moe_routes_outside_top_k)),
 ]
 
 

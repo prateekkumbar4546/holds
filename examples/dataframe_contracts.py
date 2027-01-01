@@ -15,7 +15,10 @@ model at alpha over rank scaling, and speculative decoding
 rounds whose acceptance, residual resampling, and bonus
 token keep the output target distributed, and a paged
 prefix cache whose shared blocks, reference counts, and
-cache hits recompute from the live requests, checked with
+cache hits recompute from the live requests, and mixture
+of experts routing whose top k assignments, renormalized
+gate weights, capacity admission, and expert loads
+recompute from the router probabilities, checked with
 holds.frames.
 
 The split functions are ordinary code. The contract next to each
@@ -39,6 +42,7 @@ from holds import (aggregation_contract, as_of_join_contract,
                    rolling_contract,
                    speculative_decoding_contract,
                    prefix_cache_contract,
+                   moe_routing_contract,
                    reconciliation_contract,
                    schema_evolution_contract,
                    separation_contract)
@@ -1617,4 +1621,172 @@ def build_prefix_cache(spec: dict):
         "blocks": blocks,
         "requests": requests,
         "evictions": list(spec.get("evictions") or []),
+    }
+
+
+# Mixture of experts routing with a capacity limit. Eight
+# tokens route to their top two of four experts at a
+# capacity factor of 1.0, so each expert buffer holds four
+# assignments. The first two experts are each chosen by
+# five tokens, so the last assignment to each is dropped
+# under admission in token order, while the other two
+# experts admit everything routed to them. The builder
+# renormalizes the selected router probabilities into gate
+# weights, states each admitted assignment slot in its
+# expert buffer and None for a dropped assignment, and
+# states the admitted load per expert, the admitted and
+# dropped counts, and the auxiliary load balancing loss
+# recomputed from the assigned fractions and mean router
+# probabilities.
+MOE_MODEL_REVISION = "model-v7"
+MOE_TOKENIZER_REVISION = "tok-v3"
+MOE_NUM_EXPERTS = 4
+MOE_TOP_K = 2
+MOE_CAPACITY_FACTOR = 1.0
+MOE_SPEC = {
+    "model_revision": MOE_MODEL_REVISION,
+    "tokenizer_revision": MOE_TOKENIZER_REVISION,
+    "num_experts": MOE_NUM_EXPERTS,
+    "top_k": MOE_TOP_K,
+    "capacity_factor": MOE_CAPACITY_FACTOR,
+    "tokens": [
+        {"token_id": "tok-0",
+         "router_probs": [0.55, 0.25, 0.12, 0.08]},
+        {"token_id": "tok-1",
+         "router_probs": [0.50, 0.30, 0.10, 0.10]},
+        {"token_id": "tok-2",
+         "router_probs": [0.45, 0.20, 0.25, 0.10]},
+        {"token_id": "tok-3",
+         "router_probs": [0.60, 0.15, 0.15, 0.10]},
+        {"token_id": "tok-4",
+         "router_probs": [0.40, 0.35, 0.15, 0.10]},
+        {"token_id": "tok-5",
+         "router_probs": [0.10, 0.20, 0.50, 0.20]},
+        {"token_id": "tok-6",
+         "router_probs": [0.10, 0.10, 0.30, 0.50]},
+        {"token_id": "tok-7",
+         "router_probs": [0.05, 0.15, 0.25, 0.55]},
+    ],
+}
+
+_moe_routing = moe_routing_contract(
+    MOE_MODEL_REVISION, MOE_TOKENIZER_REVISION,
+    MOE_NUM_EXPERTS, MOE_TOP_K, MOE_CAPACITY_FACTOR,
+    name="route_moe_tokens")
+
+
+def _moe_ensures(spec, result):
+    # The contract judges the batch it is handed, so a
+    # router that rewrites the probabilities and then
+    # audits the rewrite would pass. Conservation of the
+    # stated revisions, geometry, token ids, and router
+    # probabilities is the other half, as in the examples
+    # above.
+    if not isinstance(result, dict):
+        return False
+    for field in ("model_revision", "tokenizer_revision",
+                  "num_experts", "top_k",
+                  "capacity_factor"):
+        if result.get(field) != spec.get(field):
+            return False
+    given = spec.get("tokens") or []
+    produced = result.get("tokens")
+    if not isinstance(produced, list) \
+            or len(produced) != len(given):
+        return False
+    for source, entry in zip(given, produced):
+        if entry.get("token_id") \
+                != source.get("token_id"):
+            return False
+        if entry.get("router_probs") \
+                != source.get("router_probs"):
+            return False
+    # The routing statement is the one the spec states,
+    # so the same builder routes a top one batch or a
+    # larger expert pool under its own stated geometry.
+    statement = moe_routing_contract(
+        spec["model_revision"],
+        spec["tokenizer_revision"], spec["num_experts"],
+        spec["top_k"], spec["capacity_factor"])
+    return statement.ensures(spec, result)
+
+
+@contract(requires=_moe_routing.requires,
+          ensures=_moe_ensures,
+          name="route_moe_tokens")
+def route_moe_tokens(spec: dict):
+    """Route a batch of tokens to their top k experts
+    under capacity: assignments in descending router
+    probability order, gate weights renormalized over the
+    selected mass, admission in token order until each
+    expert buffer fills and the rest dropped, with the
+    expert loads, admitted and dropped counts, and
+    auxiliary load balancing loss stated from the
+    assignments. The contract fails naming each violation
+    when a token routes outside its top k, a gate weight
+    skips the renormalization, an expert admits past
+    capacity, or a load summary hides an overloaded
+    expert."""
+    num_experts = spec["num_experts"]
+    top_k = spec["top_k"]
+    capacity_factor = spec["capacity_factor"]
+    sources = spec["tokens"]
+    exact = capacity_factor * len(sources) * top_k \
+        / num_experts
+    capacity = max(1, math.ceil(exact))
+    loads = [0] * num_experts
+    assigned = [0] * num_experts
+    admitted_total = 0
+    dropped_total = 0
+    tokens = []
+    for source in sources:
+        probs = list(source["router_probs"])
+        ranked = sorted(range(num_experts),
+                        key=lambda expert: (
+                            -probs[expert], expert))
+        selected = ranked[:top_k]
+        mass = sum(probs[expert] for expert in selected)
+        assignments = []
+        for expert in selected:
+            assigned[expert] += 1
+            if loads[expert] < capacity:
+                slot = loads[expert]
+                loads[expert] += 1
+                admitted_total += 1
+                admitted = True
+            else:
+                slot = None
+                dropped_total += 1
+                admitted = False
+            assignments.append({
+                "expert": expert,
+                "weight": probs[expert] / mass,
+                "admitted": admitted,
+                "slot": slot,
+            })
+        tokens.append({
+            "token_id": source["token_id"],
+            "router_probs": probs,
+            "assignments": assignments,
+        })
+    mean_probs = [
+        sum(token["router_probs"][expert]
+            for token in tokens) / len(tokens)
+        for expert in range(num_experts)]
+    aux_loss = num_experts * sum(
+        (assigned[expert] / (len(tokens) * top_k))
+        * mean_probs[expert]
+        for expert in range(num_experts))
+    return {
+        "model_revision": spec["model_revision"],
+        "tokenizer_revision": spec["tokenizer_revision"],
+        "num_experts": num_experts,
+        "top_k": top_k,
+        "capacity_factor": capacity_factor,
+        "capacity_per_expert": capacity,
+        "tokens": tokens,
+        "expert_loads": loads,
+        "admitted_assignments": admitted_total,
+        "dropped_assignments": dropped_total,
+        "aux_loss": aux_loss,
     }

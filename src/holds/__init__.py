@@ -97,6 +97,13 @@ block under a consistent hash chain, reference counts
 recompute from the live requests, hits form a leading
 prefix of full blocks with cached tokens recomputing from
 them, only unreferenced blocks are evicted, and thin
+evidence is unknown), and mixture of experts routing
+(assignments are the top k experts by router probability,
+gate weights renormalize the selected mass to 1, capacity
+per expert recomputes from the capacity factor, admission
+runs in token order until each expert buffer fills with
+the rest dropped, expert loads and the auxiliary load
+balancing loss recompute from the assignments, and thin
 evidence is unknown).
 
 Standard library only. Runs on a laptop.
@@ -204,6 +211,11 @@ from .frames import (
     prefix_cache_stats,
     check_prefix_cache,
     verify_prefix_cache,
+    moe_routing_contract,
+    moe_routing_ok,
+    moe_routing_stats,
+    check_moe_routing,
+    verify_moe_routing,
     lora_merge_stats,
     check_lora_merge,
     verify_lora_merge,
@@ -230,7 +242,7 @@ from .frames import (
     separation_contract,
 )
 
-__version__ = "0.27.0"
+__version__ = "0.28.0"
 __all__ = [
     "Contract",
     "ContractViolation",
@@ -353,6 +365,11 @@ __all__ = [
     "prefix_cache_stats",
     "check_prefix_cache",
     "verify_prefix_cache",
+    "moe_routing_contract",
+    "moe_routing_ok",
+    "moe_routing_stats",
+    "check_moe_routing",
+    "verify_moe_routing",
     "join_cardinality",
     "join_contract",
     "check_join",

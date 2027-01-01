@@ -1,5 +1,79 @@
 # Changelog
 
+## 0.28.0
+
+- Mixture of experts (MoE) routing contracts in
+  `holds.frames`: `verify_moe_routing`,
+  `moe_routing_ok`, `moe_routing_stats`,
+  `moe_routing_contract`, and `check_moe_routing` verify
+  a routed batch against stated model and tokenizer
+  revisions, expert count, top k, and capacity factor.
+  Assignments must be the top k experts by router
+  probability, in descending order, with a tie at the
+  boundary allowed either way, so routing outside the
+  top k fails naming the token, the worst selected
+  expert, and the best unselected one. Gate weights must
+  renormalize the selected router probabilities to sum
+  to 1 within a stated tolerance (default 1e-6), so raw
+  router probabilities stated as weights fail naming the
+  expected weight. Capacity per expert must recompute as
+  the capacity factor times the assignments per expert
+  at perfect balance, rounded up and at least 1.
+  Admission runs in token order, then assignment order,
+  until each expert buffer fills, each admitted
+  assignment stating its slot and a dropped assignment
+  stating none, so admitting past capacity, dropping
+  while an expert still had room, and a slot that does
+  not match the order of admission fail. The admitted
+  load per expert, the admitted and dropped counts, and
+  the auxiliary load balancing loss (the number of
+  experts times the sum of assigned fraction times mean
+  router probability per expert) must recompute from the
+  assignments. A dropless policy, expert choice routing,
+  or unrenormalized gate weights are different policies
+  and need a different contract. Every violation found
+  is named, not just the first. Thin evidence (no
+  revision, expert count, top k, capacity factor or
+  capacity, tokens, expert loads, admitted or dropped
+  counts, or auxiliary loss, a token without its id,
+  router probabilities, or assignments, an assignment
+  without its expert, weight, admitted flag, or slot)
+  returns unknown with the missing evidence named, never
+  a pass; malformed records (router probabilities of the
+  wrong length, outside 0 to 1, or not summing to 1, a
+  bool where a probability belongs, a duplicated token
+  id, an expert outside the stated range, the same
+  expert assigned twice to one token) fail.
+  `moe_routing_stats` reports token, expert, and
+  assignment counts, capacity per expert, admitted and
+  dropped counts and drop rate, admitted loads and
+  assigned counts per expert, largest and mean load,
+  load imbalance, buffer utilization, and the recomputed
+  auxiliary loss, without a verdict. Whether the stated
+  router probabilities are the ones the model actually
+  produced, whether the expert outputs were really
+  combined with the stated weights, and whether a
+  dropped token really bypassed its expert are outside
+  what these numbers can settle; the report note says
+  so.
+- Worked example: eight tokens routing to their top two
+  of four experts at a capacity factor of 1.0, with the
+  last assignment to each of the two busiest experts
+  dropped under capacity, in
+  `examples/dataframe_contracts.py`.
+- Seeded-bug benchmark: three MoE routing faults added
+  (admitting past expert capacity, gate weights not
+  renormalized, routing outside the top k), 75 of 75
+  caught. Seeded random eval in the tests: 300 seeded
+  synthetic batches with clean routing pass 300 of 300,
+  and a perturbed gate weight, a wrong expert, a
+  drifting expert load, an overstated capacity, a wrong
+  auxiliary loss, and a revision mismatch are each
+  detected in 300 of 300 cases. The eval probabilities
+  are synthetic, with no real model and no GPU.
+- Tests: 702 total (49 new MoE routing tests), 4 SMT
+  tests skip when z3-solver is absent.
+
 ## 0.27.0
 
 - Prefix (KV) cache contracts in `holds.frames`:
