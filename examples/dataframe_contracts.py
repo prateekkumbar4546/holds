@@ -18,8 +18,10 @@ prefix cache whose shared blocks, reference counts, and
 cache hits recompute from the live requests, and mixture
 of experts routing whose top k assignments, renormalized
 gate weights, capacity admission, and expert loads
-recompute from the router probabilities, checked with
-holds.frames.
+recompute from the router probabilities, and a pipeline
+parallel schedule whose bubble fraction and peak held
+activations recompute from the stated stage times,
+checked with holds.frames.
 
 The split functions are ordinary code. The contract next to each
 one is the part a reviewer reads: no id, group, or time leakage
@@ -43,6 +45,7 @@ from holds import (aggregation_contract, as_of_join_contract,
                    speculative_decoding_contract,
                    prefix_cache_contract,
                    moe_routing_contract,
+                   pipeline_parallel_contract,
                    reconciliation_contract,
                    schema_evolution_contract,
                    separation_contract)
@@ -1789,4 +1792,232 @@ def route_moe_tokens(spec: dict):
         "admitted_assignments": admitted_total,
         "dropped_assignments": dropped_total,
         "aux_loss": aux_loss,
+    }
+
+
+# Pipeline parallel schedule with a bubble that has to be
+# stated honestly. Four stages stream eight microbatches
+# under 1F1B: stage 0 warms up with four forwards, stage 3
+# with one, and each stage then alternates one backward
+# and one forward before its cooldown backwards, so the
+# activations held per stage peak at the warmup count
+# instead of at all eight microbatches the way a GPipe
+# flush would hold them. The builder runs every event at
+# the earliest time its stage order and its activation or
+# gradient dependencies allow, then states the makespan,
+# idle time, bubble fraction, utilization, peak in flight
+# microbatches, peak activation bytes, warmup and
+# cooldown counts, gradient scale, and optimizer step
+# time recomputed from that trace.
+PIPELINE_MODEL_REVISION = "model-v7"
+PIPELINE_TOKENIZER_REVISION = "tok-v3"
+PIPELINE_SCHEDULE = "1f1b"
+PIPELINE_NUM_STAGES = 4
+PIPELINE_NUM_MICROBATCHES = 8
+PIPELINE_COMM_TIME = 0.5
+PIPELINE_FORWARD_TIMES = [3.0, 2.0, 2.0, 1.0]
+PIPELINE_BACKWARD_TIMES = [2.0, 2.0, 3.0, 2.0]
+PIPELINE_ACTIVATION_BYTES = [1048576, 2097152, 2097152,
+                             1048576]
+PIPELINE_SPEC = {
+    "model_revision": PIPELINE_MODEL_REVISION,
+    "tokenizer_revision": PIPELINE_TOKENIZER_REVISION,
+    "schedule": PIPELINE_SCHEDULE,
+    "num_stages": PIPELINE_NUM_STAGES,
+    "num_microbatches": PIPELINE_NUM_MICROBATCHES,
+    "comm_time": PIPELINE_COMM_TIME,
+    "forward_times": list(PIPELINE_FORWARD_TIMES),
+    "backward_times": list(PIPELINE_BACKWARD_TIMES),
+    "activation_bytes": list(PIPELINE_ACTIVATION_BYTES),
+}
+
+_pipeline_parallel = pipeline_parallel_contract(
+    PIPELINE_MODEL_REVISION, PIPELINE_TOKENIZER_REVISION,
+    PIPELINE_SCHEDULE, PIPELINE_NUM_STAGES,
+    PIPELINE_NUM_MICROBATCHES, PIPELINE_COMM_TIME,
+    PIPELINE_FORWARD_TIMES, PIPELINE_BACKWARD_TIMES,
+    PIPELINE_ACTIVATION_BYTES,
+    name="build_pipeline_schedule")
+
+
+def _pipeline_ensures(spec, result):
+    # The contract judges the trace it is handed, so a
+    # builder that rewrites the stage times and then
+    # audits the rewrite would pass. Conservation of the
+    # stated revisions and geometry is the other half, as
+    # in the examples above.
+    if not isinstance(result, dict):
+        return False
+    for field in ("model_revision", "tokenizer_revision",
+                  "schedule", "num_stages",
+                  "num_microbatches", "comm_time",
+                  "forward_times", "backward_times",
+                  "activation_bytes"):
+        if result.get(field) != spec.get(field):
+            return False
+    # The schedule statement is the one the spec states,
+    # so the same builder runs a GPipe flush or a
+    # different stage count under its own stated geometry.
+    statement = pipeline_parallel_contract(
+        spec["model_revision"], spec["tokenizer_revision"],
+        spec["schedule"], spec["num_stages"],
+        spec["num_microbatches"], spec["comm_time"],
+        spec["forward_times"], spec["backward_times"],
+        spec["activation_bytes"])
+    return statement.ensures(spec, result)
+
+
+@contract(requires=_pipeline_parallel.requires,
+          ensures=_pipeline_ensures,
+          name="build_pipeline_schedule")
+def build_pipeline_schedule(spec: dict):
+    """Build a GPipe or 1F1B pipeline schedule trace:
+    events in the stated phase order per stage, each at
+    the earliest start its stage and its activation or
+    gradient dependencies allow, with the makespan, idle
+    time, bubble fraction, utilization, peak in flight
+    microbatches, peak activation bytes, warmup and
+    cooldown counts, gradient scale, and optimizer step
+    time stated from the trace. The contract fails naming
+    each violation when a backward starts before its
+    gradient arrives, a bubble or memory peak is stated
+    below the schedule, or the optimizer steps before the
+    last backward finishes."""
+    schedule = spec["schedule"]
+    num_stages = spec["num_stages"]
+    num_microbatches = spec["num_microbatches"]
+    comm_time = spec["comm_time"]
+    forward_times = list(spec["forward_times"])
+    backward_times = list(spec["backward_times"])
+    activation_bytes = list(spec["activation_bytes"])
+    sequences = []
+    warmup = []
+    for stage in range(num_stages):
+        if schedule == "gpipe":
+            count = num_microbatches
+            sequence = (
+                [("forward", microbatch)
+                 for microbatch in range(num_microbatches)]
+                + [("backward", microbatch)
+                   for microbatch
+                   in range(num_microbatches)])
+        else:
+            count = min(num_microbatches,
+                        num_stages - stage)
+            sequence = [("forward", microbatch)
+                        for microbatch in range(count)]
+            for index in range(num_microbatches - count):
+                sequence.append(("backward", index))
+                sequence.append(("forward", count + index))
+            sequence.extend(
+                ("backward", microbatch)
+                for microbatch
+                in range(num_microbatches - count,
+                         num_microbatches))
+        warmup.append(count)
+        sequences.append(sequence)
+    dependencies = {}
+    for stage, sequence in enumerate(sequences):
+        for position, (phase, microbatch) \
+                in enumerate(sequence):
+            deps = {}
+            if position:
+                prev_phase, prev_microbatch = \
+                    sequence[position - 1]
+                deps[(stage, prev_phase,
+                      prev_microbatch)] = 0.0
+            if phase == "forward" and stage:
+                deps[(stage - 1, "forward",
+                      microbatch)] = float(comm_time)
+            if phase == "backward":
+                deps.setdefault(
+                    (stage, "forward", microbatch), 0.0)
+                if stage < num_stages - 1:
+                    deps[(stage + 1, "backward",
+                          microbatch)] = float(comm_time)
+            dependencies[(stage, phase, microbatch)] = deps
+    dependents = {node: [] for node in dependencies}
+    indegree = {}
+    for node, deps in dependencies.items():
+        indegree[node] = len(deps)
+        for dep in deps:
+            dependents[dep].append(node)
+    ready = sorted(node for node in dependencies
+                   if indegree[node] == 0)
+    times = {}
+    while ready:
+        node = ready.pop(0)
+        stage, phase, _microbatch = node
+        start = 0.0
+        for dep, lag in dependencies[node].items():
+            start = max(start, times[dep][1] + lag)
+        duration = (forward_times[stage]
+                    if phase == "forward"
+                    else backward_times[stage])
+        times[node] = (start, start + float(duration))
+        for dependent in dependents[node]:
+            indegree[dependent] -= 1
+            if indegree[dependent] == 0:
+                ready.append(dependent)
+        ready.sort()
+    events = [
+        {"stage": stage, "microbatch": microbatch,
+         "phase": phase, "start": start, "end": end}
+        for (stage, phase, microbatch), (start, end)
+        in sorted(times.items(),
+                  key=lambda item: (item[1][0], item[0]))]
+    makespan = max(end for _start, end in times.values())
+    busy = [num_microbatches
+            * (float(forward_times[stage])
+               + float(backward_times[stage]))
+            for stage in range(num_stages)]
+    idle = [makespan - busy[stage]
+            for stage in range(num_stages)]
+    peak_inflight = []
+    for stage in range(num_stages):
+        points = []
+        for microbatch in range(num_microbatches):
+            points.append(
+                (times[(stage, "forward", microbatch)][0],
+                 1))
+            points.append(
+                (times[(stage, "backward",
+                        microbatch)][1], -1))
+        points.sort(key=lambda point: (point[0], point[1]))
+        held = 0
+        peak = 0
+        for _when, delta in points:
+            held += delta
+            peak = max(peak, held)
+        peak_inflight.append(peak)
+    return {
+        "model_revision": spec["model_revision"],
+        "tokenizer_revision": spec["tokenizer_revision"],
+        "schedule": schedule,
+        "num_stages": num_stages,
+        "num_microbatches": num_microbatches,
+        "comm_time": comm_time,
+        "forward_times": forward_times,
+        "backward_times": backward_times,
+        "activation_bytes": activation_bytes,
+        "events": events,
+        "makespan": makespan,
+        "stage_idle_times": idle,
+        "bubble_fraction": sum(idle)
+        / (num_stages * makespan),
+        "stage_utilizations": [
+            busy[stage] / makespan
+            for stage in range(num_stages)],
+        "peak_inflight": peak_inflight,
+        "peak_activation_bytes": [
+            peak_inflight[stage]
+            * activation_bytes[stage]
+            for stage in range(num_stages)],
+        "warmup_forwards": list(warmup),
+        "cooldown_backwards": list(warmup),
+        "gradient_scale": 1.0 / num_microbatches,
+        "optimizer_step_time": max(
+            times[(stage, "backward", microbatch)][1]
+            for stage in range(num_stages)
+            for microbatch in range(num_microbatches)),
     }

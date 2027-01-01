@@ -1,6 +1,6 @@
 {
-  "caught": 75,
-  "total": 75,
+  "caught": 78,
+  "total": 78,
   "variants": [
     {
       "variant": "cap rounds up",
@@ -2385,6 +2385,981 @@
             "reason": "stated auxiliary load balancing loss does not recompute as the number of experts times the sum of assigned fraction times mean router probability per expert",
             "aux_loss": 1.0309375,
             "expected_aux_loss": 1.0318749999999999
+          }
+        ],
+        "missing_evidence": []
+      }
+    },
+    {
+      "variant": "pipeline flush labelled 1f1b",
+      "detected": true,
+      "verdict": "FAILED",
+      "cases_run": 64,
+      "counterexample": {
+        "kind": "makespan_mismatch",
+        "reason": "stated makespan does not recompute from the stated schedule geometry",
+        "field": "makespan",
+        "actual": "62.0",
+        "expected": 56.0,
+        "violation_count": 88,
+        "violations": [
+          {
+            "kind": "makespan_mismatch",
+            "reason": "stated makespan does not recompute from the stated schedule geometry",
+            "field": "makespan",
+            "actual": "62.0",
+            "expected": 56.0
+          },
+          {
+            "kind": "bubble_fraction_mismatch",
+            "reason": "stated bubble_fraction does not recompute from the stated schedule geometry",
+            "field": "bubble_fraction",
+            "actual": "0.45161290322580644",
+            "expected": 0.39285714285714285
+          },
+          {
+            "kind": "optimizer_step_mismatch",
+            "reason": "stated optimizer_step_time does not recompute from the stated schedule geometry",
+            "field": "optimizer_step_time",
+            "actual": "62.0",
+            "expected": 56.0
+          },
+          {
+            "kind": "idle_time_mismatch",
+            "reason": "stated stage_idle_times for stage 0 does not recompute from the stated schedule geometry",
+            "field": "stage_idle_times",
+            "stage": 0,
+            "actual": "22.0",
+            "expected": 16.0
+          },
+          {
+            "kind": "idle_time_mismatch",
+            "reason": "stated stage_idle_times for stage 1 does not recompute from the stated schedule geometry",
+            "field": "stage_idle_times",
+            "stage": 1,
+            "actual": "30.0",
+            "expected": 24.0
+          },
+          {
+            "kind": "idle_time_mismatch",
+            "reason": "stated stage_idle_times for stage 2 does not recompute from the stated schedule geometry",
+            "field": "stage_idle_times",
+            "stage": 2,
+            "actual": "22.0",
+            "expected": 16.0
+          },
+          {
+            "kind": "idle_time_mismatch",
+            "reason": "stated stage_idle_times for stage 3 does not recompute from the stated schedule geometry",
+            "field": "stage_idle_times",
+            "stage": 3,
+            "actual": "38.0",
+            "expected": 32.0
+          },
+          {
+            "kind": "utilization_mismatch",
+            "reason": "stated stage_utilizations for stage 0 does not recompute from the stated schedule geometry",
+            "field": "stage_utilizations",
+            "stage": 0,
+            "actual": "0.6451612903225806",
+            "expected": 0.7142857142857143
+          },
+          {
+            "kind": "utilization_mismatch",
+            "reason": "stated stage_utilizations for stage 1 does not recompute from the stated schedule geometry",
+            "field": "stage_utilizations",
+            "stage": 1,
+            "actual": "0.5161290322580645",
+            "expected": 0.5714285714285714
+          },
+          {
+            "kind": "utilization_mismatch",
+            "reason": "stated stage_utilizations for stage 2 does not recompute from the stated schedule geometry",
+            "field": "stage_utilizations",
+            "stage": 2,
+            "actual": "0.6451612903225806",
+            "expected": 0.7142857142857143
+          },
+          {
+            "kind": "utilization_mismatch",
+            "reason": "stated stage_utilizations for stage 3 does not recompute from the stated schedule geometry",
+            "field": "stage_utilizations",
+            "stage": 3,
+            "actual": "0.3870967741935484",
+            "expected": 0.42857142857142855
+          },
+          {
+            "kind": "peak_inflight_mismatch",
+            "reason": "stated peak_inflight for stage 0 does not recompute from the stated schedule geometry",
+            "field": "peak_inflight",
+            "stage": 0,
+            "actual": "8",
+            "expected": 4
+          },
+          {
+            "kind": "peak_inflight_mismatch",
+            "reason": "stated peak_inflight for stage 1 does not recompute from the stated schedule geometry",
+            "field": "peak_inflight",
+            "stage": 1,
+            "actual": "8",
+            "expected": 3
+          },
+          {
+            "kind": "peak_inflight_mismatch",
+            "reason": "stated peak_inflight for stage 2 does not recompute from the stated schedule geometry",
+            "field": "peak_inflight",
+            "stage": 2,
+            "actual": "8",
+            "expected": 2
+          },
+          {
+            "kind": "peak_inflight_mismatch",
+            "reason": "stated peak_inflight for stage 3 does not recompute from the stated schedule geometry",
+            "field": "peak_inflight",
+            "stage": 3,
+            "actual": "8",
+            "expected": 1
+          },
+          {
+            "kind": "peak_activation_bytes_mismatch",
+            "reason": "stated peak_activation_bytes for stage 0 does not recompute from the stated schedule geometry",
+            "field": "peak_activation_bytes",
+            "stage": 0,
+            "actual": "8388608",
+            "expected": 4194304
+          },
+          {
+            "kind": "peak_activation_bytes_mismatch",
+            "reason": "stated peak_activation_bytes for stage 1 does not recompute from the stated schedule geometry",
+            "field": "peak_activation_bytes",
+            "stage": 1,
+            "actual": "16777216",
+            "expected": 6291456
+          },
+          {
+            "kind": "peak_activation_bytes_mismatch",
+            "reason": "stated peak_activation_bytes for stage 2 does not recompute from the stated schedule geometry",
+            "field": "peak_activation_bytes",
+            "stage": 2,
+            "actual": "16777216",
+            "expected": 4194304
+          },
+          {
+            "kind": "peak_activation_bytes_mismatch",
+            "reason": "stated peak_activation_bytes for stage 3 does not recompute from the stated schedule geometry",
+            "field": "peak_activation_bytes",
+            "stage": 3,
+            "actual": "8388608",
+            "expected": 1048576
+          },
+          {
+            "kind": "warmup_mismatch",
+            "reason": "stated warmup_forwards for stage 0 does not recompute from the stated schedule geometry",
+            "field": "warmup_forwards",
+            "stage": 0,
+            "actual": "8",
+            "expected": 4
+          },
+          {
+            "kind": "warmup_mismatch",
+            "reason": "stated warmup_forwards for stage 1 does not recompute from the stated schedule geometry",
+            "field": "warmup_forwards",
+            "stage": 1,
+            "actual": "8",
+            "expected": 3
+          },
+          {
+            "kind": "warmup_mismatch",
+            "reason": "stated warmup_forwards for stage 2 does not recompute from the stated schedule geometry",
+            "field": "warmup_forwards",
+            "stage": 2,
+            "actual": "8",
+            "expected": 2
+          },
+          {
+            "kind": "warmup_mismatch",
+            "reason": "stated warmup_forwards for stage 3 does not recompute from the stated schedule geometry",
+            "field": "warmup_forwards",
+            "stage": 3,
+            "actual": "8",
+            "expected": 1
+          },
+          {
+            "kind": "cooldown_mismatch",
+            "reason": "stated cooldown_backwards for stage 0 does not recompute from the stated schedule geometry",
+            "field": "cooldown_backwards",
+            "stage": 0,
+            "actual": "8",
+            "expected": 4
+          },
+          {
+            "kind": "cooldown_mismatch",
+            "reason": "stated cooldown_backwards for stage 1 does not recompute from the stated schedule geometry",
+            "field": "cooldown_backwards",
+            "stage": 1,
+            "actual": "8",
+            "expected": 3
+          },
+          {
+            "kind": "cooldown_mismatch",
+            "reason": "stated cooldown_backwards for stage 2 does not recompute from the stated schedule geometry",
+            "field": "cooldown_backwards",
+            "stage": 2,
+            "actual": "8",
+            "expected": 2
+          },
+          {
+            "kind": "cooldown_mismatch",
+            "reason": "stated cooldown_backwards for stage 3 does not recompute from the stated schedule geometry",
+            "field": "cooldown_backwards",
+            "stage": 3,
+            "actual": "8",
+            "expected": 1
+          },
+          {
+            "kind": "event_time_mismatch",
+            "reason": "an event does not start at the earliest time its stage order and dependencies allow under the stated schedule",
+            "stage": 0,
+            "microbatch": 0,
+            "phase": "backward",
+            "actual_start": 39.0,
+            "actual_end": 41.0,
+            "expected_start": 18.0,
+            "expected_end": 20.0
+          },
+          {
+            "kind": "event_time_mismatch",
+            "reason": "an event does not start at the earliest time its stage order and dependencies allow under the stated schedule",
+            "stage": 0,
+            "microbatch": 1,
+            "phase": "backward",
+            "actual_start": 42.0,
+            "actual_end": 44.0,
+            "expected_start": 23.0,
+            "expected_end": 25.0
+          },
+          {
+            "kind": "event_time_mismatch",
+            "reason": "an event does not start at the earliest time its stage order and dependencies allow under the stated schedule",
+            "stage": 0,
+            "microbatch": 2,
+            "phase": "backward",
+            "actual_start": 45.0,
+            "actual_end": 47.0,
+            "expected_start": 28.0,
+            "expected_end": 30.0
+          },
+          {
+            "kind": "event_time_mismatch",
+            "reason": "an event does not start at the earliest time its stage order and dependencies allow under the stated schedule",
+            "stage": 0,
+            "microbatch": 3,
+            "phase": "backward",
+            "actual_start": 48.0,
+            "actual_end": 50.0,
+            "expected_start": 34.0,
+            "expected_end": 36.0
+          },
+          {
+            "kind": "event_time_mismatch",
+            "reason": "an event does not start at the earliest time its stage order and dependencies allow under the stated schedule",
+            "stage": 0,
+            "microbatch": 4,
+            "phase": "backward",
+            "actual_start": 51.0,
+            "actual_end": 53.0,
+            "expected_start": 39.0,
+            "expected_end": 41.0
+          },
+          {
+            "kind": "event_time_mismatch",
+            "reason": "an event does not start at the earliest time its stage order and dependencies allow under the stated schedule",
+            "stage": 0,
+            "microbatch": 5,
+            "phase": "backward",
+            "actual_start": 54.0,
+            "actual_end": 56.0,
+            "expected_start": 44.0,
+            "expected_end": 46.0
+          },
+          {
+            "kind": "event_time_mismatch",
+            "reason": "an event does not start at the earliest time its stage order and dependencies allow under the stated schedule",
+            "stage": 0,
+            "microbatch": 6,
+            "phase": "backward",
+            "actual_start": 57.0,
+            "actual_end": 59.0,
+            "expected_start": 50.0,
+            "expected_end": 52.0
+          },
+          {
+            "kind": "event_time_mismatch",
+            "reason": "an event does not start at the earliest time its stage order and dependencies allow under the stated schedule",
+            "stage": 0,
+            "microbatch": 7,
+            "phase": "backward",
+            "actual_start": 60.0,
+            "actual_end": 62.0,
+            "expected_start": 54.0,
+            "expected_end": 56.0
+          },
+          {
+            "kind": "event_time_mismatch",
+            "reason": "an event does not start at the earliest time its stage order and dependencies allow under the stated schedule",
+            "stage": 0,
+            "microbatch": 4,
+            "phase": "forward",
+            "actual_start": 12.0,
+            "actual_end": 15.0,
+            "expected_start": 20.0,
+            "expected_end": 23.0
+          },
+          {
+            "kind": "event_time_mismatch",
+            "reason": "an event does not start at the earliest time its stage order and dependencies allow under the stated schedule",
+            "stage": 0,
+            "microbatch": 5,
+            "phase": "forward",
+            "actual_start": 15.0,
+            "actual_end": 18.0,
+            "expected_start": 25.0,
+            "expected_end": 28.0
+          },
+          {
+            "kind": "event_time_mismatch",
+            "reason": "an event does not start at the earliest time its stage order and dependencies allow under the stated schedule",
+            "stage": 0,
+            "microbatch": 6,
+            "phase": "forward",
+            "actual_start": 18.0,
+            "actual_end": 21.0,
+            "expected_start": 30.0,
+            "expected_end": 33.0
+          },
+          {
+            "kind": "event_time_mismatch",
+            "reason": "an event does not start at the earliest time its stage order and dependencies allow under the stated schedule",
+            "stage": 0,
+            "microbatch": 7,
+            "phase": "forward",
+            "actual_start": 21.0,
+            "actual_end": 24.0,
+            "expected_start": 36.0,
+            "expected_end": 39.0
+          },
+          {
+            "kind": "event_time_mismatch",
+            "reason": "an event does not start at the earliest time its stage order and dependencies allow under the stated schedule",
+            "stage": 1,
+            "microbatch": 0,
+            "phase": "backward",
+            "actual_start": 36.5,
+            "actual_end": 38.5,
+            "expected_start": 15.5,
+            "expected_end": 17.5
+          },
+          {
+            "kind": "event_time_mismatch",
+            "reason": "an event does not start at the earliest time its stage order and dependencies allow under the stated schedule",
+            "stage": 1,
+            "microbatch": 1,
+            "phase": "backward",
+            "actual_start": 39.5,
+            "actual_end": 41.5,
+            "expected_start": 20.5,
+            "expected_end": 22.5
+          },
+          {
+            "kind": "event_time_mismatch",
+            "reason": "an event does not start at the earliest time its stage order and dependencies allow under the stated schedule",
+            "stage": 1,
+            "microbatch": 2,
+            "phase": "backward",
+            "actual_start": 42.5,
+            "actual_end": 44.5,
+            "expected_start": 25.5,
+            "expected_end": 27.5
+          },
+          {
+            "kind": "event_time_mismatch",
+            "reason": "an event does not start at the earliest time its stage order and dependencies allow under the stated schedule",
+            "stage": 1,
+            "microbatch": 3,
+            "phase": "backward",
+            "actual_start": 45.5,
+            "actual_end": 47.5,
+            "expected_start": 31.5,
+            "expected_end": 33.5
+          },
+          {
+            "kind": "event_time_mismatch",
+            "reason": "an event does not start at the earliest time its stage order and dependencies allow under the stated schedule",
+            "stage": 1,
+            "microbatch": 4,
+            "phase": "backward",
+            "actual_start": 48.5,
+            "actual_end": 50.5,
+            "expected_start": 36.5,
+            "expected_end": 38.5
+          },
+          {
+            "kind": "event_time_mismatch",
+            "reason": "an event does not start at the earliest time its stage order and dependencies allow under the stated schedule",
+            "stage": 1,
+            "microbatch": 5,
+            "phase": "backward",
+            "actual_start": 51.5,
+            "actual_end": 53.5,
+            "expected_start": 41.5,
+            "expected_end": 43.5
+          },
+          {
+            "kind": "event_time_mismatch",
+            "reason": "an event does not start at the earliest time its stage order and dependencies allow under the stated schedule",
+            "stage": 1,
+            "microbatch": 6,
+            "phase": "backward",
+            "actual_start": 54.5,
+            "actual_end": 56.5,
+            "expected_start": 47.5,
+            "expected_end": 49.5
+          },
+          {
+            "kind": "event_time_mismatch",
+            "reason": "an event does not start at the earliest time its stage order and dependencies allow under the stated schedule",
+            "stage": 1,
+            "microbatch": 7,
+            "phase": "backward",
+            "actual_start": 57.5,
+            "actual_end": 59.5,
+            "expected_start": 51.5,
+            "expected_end": 53.5
+          },
+          {
+            "kind": "event_time_mismatch",
+            "reason": "an event does not start at the earliest time its stage order and dependencies allow under the stated schedule",
+            "stage": 1,
+            "microbatch": 3,
+            "phase": "forward",
+            "actual_start": 12.5,
+            "actual_end": 14.5,
+            "expected_start": 17.5,
+            "expected_end": 19.5
+          },
+          {
+            "kind": "event_time_mismatch",
+            "reason": "an event does not start at the earliest time its stage order and dependencies allow under the stated schedule",
+            "stage": 1,
+            "microbatch": 4,
+            "phase": "forward",
+            "actual_start": 15.5,
+            "actual_end": 17.5,
+            "expected_start": 23.5,
+            "expected_end": 25.5
+          },
+          {
+            "kind": "event_time_mismatch",
+            "reason": "an event does not start at the earliest time its stage order and dependencies allow under the stated schedule",
+            "stage": 1,
+            "microbatch": 5,
+            "phase": "forward",
+            "actual_start": 18.5,
+            "actual_end": 20.5,
+            "expected_start": 28.5,
+            "expected_end": 30.5
+          },
+          {
+            "kind": "event_time_mismatch",
+            "reason": "an event does not start at the earliest time its stage order and dependencies allow under the stated schedule",
+            "stage": 1,
+            "microbatch": 6,
+            "phase": "forward",
+            "actual_start": 21.5,
+            "actual_end": 23.5,
+            "expected_start": 33.5,
+            "expected_end": 35.5
+          },
+          {
+            "kind": "event_time_mismatch",
+            "reason": "an event does not start at the earliest time its stage order and dependencies allow under the stated schedule",
+            "stage": 1,
+            "microbatch": 7,
+            "phase": "forward",
+            "actual_start": 24.5,
+            "actual_end": 26.5,
+            "expected_start": 39.5,
+            "expected_end": 41.5
+          },
+          {
+            "kind": "event_time_mismatch",
+            "reason": "an event does not start at the earliest time its stage order and dependencies allow under the stated schedule",
+            "stage": 2,
+            "microbatch": 0,
+            "phase": "backward",
+            "actual_start": 33.0,
+            "actual_end": 36.0,
+            "expected_start": 12.0,
+            "expected_end": 15.0
+          },
+          {
+            "kind": "event_time_mismatch",
+            "reason": "an event does not start at the earliest time its stage order and dependencies allow under the stated schedule",
+            "stage": 2,
+            "microbatch": 1,
+            "phase": "backward",
+            "actual_start": 36.0,
+            "actual_end": 39.0,
+            "expected_start": 17.0,
+            "expected_end": 20.0
+          },
+          {
+            "kind": "event_time_mismatch",
+            "reason": "an event does not start at the earliest time its stage order and dependencies allow under the stated schedule",
+            "stage": 2,
+            "microbatch": 2,
+            "phase": "backward",
+            "actual_start": 39.0,
+            "actual_end": 42.0,
+            "expected_start": 22.0,
+            "expected_end": 25.0
+          },
+          {
+            "kind": "event_time_mismatch",
+            "reason": "an event does not start at the earliest time its stage order and dependencies allow under the stated schedule",
+            "stage": 2,
+            "microbatch": 3,
+            "phase": "backward",
+            "actual_start": 42.0,
+            "actual_end": 45.0,
+            "expected_start": 28.0,
+            "expected_end": 31.0
+          },
+          {
+            "kind": "event_time_mismatch",
+            "reason": "an event does not start at the earliest time its stage order and dependencies allow under the stated schedule",
+            "stage": 2,
+            "microbatch": 4,
+            "phase": "backward",
+            "actual_start": 45.0,
+            "actual_end": 48.0,
+            "expected_start": 33.0,
+            "expected_end": 36.0
+          },
+          {
+            "kind": "event_time_mismatch",
+            "reason": "an event does not start at the earliest time its stage order and dependencies allow under the stated schedule",
+            "stage": 2,
+            "microbatch": 5,
+            "phase": "backward",
+            "actual_start": 48.0,
+            "actual_end": 51.0,
+            "expected_start": 38.0,
+            "expected_end": 41.0
+          },
+          {
+            "kind": "event_time_mismatch",
+            "reason": "an event does not start at the earliest time its stage order and dependencies allow under the stated schedule",
+            "stage": 2,
+            "microbatch": 6,
+            "phase": "backward",
+            "actual_start": 51.0,
+            "actual_end": 54.0,
+            "expected_start": 44.0,
+            "expected_end": 47.0
+          },
+          {
+            "kind": "event_time_mismatch",
+            "reason": "an event does not start at the earliest time its stage order and dependencies allow under the stated schedule",
+            "stage": 2,
+            "microbatch": 7,
+            "phase": "backward",
+            "actual_start": 54.0,
+            "actual_end": 57.0,
+            "expected_start": 48.0,
+            "expected_end": 51.0
+          },
+          {
+            "kind": "event_time_mismatch",
+            "reason": "an event does not start at the earliest time its stage order and dependencies allow under the stated schedule",
+            "stage": 2,
+            "microbatch": 2,
+            "phase": "forward",
+            "actual_start": 12.0,
+            "actual_end": 14.0,
+            "expected_start": 15.0,
+            "expected_end": 17.0
+          },
+          {
+            "kind": "event_time_mismatch",
+            "reason": "an event does not start at the earliest time its stage order and dependencies allow under the stated schedule",
+            "stage": 2,
+            "microbatch": 3,
+            "phase": "forward",
+            "actual_start": 15.0,
+            "actual_end": 17.0,
+            "expected_start": 20.0,
+            "expected_end": 22.0
+          },
+          {
+            "kind": "event_time_mismatch",
+            "reason": "an event does not start at the earliest time its stage order and dependencies allow under the stated schedule",
+            "stage": 2,
+            "microbatch": 4,
+            "phase": "forward",
+            "actual_start": 18.0,
+            "actual_end": 20.0,
+            "expected_start": 26.0,
+            "expected_end": 28.0
+          },
+          {
+            "kind": "event_time_mismatch",
+            "reason": "an event does not start at the earliest time its stage order and dependencies allow under the stated schedule",
+            "stage": 2,
+            "microbatch": 5,
+            "phase": "forward",
+            "actual_start": 21.0,
+            "actual_end": 23.0,
+            "expected_start": 31.0,
+            "expected_end": 33.0
+          },
+          {
+            "kind": "event_time_mismatch",
+            "reason": "an event does not start at the earliest time its stage order and dependencies allow under the stated schedule",
+            "stage": 2,
+            "microbatch": 6,
+            "phase": "forward",
+            "actual_start": 24.0,
+            "actual_end": 26.0,
+            "expected_start": 36.0,
+            "expected_end": 38.0
+          },
+          {
+            "kind": "event_time_mismatch",
+            "reason": "an event does not start at the earliest time its stage order and dependencies allow under the stated schedule",
+            "stage": 2,
+            "microbatch": 7,
+            "phase": "forward",
+            "actual_start": 27.0,
+            "actual_end": 29.0,
+            "expected_start": 42.0,
+            "expected_end": 44.0
+          },
+          {
+            "kind": "event_time_mismatch",
+            "reason": "an event does not start at the earliest time its stage order and dependencies allow under the stated schedule",
+            "stage": 3,
+            "microbatch": 0,
+            "phase": "backward",
+            "actual_start": 30.5,
+            "actual_end": 32.5,
+            "expected_start": 9.5,
+            "expected_end": 11.5
+          },
+          {
+            "kind": "event_time_mismatch",
+            "reason": "an event does not start at the earliest time its stage order and dependencies allow under the stated schedule",
+            "stage": 3,
+            "microbatch": 1,
+            "phase": "backward",
+            "actual_start": 32.5,
+            "actual_end": 34.5,
+            "expected_start": 12.5,
+            "expected_end": 14.5
+          },
+          {
+            "kind": "event_time_mismatch",
+            "reason": "an event does not start at the earliest time its stage order and dependencies allow under the stated schedule",
+            "stage": 3,
+            "microbatch": 2,
+            "phase": "backward",
+            "actual_start": 34.5,
+            "actual_end": 36.5,
+            "expected_start": 18.5,
+            "expected_end": 20.5
+          },
+          {
+            "kind": "event_time_mismatch",
+            "reason": "an event does not start at the earliest time its stage order and dependencies allow under the stated schedule",
+            "stage": 3,
+            "microbatch": 3,
+            "phase": "backward",
+            "actual_start": 36.5,
+            "actual_end": 38.5,
+            "expected_start": 23.5,
+            "expected_end": 25.5
+          },
+          {
+            "kind": "event_time_mismatch",
+            "reason": "an event does not start at the earliest time its stage order and dependencies allow under the stated schedule",
+            "stage": 3,
+            "microbatch": 4,
+            "phase": "backward",
+            "actual_start": 38.5,
+            "actual_end": 40.5,
+            "expected_start": 29.5,
+            "expected_end": 31.5
+          },
+          {
+            "kind": "event_time_mismatch",
+            "reason": "an event does not start at the earliest time its stage order and dependencies allow under the stated schedule",
+            "stage": 3,
+            "microbatch": 5,
+            "phase": "backward",
+            "actual_start": 40.5,
+            "actual_end": 42.5,
+            "expected_start": 34.5,
+            "expected_end": 36.5
+          },
+          {
+            "kind": "event_time_mismatch",
+            "reason": "an event does not start at the earliest time its stage order and dependencies allow under the stated schedule",
+            "stage": 3,
+            "microbatch": 6,
+            "phase": "backward",
+            "actual_start": 42.5,
+            "actual_end": 44.5,
+            "expected_start": 39.5,
+            "expected_end": 41.5
+          },
+          {
+            "kind": "event_time_mismatch",
+            "reason": "an event does not start at the earliest time its stage order and dependencies allow under the stated schedule",
+            "stage": 3,
+            "microbatch": 7,
+            "phase": "backward",
+            "actual_start": 44.5,
+            "actual_end": 46.5,
+            "expected_start": 45.5,
+            "expected_end": 47.5
+          },
+          {
+            "kind": "event_time_mismatch",
+            "reason": "an event does not start at the earliest time its stage order and dependencies allow under the stated schedule",
+            "stage": 3,
+            "microbatch": 2,
+            "phase": "forward",
+            "actual_start": 14.5,
+            "actual_end": 15.5,
+            "expected_start": 17.5,
+            "expected_end": 18.5
+          },
+          {
+            "kind": "event_time_mismatch",
+            "reason": "an event does not start at the earliest time its stage order and dependencies allow under the stated schedule",
+            "stage": 3,
+            "microbatch": 3,
+            "phase": "forward",
+            "actual_start": 17.5,
+            "actual_end": 18.5,
+            "expected_start": 22.5,
+            "expected_end": 23.5
+          },
+          {
+            "kind": "event_time_mismatch",
+            "reason": "an event does not start at the earliest time its stage order and dependencies allow under the stated schedule",
+            "stage": 3,
+            "microbatch": 4,
+            "phase": "forward",
+            "actual_start": 20.5,
+            "actual_end": 21.5,
+            "expected_start": 28.5,
+            "expected_end": 29.5
+          },
+          {
+            "kind": "event_time_mismatch",
+            "reason": "an event does not start at the earliest time its stage order and dependencies allow under the stated schedule",
+            "stage": 3,
+            "microbatch": 5,
+            "phase": "forward",
+            "actual_start": 23.5,
+            "actual_end": 24.5,
+            "expected_start": 33.5,
+            "expected_end": 34.5
+          },
+          {
+            "kind": "event_time_mismatch",
+            "reason": "an event does not start at the earliest time its stage order and dependencies allow under the stated schedule",
+            "stage": 3,
+            "microbatch": 6,
+            "phase": "forward",
+            "actual_start": 26.5,
+            "actual_end": 27.5,
+            "expected_start": 38.5,
+            "expected_end": 39.5
+          },
+          {
+            "kind": "event_time_mismatch",
+            "reason": "an event does not start at the earliest time its stage order and dependencies allow under the stated schedule",
+            "stage": 3,
+            "microbatch": 7,
+            "phase": "forward",
+            "actual_start": 29.5,
+            "actual_end": 30.5,
+            "expected_start": 44.5,
+            "expected_end": 45.5
+          },
+          {
+            "kind": "phase_sequence_mismatch",
+            "reason": "the phase order on a stage is not the stated schedule order, so the trace runs a different policy than the one it names",
+            "stage": 0,
+            "actual": "[('forward', 0), ('forward', 1), ('forward', 2), ('forward', 3), ('forward', 4), ('forward', 5), ('forward', 6), ('forward', 7), ('backward', 0), ('backward', 1), ('backward', 2), ('backward', 3), ('backward', 4), ('backward', 5), ('backward', 6), ('backward', 7)]",
+            "expected": "[('forward', 0), ('forward', 1), ('forward', 2), ('forward', 3), ('backward', 0), ('forward', 4), ('backward', 1), ('forward', 5), ('backward', 2), ('forward', 6), ('backward', 3), ('forward', 7), ('backward', 4), ('backward', 5), ('backward', 6), ('backward', 7)]"
+          },
+          {
+            "kind": "inflight_bound_exceeded",
+            "reason": "the stated times hold more microbatch activations on a stage than the stated schedule policy allows, so activation memory exceeds the stated bound",
+            "stage": 0,
+            "peak_inflight": 8,
+            "bound": 4
+          },
+          {
+            "kind": "phase_sequence_mismatch",
+            "reason": "the phase order on a stage is not the stated schedule order, so the trace runs a different policy than the one it names",
+            "stage": 1,
+            "actual": "[('forward', 0), ('forward', 1), ('forward', 2), ('forward', 3), ('forward', 4), ('forward', 5), ('forward', 6), ('forward', 7), ('backward', 0), ('backward', 1), ('backward', 2), ('backward', 3), ('backward', 4), ('backward', 5), ('backward', 6), ('backward', 7)]",
+            "expected": "[('forward', 0), ('forward', 1), ('forward', 2), ('backward', 0), ('forward', 3), ('backward', 1), ('forward', 4), ('backward', 2), ('forward', 5), ('backward', 3), ('forward', 6), ('backward', 4), ('forward', 7), ('backward', 5), ('backward', 6), ('backward', 7)]"
+          },
+          {
+            "kind": "inflight_bound_exceeded",
+            "reason": "the stated times hold more microbatch activations on a stage than the stated schedule policy allows, so activation memory exceeds the stated bound",
+            "stage": 1,
+            "peak_inflight": 8,
+            "bound": 3
+          },
+          {
+            "kind": "phase_sequence_mismatch",
+            "reason": "the phase order on a stage is not the stated schedule order, so the trace runs a different policy than the one it names",
+            "stage": 2,
+            "actual": "[('forward', 0), ('forward', 1), ('forward', 2), ('forward', 3), ('forward', 4), ('forward', 5), ('forward', 6), ('forward', 7), ('backward', 0), ('backward', 1), ('backward', 2), ('backward', 3), ('backward', 4), ('backward', 5), ('backward', 6), ('backward', 7)]",
+            "expected": "[('forward', 0), ('forward', 1), ('backward', 0), ('forward', 2), ('backward', 1), ('forward', 3), ('backward', 2), ('forward', 4), ('backward', 3), ('forward', 5), ('backward', 4), ('forward', 6), ('backward', 5), ('forward', 7), ('backward', 6), ('backward', 7)]"
+          },
+          {
+            "kind": "inflight_bound_exceeded",
+            "reason": "the stated times hold more microbatch activations on a stage than the stated schedule policy allows, so activation memory exceeds the stated bound",
+            "stage": 2,
+            "peak_inflight": 8,
+            "bound": 2
+          },
+          {
+            "kind": "phase_sequence_mismatch",
+            "reason": "the phase order on a stage is not the stated schedule order, so the trace runs a different policy than the one it names",
+            "stage": 3,
+            "actual": "[('forward', 0), ('forward', 1), ('forward', 2), ('forward', 3), ('forward', 4), ('forward', 5), ('forward', 6), ('forward', 7), ('backward', 0), ('backward', 1), ('backward', 2), ('backward', 3), ('backward', 4), ('backward', 5), ('backward', 6), ('backward', 7)]",
+            "expected": "[('forward', 0), ('backward', 0), ('forward', 1), ('backward', 1), ('forward', 2), ('backward', 2), ('forward', 3), ('backward', 3), ('forward', 4), ('backward', 4), ('forward', 5), ('backward', 5), ('forward', 6), ('backward', 6), ('forward', 7), ('backward', 7)]"
+          },
+          {
+            "kind": "inflight_bound_exceeded",
+            "reason": "the stated times hold more microbatch activations on a stage than the stated schedule policy allows, so activation memory exceeds the stated bound",
+            "stage": 3,
+            "peak_inflight": 8,
+            "bound": 1
+          }
+        ],
+        "missing_evidence": []
+      }
+    },
+    {
+      "variant": "pipeline bubble hidden",
+      "detected": true,
+      "verdict": "FAILED",
+      "cases_run": 64,
+      "counterexample": {
+        "kind": "bubble_fraction_mismatch",
+        "reason": "stated bubble_fraction does not recompute from the stated schedule geometry",
+        "field": "bubble_fraction",
+        "actual": "0.0",
+        "expected": 0.39285714285714285,
+        "violation_count": 1,
+        "violations": [
+          {
+            "kind": "bubble_fraction_mismatch",
+            "reason": "stated bubble_fraction does not recompute from the stated schedule geometry",
+            "field": "bubble_fraction",
+            "actual": "0.0",
+            "expected": 0.39285714285714285
+          }
+        ],
+        "missing_evidence": []
+      }
+    },
+    {
+      "variant": "pipeline peak memory halved",
+      "detected": true,
+      "verdict": "FAILED",
+      "cases_run": 64,
+      "counterexample": {
+        "kind": "peak_inflight_mismatch",
+        "reason": "stated peak_inflight for stage 0 does not recompute from the stated schedule geometry",
+        "field": "peak_inflight",
+        "stage": 0,
+        "actual": "2",
+        "expected": 4,
+        "violation_count": 8,
+        "violations": [
+          {
+            "kind": "peak_inflight_mismatch",
+            "reason": "stated peak_inflight for stage 0 does not recompute from the stated schedule geometry",
+            "field": "peak_inflight",
+            "stage": 0,
+            "actual": "2",
+            "expected": 4
+          },
+          {
+            "kind": "peak_inflight_mismatch",
+            "reason": "stated peak_inflight for stage 1 does not recompute from the stated schedule geometry",
+            "field": "peak_inflight",
+            "stage": 1,
+            "actual": "1",
+            "expected": 3
+          },
+          {
+            "kind": "peak_inflight_mismatch",
+            "reason": "stated peak_inflight for stage 2 does not recompute from the stated schedule geometry",
+            "field": "peak_inflight",
+            "stage": 2,
+            "actual": "1",
+            "expected": 2
+          },
+          {
+            "kind": "peak_inflight_mismatch",
+            "reason": "stated peak_inflight for stage 3 does not recompute from the stated schedule geometry",
+            "field": "peak_inflight",
+            "stage": 3,
+            "actual": "0",
+            "expected": 1
+          },
+          {
+            "kind": "peak_activation_bytes_mismatch",
+            "reason": "stated peak_activation_bytes for stage 0 does not recompute from the stated schedule geometry",
+            "field": "peak_activation_bytes",
+            "stage": 0,
+            "actual": "2097152",
+            "expected": 4194304
+          },
+          {
+            "kind": "peak_activation_bytes_mismatch",
+            "reason": "stated peak_activation_bytes for stage 1 does not recompute from the stated schedule geometry",
+            "field": "peak_activation_bytes",
+            "stage": 1,
+            "actual": "3145728",
+            "expected": 6291456
+          },
+          {
+            "kind": "peak_activation_bytes_mismatch",
+            "reason": "stated peak_activation_bytes for stage 2 does not recompute from the stated schedule geometry",
+            "field": "peak_activation_bytes",
+            "stage": 2,
+            "actual": "2097152",
+            "expected": 4194304
+          },
+          {
+            "kind": "peak_activation_bytes_mismatch",
+            "reason": "stated peak_activation_bytes for stage 3 does not recompute from the stated schedule geometry",
+            "field": "peak_activation_bytes",
+            "stage": 3,
+            "actual": "524288",
+            "expected": 1048576
           }
         ],
         "missing_evidence": []

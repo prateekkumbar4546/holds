@@ -188,6 +188,15 @@ when they slip:
   until each expert buffer fills, and expert loads and
   the auxiliary load balancing loss recompute from the
   assignments. Thin evidence is unknown, not a pass.
+- pipeline parallel schedules: a GPipe or 1F1B trace
+  follows the stated phase order on every stage, every
+  event starts at the earliest time its stage and its
+  activation or gradient dependencies allow, and the
+  makespan, idle time, bubble fraction, peak in flight
+  microbatches, and peak activation bytes recompute from
+  the stated stage times, so a bubble or a memory peak
+  stated below the schedule it names fails. Thin evidence
+  is unknown, not a pass.
 - deduplication and idempotency: a dedupe keeps exactly the
   stated occurrence of each key, in order, with its payload
   untouched, and no distinct row dropped or invented. A pipeline
@@ -14886,5 +14895,985 @@ def check_moe_routing(record, model_revision,
         f"drop_rate={stats['drop_rate']} "
         f"expert_loads={stats['expert_loads']} "
         f"aux_loss={stats['aux_loss']} "
+        f"violations={stats['violations']}")
+    return report
+
+
+# Pipeline parallel schedule contracts.
+#
+# Pipeline parallelism splits a model across stages and
+# streams microbatches through them, so one stage runs the
+# forward pass for one microbatch while another stage runs
+# a different microbatch. The saving is real and so are the
+# ways it breaks quietly. A backward pass that starts
+# before the gradient it needs has crossed back from the
+# next stage trains on a gradient that does not exist yet.
+# Two microbatches on one stage at the same time state a
+# device doing two things at once. A bubble fraction
+# stated below the idle time the schedule actually leaves
+# makes a badly balanced pipeline look efficient, and the
+# next capacity decision is made from that number. A peak
+# in flight count stated below the microbatches whose
+# activations are really being held understates activation
+# memory by exactly the amount that later runs out of
+# memory. An optimizer step taken before the last backward
+# pass finishes updates weights from a partial gradient,
+# and a gradient scale other than one over the number of
+# microbatches silently rescales the effective learning
+# rate.
+#
+# The record is one schedule trace stating the model and
+# tokenizer revisions, the schedule name, the number of
+# stages and microbatches, the communication time between
+# neighbouring stages, the forward and backward time and
+# the activation bytes per microbatch for each stage, the
+# events (stage, microbatch, phase, start, end), and the
+# summaries: makespan, idle time and utilization per
+# stage, bubble fraction, peak in flight microbatches and
+# peak activation bytes per stage, warmup forwards and
+# cooldown backwards per stage, the gradient scale, and
+# the optimizer step time. Two schedule policies are
+# stated exactly so they can be recomputed. In GPipe each
+# stage runs every forward pass, then every backward pass.
+# In 1F1B each stage first runs its warmup forwards, the
+# number of stages from it to the end of the pipeline
+# capped at the microbatch count, then alternates one
+# backward and one forward until the forwards run out,
+# then runs the remaining backwards as cooldown, so the
+# activations held per stage never exceed the warmup
+# count. Microbatches run in order in both phases. A
+# forward pass on a stage after the first needs the
+# previous stage forward for the same microbatch plus the
+# communication time; a backward pass needs its own
+# forward pass and, except on the last stage, the next
+# stage backward for the same microbatch plus the
+# communication time. Every event starts at the earliest
+# time its stage and its dependencies allow, so the whole
+# trace, the makespan, the idle time, and the bubble
+# recompute from the stated times alone. Interleaved or
+# virtual pipeline schedules, zero bubble schedules, and
+# traces with hardware jitter beyond the stated tolerance
+# are different policies and need a different contract;
+# this one states the two policies above and checks a
+# trace against them.
+#
+# Verdicts name the evidence honestly. A record that
+# breaks a stated rule is a violation, and every violation
+# found is named, not just the first. Missing evidence (no
+# revision, schedule, stage or microbatch count,
+# communication time, stage times or activation bytes,
+# events, or summaries, an event without its stage,
+# microbatch, phase, start, or end) is unknown, not a
+# pass. Malformed records (a duplicated or missing event,
+# an event for a stage or microbatch outside the stated
+# range, a phase that is neither forward nor backward, a
+# bool or negative time, an event ending at or before it
+# starts) fail, because a record that cannot be read is
+# not thin evidence, it is wrong. Whether the stated stage
+# times are the times the hardware really took, whether
+# the activations held are the tensors the forward pass
+# really produced, and whether the optimizer really waited
+# for the stated step time are outside what these numbers
+# can settle; the report note says so.
+
+
+def _pipeline_number_ok(value):
+    return isinstance(value, (int, float)) \
+        and not isinstance(value, bool) \
+        and math.isfinite(value)
+
+
+def _validate_pipeline_args(model_revision,
+                            tokenizer_revision, schedule,
+                            num_stages, num_microbatches,
+                            comm_time, forward_times,
+                            backward_times,
+                            activation_bytes, tolerance):
+    for label, value in (
+            ("model_revision", model_revision),
+            ("tokenizer_revision", tokenizer_revision)):
+        if not _is_token(value):
+            raise ValueError(
+                f"{label} must be a non-empty string or "
+                f"an int, got {value!r}; the trace is "
+                "pinned to it, so it has to name a "
+                "revision")
+    if schedule not in ("gpipe", "1f1b"):
+        raise ValueError(
+            "schedule must be 'gpipe' or '1f1b', got "
+            f"{schedule!r}; other pipeline schedules are "
+            "different policies and need a different "
+            "contract")
+    if isinstance(num_stages, bool) \
+            or not isinstance(num_stages, int) \
+            or num_stages < 2:
+        raise ValueError(
+            "num_stages must be an int of at least 2, "
+            f"got {num_stages!r}")
+    if isinstance(num_microbatches, bool) \
+            or not isinstance(num_microbatches, int) \
+            or num_microbatches < 1:
+        raise ValueError(
+            "num_microbatches must be an int of at "
+            f"least 1, got {num_microbatches!r}")
+    if not _pipeline_number_ok(comm_time) or comm_time < 0:
+        raise ValueError(
+            "comm_time must be a nonnegative finite "
+            f"number, got {comm_time!r}")
+    for label, values in (("forward_times", forward_times),
+                          ("backward_times",
+                           backward_times)):
+        if not isinstance(values, (list, tuple)) \
+                or len(values) != num_stages \
+                or not all(_pipeline_number_ok(value)
+                           and value > 0
+                           for value in values):
+            raise ValueError(
+                f"{label} must state one positive finite "
+                "time per stage, got "
+                f"{values!r}")
+    if not isinstance(activation_bytes, (list, tuple)) \
+            or len(activation_bytes) != num_stages \
+            or not all(isinstance(value, int)
+                       and not isinstance(value, bool)
+                       and value > 0
+                       for value in activation_bytes):
+        raise ValueError(
+            "activation_bytes must state one positive "
+            "int per stage, got "
+            f"{activation_bytes!r}")
+    if not _pipeline_number_ok(tolerance) or tolerance < 0:
+        raise ValueError(
+            "tolerance must be a nonnegative finite "
+            f"number, got {tolerance!r}")
+
+
+def _pipeline_sequence(schedule, num_stages,
+                       num_microbatches, stage):
+    """The stated phase order for one stage, as a list of
+    (phase, microbatch) pairs."""
+    if schedule == "gpipe":
+        return ([("forward", microbatch)
+                 for microbatch in range(num_microbatches)]
+                + [("backward", microbatch)
+                   for microbatch
+                   in range(num_microbatches)])
+    warmup = min(num_microbatches, num_stages - stage)
+    sequence = [("forward", microbatch)
+                for microbatch in range(warmup)]
+    for index in range(num_microbatches - warmup):
+        sequence.append(("backward", index))
+        sequence.append(("forward", warmup + index))
+    sequence.extend(
+        ("backward", microbatch)
+        for microbatch in range(num_microbatches - warmup,
+                                num_microbatches))
+    return sequence
+
+
+def _pipeline_expected(schedule, num_stages,
+                       num_microbatches, comm_time,
+                       forward_times, backward_times,
+                       activation_bytes):
+    """Recompute the whole trace and its summaries from
+    the stated geometry. Every event starts at the
+    earliest time its stage order and its dependencies
+    allow, so this is a recomputation, not a fit."""
+    sequences = [
+        _pipeline_sequence(schedule, num_stages,
+                           num_microbatches, stage)
+        for stage in range(num_stages)]
+    dependencies = {}
+    for stage, sequence in enumerate(sequences):
+        for position, (phase, microbatch) \
+                in enumerate(sequence):
+            node = (stage, phase, microbatch)
+            deps = {}
+            if position:
+                prev_phase, prev_microbatch = \
+                    sequence[position - 1]
+                deps[(stage, prev_phase,
+                      prev_microbatch)] = 0.0
+            if phase == "forward" and stage:
+                deps[(stage - 1, "forward",
+                      microbatch)] = float(comm_time)
+            if phase == "backward":
+                deps[(stage, "forward", microbatch)] = \
+                    max(deps.get((stage, "forward",
+                                  microbatch), 0.0), 0.0)
+                if stage < num_stages - 1:
+                    deps[(stage + 1, "backward",
+                          microbatch)] = float(comm_time)
+            dependencies[node] = deps
+    # Kahn topological order. The stated sequences are
+    # acyclic by construction; the queue order only makes
+    # the walk deterministic, never the times.
+    dependents = {node: [] for node in dependencies}
+    indegree = {}
+    for node, deps in dependencies.items():
+        indegree[node] = len(deps)
+        for dep in deps:
+            dependents[dep].append(node)
+    ready = sorted(node for node in dependencies
+                   if indegree[node] == 0)
+    times = {}
+    while ready:
+        node = ready.pop(0)
+        stage, phase, _microbatch = node
+        start = 0.0
+        for dep, lag in dependencies[node].items():
+            start = max(start, times[dep][1] + lag)
+        duration = (forward_times[stage]
+                    if phase == "forward"
+                    else backward_times[stage])
+        times[node] = (start, start + float(duration))
+        for dependent in dependents[node]:
+            indegree[dependent] -= 1
+            if indegree[dependent] == 0:
+                ready.append(dependent)
+        ready.sort()
+    makespan = max(end for _start, end in times.values())
+    busy = [num_microbatches
+            * (float(forward_times[stage])
+               + float(backward_times[stage]))
+            for stage in range(num_stages)]
+    idle = [makespan - busy[stage]
+            for stage in range(num_stages)]
+    peak_inflight = []
+    for stage in range(num_stages):
+        points = []
+        for microbatch in range(num_microbatches):
+            points.append(
+                (times[(stage, "forward", microbatch)][0],
+                 1))
+            points.append(
+                (times[(stage, "backward", microbatch)][1],
+                 -1))
+        # A backward ending and a forward starting at the
+        # same time on one stage free the activation
+        # before the next one is held.
+        points.sort(key=lambda point: (point[0], point[1]))
+        held = 0
+        peak = 0
+        for _when, delta in points:
+            held += delta
+            peak = max(peak, held)
+        peak_inflight.append(peak)
+    if schedule == "gpipe":
+        warmup = [num_microbatches] * num_stages
+    else:
+        warmup = [min(num_microbatches, num_stages - stage)
+                  for stage in range(num_stages)]
+    return {
+        "sequences": sequences,
+        "times": times,
+        "makespan": makespan,
+        "busy": busy,
+        "idle": idle,
+        "bubble_fraction": sum(idle)
+        / (num_stages * makespan),
+        "utilizations": [busy[stage] / makespan
+                         for stage in range(num_stages)],
+        "peak_inflight": peak_inflight,
+        "peak_activation_bytes": [
+            peak_inflight[stage]
+            * activation_bytes[stage]
+            for stage in range(num_stages)],
+        "warmup": warmup,
+        "cooldown": list(warmup),
+        "gradient_scale": 1.0 / num_microbatches,
+        "optimizer_step_time": max(
+            times[(stage, "backward", microbatch)][1]
+            for stage in range(num_stages)
+            for microbatch in range(num_microbatches)),
+    }
+
+
+def _pipeline_scan(record, model_revision,
+                   tokenizer_revision, schedule,
+                   num_stages, num_microbatches, comm_time,
+                   forward_times, backward_times,
+                   activation_bytes, tolerance):
+    violations = []
+    missing = []
+    expected = _pipeline_expected(
+        schedule, num_stages, num_microbatches, comm_time,
+        forward_times, backward_times, activation_bytes)
+    stats = {
+        "schedule": schedule,
+        "num_stages": num_stages,
+        "num_microbatches": num_microbatches,
+        "events": 2 * num_stages * num_microbatches,
+        "stated_events": 0,
+        "comm_time": float(comm_time),
+        "makespan": expected["makespan"],
+        "busy_times": expected["busy"],
+        "stage_idle_times": expected["idle"],
+        "bubble_fraction": expected["bubble_fraction"],
+        "stage_utilizations": expected["utilizations"],
+        "peak_inflight": expected["peak_inflight"],
+        "peak_activation_bytes":
+            expected["peak_activation_bytes"],
+        "sum_stage_peak_activation_bytes":
+            sum(expected["peak_activation_bytes"]),
+        "warmup_forwards": expected["warmup"],
+        "cooldown_backwards": expected["cooldown"],
+        "gradient_scale": expected["gradient_scale"],
+        "optimizer_step_time":
+            expected["optimizer_step_time"],
+    }
+
+    def violate(kind, reason, **fields):
+        violations.append({"kind": kind, "reason": reason,
+                           **fields})
+
+    def miss(text):
+        if text not in missing:
+            missing.append(text)
+
+    def close(actual, wanted):
+        return _pipeline_number_ok(actual) \
+            and abs(float(actual) - wanted) <= tolerance
+
+    if not isinstance(record, dict):
+        violate("malformed_record",
+                "pipeline schedule record is not a dict, "
+                "so nothing in it can be recomputed",
+                record_type=type(record).__name__)
+        return violations, missing, stats
+
+    for field, wanted in (
+            ("model_revision", model_revision),
+            ("tokenizer_revision", tokenizer_revision),
+            ("schedule", schedule),
+            ("num_stages", num_stages),
+            ("num_microbatches", num_microbatches)):
+        if field not in record:
+            miss(f"record does not state {field}")
+        elif record[field] != wanted \
+                or isinstance(record[field], bool):
+            violate(f"{field}_mismatch",
+                    f"record states {field} "
+                    f"{record[field]!r}, not the stated "
+                    f"{wanted!r}",
+                    field=field,
+                    expected=repr(wanted),
+                    actual=repr(record[field]))
+    if "comm_time" not in record:
+        miss("record does not state comm_time")
+    elif not close(record["comm_time"], float(comm_time)):
+        violate("comm_time_mismatch",
+                "record states comm_time "
+                f"{record['comm_time']!r}, not the stated "
+                f"{comm_time!r}",
+                expected=repr(comm_time),
+                actual=repr(record["comm_time"]))
+    for field, wanted in (
+            ("forward_times", forward_times),
+            ("backward_times", backward_times)):
+        if field not in record:
+            miss(f"record does not state {field}")
+        elif not isinstance(record[field], (list, tuple)) \
+                or len(record[field]) != num_stages \
+                or not all(close(actual, float(want))
+                           for actual, want
+                           in zip(record[field], wanted)):
+            violate(f"{field}_mismatch",
+                    f"record states {field} "
+                    f"{record[field]!r}, not the stated "
+                    f"{list(wanted)!r}",
+                    expected=repr(list(wanted)),
+                    actual=repr(record[field]))
+    if "activation_bytes" not in record:
+        miss("record does not state activation_bytes")
+    elif not isinstance(record["activation_bytes"],
+                        (list, tuple)) \
+            or list(record["activation_bytes"]) \
+            != list(activation_bytes) \
+            or any(isinstance(value, bool)
+                   for value in record["activation_bytes"]):
+        violate("activation_bytes_mismatch",
+                "record states activation_bytes "
+                f"{record['activation_bytes']!r}, not the "
+                f"stated {list(activation_bytes)!r}",
+                expected=repr(list(activation_bytes)),
+                actual=repr(record["activation_bytes"]))
+    for field in ("events", "makespan",
+                  "stage_idle_times", "bubble_fraction",
+                  "stage_utilizations", "peak_inflight",
+                  "peak_activation_bytes",
+                  "warmup_forwards", "cooldown_backwards",
+                  "gradient_scale", "optimizer_step_time"):
+        if field not in record:
+            miss(f"record does not state {field}")
+
+    # Summaries recompute from the geometry whether or
+    # not the events are readable, so a summary that
+    # hides idle time or held activations fails beside
+    # the recomputed numbers.
+    for field, wanted, kind in (
+            ("makespan", expected["makespan"],
+             "makespan_mismatch"),
+            ("bubble_fraction",
+             expected["bubble_fraction"],
+             "bubble_fraction_mismatch"),
+            ("gradient_scale", expected["gradient_scale"],
+             "gradient_scale_mismatch"),
+            ("optimizer_step_time",
+             expected["optimizer_step_time"],
+             "optimizer_step_mismatch")):
+        if field in record and not close(record[field],
+                                         wanted):
+            violate(kind,
+                    f"stated {field} does not recompute "
+                    "from the stated schedule geometry",
+                    field=field,
+                    actual=repr(record[field]),
+                    expected=wanted)
+    for field, wanted, kind, exact in (
+            ("stage_idle_times", expected["idle"],
+             "idle_time_mismatch", False),
+            ("stage_utilizations",
+             expected["utilizations"],
+             "utilization_mismatch", False),
+            ("peak_inflight", expected["peak_inflight"],
+             "peak_inflight_mismatch", True),
+            ("peak_activation_bytes",
+             expected["peak_activation_bytes"],
+             "peak_activation_bytes_mismatch", True),
+            ("warmup_forwards", expected["warmup"],
+             "warmup_mismatch", True),
+            ("cooldown_backwards", expected["cooldown"],
+             "cooldown_mismatch", True)):
+        if field not in record:
+            continue
+        stated = record[field]
+        if not isinstance(stated, (list, tuple)) \
+                or len(stated) != num_stages:
+            violate(kind,
+                    f"stated {field} does not state one "
+                    "value per stage",
+                    field=field,
+                    actual=repr(stated),
+                    expected=list(wanted))
+            continue
+        for stage, (actual, want) in enumerate(
+                zip(stated, wanted)):
+            matches = (isinstance(actual, int)
+                       and not isinstance(actual, bool)
+                       and actual == want) if exact \
+                else close(actual, want)
+            if not matches:
+                violate(kind,
+                        f"stated {field} for stage "
+                        f"{stage} does not recompute from "
+                        "the stated schedule geometry",
+                        field=field,
+                        stage=stage,
+                        actual=repr(actual),
+                        expected=want)
+
+    events = record.get("events")
+    if events is not None and not isinstance(events, list):
+        violate("malformed_record",
+                "events is not a list, so the trace order "
+                "is not stated",
+                events_type=type(events).__name__)
+        events = None
+    if isinstance(events, list) and not events:
+        miss("record states no events, so there is no "
+             "schedule to check")
+        events = None
+    if events is None:
+        return violations, missing, stats
+    stats["stated_events"] = len(events)
+
+    stated_times = {}
+    incomplete = False
+    for index, event in enumerate(events):
+        if not isinstance(event, dict):
+            incomplete = True
+            violate("malformed_event",
+                    "an event is not a dict, so its place "
+                    "in the schedule cannot be recomputed",
+                    event_index=index)
+            continue
+        for field in ("stage", "microbatch", "phase",
+                      "start", "end"):
+            if field not in event:
+                incomplete = True
+                miss(f"event {index} does not state "
+                     f"{field}")
+        if any(field not in event for field in
+               ("stage", "microbatch", "phase", "start",
+                "end")):
+            continue
+        stage = event["stage"]
+        microbatch = event["microbatch"]
+        phase = event["phase"]
+        start = event["start"]
+        end = event["end"]
+        if isinstance(stage, bool) \
+                or not isinstance(stage, int) \
+                or isinstance(microbatch, bool) \
+                or not isinstance(microbatch, int) \
+                or phase not in ("forward", "backward"):
+            violate("malformed_event",
+                    "an event states a stage, microbatch, "
+                    "or phase that cannot be read",
+                    event_index=index,
+                    stage=repr(stage),
+                    microbatch=repr(microbatch),
+                    phase=repr(phase))
+            continue
+        if not 0 <= stage < num_stages \
+                or not 0 <= microbatch < num_microbatches:
+            violate("extra_event",
+                    "an event names a stage or microbatch "
+                    "outside the stated geometry, so the "
+                    "trace runs work the schedule does "
+                    "not state",
+                    event_index=index,
+                    stage=stage,
+                    microbatch=microbatch,
+                    phase=phase)
+            continue
+        node = (stage, phase, microbatch)
+        if node in stated_times:
+            violate("duplicate_event",
+                    "the same stage, phase, and "
+                    "microbatch is stated twice, so the "
+                    "work runs twice or the trace cannot "
+                    "be tied to one run",
+                    stage=stage,
+                    microbatch=microbatch,
+                    phase=phase)
+            continue
+        if not _pipeline_number_ok(start) \
+                or not _pipeline_number_ok(end) \
+                or start < 0 or end <= start:
+            violate("malformed_event",
+                    "an event states a start or end that "
+                    "is not a nonnegative finite time "
+                    "with the end after the start",
+                    stage=stage,
+                    microbatch=microbatch,
+                    phase=phase,
+                    start=repr(start),
+                    end=repr(end))
+            continue
+        stated_times[node] = (float(start), float(end))
+
+    for node in sorted(expected["times"]):
+        if node not in stated_times and not incomplete:
+            stage, phase, microbatch = node
+            violate("missing_event",
+                    "the trace states no event for a "
+                    "stage, phase, and microbatch the "
+                    "schedule requires, so that work is "
+                    "missing or unaccounted for",
+                    stage=stage,
+                    microbatch=microbatch,
+                    phase=phase)
+
+    for node, (start, end) in sorted(stated_times.items()):
+        stage, phase, microbatch = node
+        duration = (forward_times[stage]
+                    if phase == "forward"
+                    else backward_times[stage])
+        if abs((end - start) - float(duration)) \
+                > tolerance:
+            violate("duration_mismatch",
+                    "an event duration does not equal "
+                    "the stated stage time for its phase",
+                    stage=stage,
+                    microbatch=microbatch,
+                    phase=phase,
+                    actual_duration=end - start,
+                    expected_duration=float(duration))
+        wanted_start, wanted_end = expected["times"][node]
+        if abs(start - wanted_start) > tolerance \
+                or abs(end - wanted_end) > tolerance:
+            violate("event_time_mismatch",
+                    "an event does not start at the "
+                    "earliest time its stage order and "
+                    "dependencies allow under the stated "
+                    "schedule",
+                    stage=stage,
+                    microbatch=microbatch,
+                    phase=phase,
+                    actual_start=start,
+                    actual_end=end,
+                    expected_start=wanted_start,
+                    expected_end=wanted_end)
+
+    # Dependencies and stage exclusivity are also checked
+    # on the stated times directly, so the counterexample
+    # names the broken rule and not only the recomputed
+    # time it disagrees with.
+    for node, (start, _end) in sorted(stated_times.items()):
+        stage, phase, microbatch = node
+        needs = []
+        if phase == "forward" and stage:
+            needs.append(((stage - 1, "forward",
+                           microbatch),
+                          float(comm_time),
+                          "the previous stage forward "
+                          "plus communication"))
+        if phase == "backward":
+            needs.append(((stage, "forward", microbatch),
+                          0.0,
+                          "its own forward pass"))
+            if stage < num_stages - 1:
+                needs.append(((stage + 1, "backward",
+                               microbatch),
+                              float(comm_time),
+                              "the next stage backward "
+                              "plus communication"))
+        for dep, lag, label in needs:
+            if dep in stated_times \
+                    and start + tolerance \
+                    < stated_times[dep][1] + lag:
+                violate("dependency_violation",
+                        "an event starts before "
+                        f"{label} has finished, so it "
+                        "runs on an activation or "
+                        "gradient that does not exist yet",
+                        stage=stage,
+                        microbatch=microbatch,
+                        phase=phase,
+                        start=start,
+                        dependency_stage=dep[0],
+                        dependency_phase=dep[1],
+                        ready_at=stated_times[dep][1] + lag)
+    for stage in range(num_stages):
+        stage_events = sorted(
+            (start, end, phase, microbatch)
+            for (event_stage, phase, microbatch),
+            (start, end) in stated_times.items()
+            if event_stage == stage)
+        for previous, current in zip(stage_events,
+                                     stage_events[1:]):
+            if current[0] + tolerance < previous[1]:
+                violate("stage_overlap",
+                        "two events overlap on one stage, "
+                        "so the trace states one device "
+                        "doing two things at once",
+                        stage=stage,
+                        first_phase=previous[2],
+                        first_microbatch=previous[3],
+                        second_phase=current[2],
+                        second_microbatch=current[3],
+                        first_end=previous[1],
+                        second_start=current[0])
+        if len(stage_events) == 2 * num_microbatches:
+            stated_sequence = [(phase, microbatch)
+                               for _start, _end, phase,
+                               microbatch in stage_events]
+            if stated_sequence \
+                    != expected["sequences"][stage]:
+                violate("phase_sequence_mismatch",
+                        "the phase order on a stage is "
+                        "not the stated schedule order, "
+                        "so the trace runs a different "
+                        "policy than the one it names",
+                        stage=stage,
+                        actual=repr(stated_sequence),
+                        expected=repr(
+                            expected["sequences"][stage]))
+        # Peak held activations recomputed from the
+        # stated times, judged against the bound the
+        # stated policy promises.
+        points = []
+        complete = True
+        for microbatch in range(num_microbatches):
+            forward = stated_times.get(
+                (stage, "forward", microbatch))
+            backward = stated_times.get(
+                (stage, "backward", microbatch))
+            if forward is None or backward is None:
+                complete = False
+                break
+            points.append((forward[0], 1))
+            points.append((backward[1], -1))
+        if complete:
+            points.sort(key=lambda point: (point[0],
+                                           point[1]))
+            held = 0
+            peak = 0
+            for _when, delta in points:
+                held += delta
+                peak = max(peak, held)
+            bound = expected["warmup"][stage]
+            if peak > bound:
+                violate("inflight_bound_exceeded",
+                        "the stated times hold more "
+                        "microbatch activations on a "
+                        "stage than the stated schedule "
+                        "policy allows, so activation "
+                        "memory exceeds the stated bound",
+                        stage=stage,
+                        peak_inflight=peak,
+                        bound=bound)
+    return violations, missing, stats
+
+
+def _pipeline_verdict(record, model_revision,
+                      tokenizer_revision, schedule,
+                      num_stages, num_microbatches,
+                      comm_time, forward_times,
+                      backward_times, activation_bytes,
+                      tolerance):
+    _validate_pipeline_args(
+        model_revision, tokenizer_revision, schedule,
+        num_stages, num_microbatches, comm_time,
+        forward_times, backward_times, activation_bytes,
+        tolerance)
+    violations, missing, stats = _pipeline_scan(
+        record, model_revision, tokenizer_revision,
+        schedule, num_stages, num_microbatches, comm_time,
+        forward_times, backward_times, activation_bytes,
+        tolerance)
+    if violations:
+        verdict = "fail"
+    elif missing:
+        verdict = "unknown"
+    else:
+        verdict = "pass"
+    stats = {**stats,
+             "violations": len(violations),
+             "missing_evidence": list(missing)}
+    return verdict, violations, missing, stats
+
+
+def verify_pipeline_parallel(record, model_revision,
+                             tokenizer_revision, schedule,
+                             num_stages, num_microbatches,
+                             comm_time, forward_times,
+                             backward_times,
+                             activation_bytes,
+                             tolerance=1e-6):
+    """Verify a pipeline parallel schedule trace, naming
+    every violation found.
+
+    Returns a dict with ``verdict`` (``"pass"``, ``"fail"``,
+    or ``"unknown"`` on thin evidence), ``violations`` (one
+    entry per broken rule, with the stage, microbatch, and
+    phase named), ``missing_evidence`` (what the record
+    does not state, which is why an unknown is not a
+    pass), and ``stats``. The record states the model and
+    tokenizer revisions, the schedule (``"gpipe"`` or
+    ``"1f1b"``), the stage and microbatch counts, the
+    communication time between neighbouring stages, the
+    forward and backward time and activation bytes per
+    microbatch for each stage, the events, and the
+    summaries. Every event must follow the stated phase
+    order for its stage, start at the earliest time its
+    stage and dependencies allow, and run for the stated
+    stage time; the makespan, idle time, bubble fraction,
+    utilization, peak in flight microbatches, peak
+    activation bytes, warmup and cooldown counts, gradient
+    scale, and optimizer step time must recompute from the
+    geometry. Bad arguments (fewer than two stages, an
+    unknown schedule, a stage time list of the wrong
+    length, a non-positive time) raise ValueError instead
+    of stating nothing."""
+    verdict, violations, missing, stats = \
+        _pipeline_verdict(
+            record, model_revision, tokenizer_revision,
+            schedule, num_stages, num_microbatches,
+            comm_time, forward_times, backward_times,
+            activation_bytes, tolerance)
+    return {"verdict": verdict,
+            "violations": violations,
+            "missing_evidence": missing,
+            "stats": stats}
+
+
+def pipeline_parallel_ok(record, model_revision,
+                         tokenizer_revision, schedule,
+                         num_stages, num_microbatches,
+                         comm_time, forward_times,
+                         backward_times, activation_bytes,
+                         tolerance=1e-6):
+    """Predicate form: (True, None) only when the trace
+    passes with full evidence. A fail returns (False,
+    counterexample) carrying every violation; an unknown
+    on thin evidence also returns False, with the missing
+    evidence named, because a contract that passes on no
+    evidence proves nothing. Use
+    ``verify_pipeline_parallel`` when pass, fail, and
+    unknown must stay distinct."""
+    verdict, violations, missing, stats = \
+        _pipeline_verdict(
+            record, model_revision, tokenizer_revision,
+            schedule, num_stages, num_microbatches,
+            comm_time, forward_times, backward_times,
+            activation_bytes, tolerance)
+    if verdict == "pass":
+        return True, None
+    if verdict == "fail":
+        first = violations[0]
+        return False, {
+            **first,
+            "violation_count": len(violations),
+            "violations": violations,
+            "missing_evidence": missing,
+        }
+    return False, {
+        "reason": "pipeline parallel: insufficient "
+                  "evidence to settle the statement "
+                  "(unknown, not a pass)",
+        "kind": "insufficient_evidence",
+        "missing_evidence": missing,
+        "violations": [],
+    }
+
+
+def pipeline_parallel_stats(record, model_revision,
+                            tokenizer_revision, schedule,
+                            num_stages, num_microbatches,
+                            comm_time, forward_times,
+                            backward_times,
+                            activation_bytes,
+                            tolerance=1e-6):
+    """Pipeline parallel arithmetic over a trace, without
+    a verdict: stage and microbatch counts, event count,
+    makespan, busy and idle time per stage, bubble
+    fraction, utilization per stage, peak in flight
+    microbatches and peak activation bytes per stage, the
+    sum of the per stage peak activation bytes (the peaks
+    need not happen at the same time, so the sum is not a
+    simultaneous total), warmup and cooldown counts,
+    gradient scale, optimizer step time, and the violation
+    and missing evidence counts. Raises ValueError for bad
+    arguments; use ``verify_pipeline_parallel`` for the
+    named violations."""
+    _, _, _, stats = _pipeline_verdict(
+        record, model_revision, tokenizer_revision,
+        schedule, num_stages, num_microbatches, comm_time,
+        forward_times, backward_times, activation_bytes,
+        tolerance)
+    return stats
+
+
+def pipeline_parallel_contract(model_revision,
+                               tokenizer_revision, schedule,
+                               num_stages,
+                               num_microbatches, comm_time,
+                               forward_times,
+                               backward_times,
+                               activation_bytes,
+                               tolerance=1e-6,
+                               name="pipeline_parallel"):
+    """Contract for fn(spec, ...) -> schedule trace, where
+    the output record must pass the pipeline parallel
+    statement with full evidence; an unknown on thin
+    evidence fails the contract, since check() passing on
+    no evidence would prove nothing. The statement is
+    snapshotted when the contract is built, so later
+    mutation cannot rewrite it, and a self-contradicting
+    statement raises ValueError there instead of failing
+    every check later. The input must be a dict stating a
+    positive stage count and microbatch count; that
+    precondition is what lets check() shrink a
+    counterexample without shrinking it into a malformed
+    input that fails for the wrong reason."""
+    _validate_pipeline_args(
+        model_revision, tokenizer_revision, schedule,
+        num_stages, num_microbatches, comm_time,
+        forward_times, backward_times, activation_bytes,
+        tolerance)
+    snapshot = copy.deepcopy(
+        (model_revision, tokenizer_revision, schedule,
+         num_stages, num_microbatches, comm_time,
+         forward_times, backward_times, activation_bytes,
+         tolerance))
+
+    def requires(spec, *rest):
+        return isinstance(spec, dict) \
+            and isinstance(spec.get("num_stages"), int) \
+            and not isinstance(spec.get("num_stages"),
+                               bool) \
+            and spec["num_stages"] >= 2 \
+            and isinstance(spec.get("num_microbatches"),
+                           int) \
+            and not isinstance(
+                spec.get("num_microbatches"), bool) \
+            and spec["num_microbatches"] >= 1
+
+    def ensures(*args):
+        result = args[-1]
+        if not isinstance(result, dict):
+            return False
+        ok, _ = pipeline_parallel_ok(result, *snapshot)
+        return ok
+
+    return Contract(requires=requires, ensures=ensures,
+                    name=name)
+
+
+def check_pipeline_parallel(record, model_revision,
+                            tokenizer_revision, schedule,
+                            num_stages, num_microbatches,
+                            comm_time, forward_times,
+                            backward_times,
+                            activation_bytes,
+                            tolerance=1e-6):
+    """Exact pipeline parallel check over a trace you
+    already have. Verdict TESTED is a pass with full
+    evidence over these events, FAILED names every
+    violation in the counterexample, and UNKNOWN means the
+    record states too little to settle the statement (no
+    revision, schedule, stage or microbatch count,
+    communication time, stage times, activation bytes,
+    events, or summaries, an event without its stage,
+    microbatch, phase, start, or end), with the missing
+    evidence named instead of a pass dressed as proof."""
+    verdict, violations, missing, stats = \
+        _pipeline_verdict(
+            record, model_revision, tokenizer_revision,
+            schedule, num_stages, num_microbatches,
+            comm_time, forward_times, backward_times,
+            activation_bytes, tolerance)
+    report = Report(
+        function="check_pipeline_parallel",
+        verdict={"pass": Verdict.TESTED,
+                 "fail": Verdict.FAILED,
+                 "unknown": Verdict.UNKNOWN}[verdict],
+        cases_run=stats["events"])
+    if verdict == "fail":
+        report.counterexample = {
+            **violations[0],
+            "violation_count": len(violations),
+            "violations": violations,
+            "missing_evidence": missing,
+        }
+    elif verdict == "unknown":
+        report.counterexample = {
+            "reason": "pipeline parallel: insufficient "
+                      "evidence to settle the statement "
+                      "(unknown, not a pass)",
+            "kind": "insufficient_evidence",
+            "missing_evidence": missing,
+        }
+    report.notes.append(
+        "exact over the trace given, under the stated "
+        "GPipe or 1F1B phase order with every event at "
+        "its earliest allowed start; whether the stated "
+        "stage times are the times the hardware really "
+        "took, whether the activations held are the "
+        "tensors the forward pass really produced, and "
+        "whether the optimizer really waited for the "
+        "stated step time are outside what these numbers "
+        "can settle, and later steps are not covered")
+    report.notes.append(
+        f"pipeline parallel: schedule={stats['schedule']} "
+        f"stages={stats['num_stages']} "
+        f"microbatches={stats['num_microbatches']} "
+        f"events={stats['events']} "
+        f"makespan={stats['makespan']} "
+        f"bubble_fraction={stats['bubble_fraction']} "
+        f"peak_inflight={stats['peak_inflight']} "
         f"violations={stats['violations']}")
     return report

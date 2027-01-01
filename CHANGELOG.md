@@ -1,5 +1,87 @@
 # Changelog
 
+## 0.29.0
+
+- Pipeline parallel schedule contracts in
+  `holds.frames`: `verify_pipeline_parallel`,
+  `pipeline_parallel_ok`, `pipeline_parallel_stats`,
+  `pipeline_parallel_contract`, and
+  `check_pipeline_parallel` verify a GPipe or 1F1B
+  schedule trace against stated model and tokenizer
+  revisions, stage and microbatch counts, communication
+  time between neighbouring stages, forward and backward
+  time per stage, and activation bytes per microbatch
+  per stage. Each stage must follow the stated phase
+  order, GPipe running every forward before any backward
+  and 1F1B warming up with the forwards from that stage
+  to the end of the pipeline (capped at the microbatch
+  count), then alternating one backward and one forward,
+  then cooling down with the remaining backwards, so a
+  GPipe flush naming 1F1B fails naming the stage. Every
+  event must start at the earliest time its stage order
+  and dependencies allow, a forward needing the previous
+  stage forward for the same microbatch plus
+  communication and a backward needing its own forward
+  and the next stage backward plus communication, and
+  run for the stated stage time, so a backward starting
+  before its gradient arrives, overlapping events on one
+  stage, and a delayed event fail naming the stage,
+  microbatch, and phase. The makespan, idle time and
+  utilization per stage, bubble fraction, peak in flight
+  microbatches, peak activation bytes, warmup and
+  cooldown counts, gradient scale, and optimizer step
+  time must recompute from the geometry, and the peak
+  held activations recomputed from the stated times must
+  stay inside the bound the named policy promises, so a
+  bubble stated at zero, a memory peak stated below the
+  activations really held, and an optimizer step before
+  the last backward finishes fail beside the recomputed
+  numbers. Interleaved or virtual pipeline schedules,
+  zero bubble schedules, and hardware jitter beyond the
+  stated tolerance are different policies and need a
+  different contract. Every violation found is named, not
+  just the first. Thin evidence (no revision, schedule,
+  stage or microbatch count, communication time, stage
+  times, activation bytes, events, or summaries, an event
+  without its stage, microbatch, phase, start, or end)
+  returns unknown with the missing evidence named, never
+  a pass; malformed records (a duplicated, missing, or
+  out of range event, a phase that is neither forward nor
+  backward, a bool or negative time, an event ending at
+  or before it starts) fail.
+  `pipeline_parallel_stats` reports stage and microbatch
+  counts, event count, makespan, busy and idle time,
+  bubble fraction, utilization, peak in flight
+  microbatches and peak activation bytes per stage, the
+  sum of the per stage peaks, warmup and cooldown counts,
+  gradient scale, and optimizer step time, without a
+  verdict. Whether the stated stage times are the times
+  the hardware really took, whether the activations held
+  are the tensors the forward pass really produced, and
+  whether the optimizer really waited for the stated step
+  time are outside what these numbers can settle; the
+  report note says so.
+- Worked example: four stages streaming eight
+  microbatches under 1F1B with unequal stage times and a
+  stated communication time, peak held activations of
+  four, three, two, and one microbatches by stage, in
+  `examples/dataframe_contracts.py`. With unit stage
+  times and no communication the tests check the textbook
+  bubble fraction of stages minus one over microbatches
+  plus stages minus one under both policies.
+- Seeded-bug benchmark: three pipeline parallel faults
+  added (a GPipe flush naming 1F1B, a bubble fraction
+  stated at zero, peak held activations stated at half),
+  78 of 78 caught. Seeded random eval in the tests: 300
+  seeded synthetic geometries with clean traces pass 300
+  of 300, and an understated bubble, an understated peak,
+  a delayed event, an early backward, an understated
+  makespan, and a revision mismatch are each detected in
+  300 of 300 cases. The eval times are synthetic, with no
+  real model and no GPU.
+- Tests: 750 total (48 new pipeline parallel tests), 4
+  SMT tests skip when z3-solver is absent.
+
 ## 0.28.0
 
 - Mixture of experts (MoE) routing contracts in

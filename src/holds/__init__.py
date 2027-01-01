@@ -104,7 +104,14 @@ per expert recomputes from the capacity factor, admission
 runs in token order until each expert buffer fills with
 the rest dropped, expert loads and the auxiliary load
 balancing loss recompute from the assignments, and thin
-evidence is unknown).
+evidence is unknown), and pipeline parallel schedules (a
+GPipe or 1F1B trace follows the stated phase order on
+every stage, every event starts at the earliest time its
+stage and its activation or gradient dependencies allow,
+and the makespan, idle time, bubble fraction, peak in
+flight microbatches, and peak activation bytes recompute
+from the stated stage times, and thin evidence is
+unknown).
 
 Standard library only. Runs on a laptop.
 """
@@ -216,6 +223,11 @@ from .frames import (
     moe_routing_stats,
     check_moe_routing,
     verify_moe_routing,
+    pipeline_parallel_contract,
+    pipeline_parallel_ok,
+    pipeline_parallel_stats,
+    check_pipeline_parallel,
+    verify_pipeline_parallel,
     lora_merge_stats,
     check_lora_merge,
     verify_lora_merge,
@@ -242,7 +254,7 @@ from .frames import (
     separation_contract,
 )
 
-__version__ = "0.28.0"
+__version__ = "0.29.0"
 __all__ = [
     "Contract",
     "ContractViolation",
@@ -370,6 +382,11 @@ __all__ = [
     "moe_routing_stats",
     "check_moe_routing",
     "verify_moe_routing",
+    "pipeline_parallel_contract",
+    "pipeline_parallel_ok",
+    "pipeline_parallel_stats",
+    "check_pipeline_parallel",
+    "verify_pipeline_parallel",
     "join_cardinality",
     "join_contract",
     "check_join",

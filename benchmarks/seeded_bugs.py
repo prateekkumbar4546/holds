@@ -1,7 +1,7 @@
 """Seeded-bug benchmark: can contract checking catch plausible but
 wrong implementations?
 
-Seventy-five buggy variants: twelve of the case-study components,
+Seventy-eight buggy variants: twelve of the case-study components,
 each the kind of mistake a fast implementation makes (rounding
 the wrong way, sorting away the median anchor, dropping a chunk
 boundary row, and so on), three batch transforms that drift
@@ -56,7 +56,11 @@ from the live requests, or evict a block still in use, and
 three mixture of experts routing batches that admit an
 assignment past expert capacity, state raw router
 probabilities as gate weights without renormalizing, or
-route a token to an expert outside its top k.
+route a token to an expert outside its top k, and three
+pipeline parallel traces that run a GPipe flush while
+naming 1F1B, state a bubble fraction of zero over a
+schedule full of idle time, or state half the peak held
+activations the trace really holds.
 Each
 variant is checked against the same contract as the correct
 version. Detection means a concrete counterexample was found.
@@ -84,6 +88,7 @@ from holds import (Contract, check, check_as_of_join,
                    check_speculative_decoding,
                    check_prefix_cache,
                    check_moe_routing,
+                   check_pipeline_parallel,
                    check_lag, check_nucleus, check_reconciliation,
                    check_rolling,
                    check_schema_evolution, ints,
@@ -135,6 +140,17 @@ from dataframe_contracts import (CHECKOUT_RULES, CHECKOUTS,
                                  merge_lora_adapter,
                                  build_prefix_cache,
                                  route_moe_tokens,
+                                 build_pipeline_schedule,
+                                 PIPELINE_ACTIVATION_BYTES,
+                                 PIPELINE_BACKWARD_TIMES,
+                                 PIPELINE_COMM_TIME,
+                                 PIPELINE_FORWARD_TIMES,
+                                 PIPELINE_MODEL_REVISION,
+                                 PIPELINE_NUM_MICROBATCHES,
+                                 PIPELINE_NUM_STAGES,
+                                 PIPELINE_SCHEDULE,
+                                 PIPELINE_SPEC,
+                                 PIPELINE_TOKENIZER_REVISION,
                                  MOE_CAPACITY_FACTOR,
                                  MOE_MODEL_REVISION,
                                  MOE_NUM_EXPERTS, MOE_SPEC,
@@ -176,6 +192,7 @@ LORA_CONTRACT = merge_lora_adapter.__contract__
 SPEC_CONTRACT = run_speculative_decoding.__contract__
 PREFIX_CONTRACT = build_prefix_cache.__contract__
 MOE_CONTRACT = route_moe_tokens.__contract__
+PIPELINE_CONTRACT = build_pipeline_schedule.__contract__
 
 
 def cap_rounds_up(equity, bps):
@@ -995,6 +1012,49 @@ def moe_report(transform):
         MOE_NUM_EXPERTS, MOE_TOP_K, MOE_CAPACITY_FACTOR)
 
 
+def pipeline_flush_labelled_1f1b(spec):
+    # A GPipe flush holds every microbatch activation on
+    # stage 0, but the trace names 1F1B, whose warmup
+    # bound is four.
+    out = build_pipeline_schedule(
+        {**spec, "schedule": "gpipe"})
+    out["schedule"] = "1f1b"
+    return out
+
+
+def pipeline_bubble_hidden(spec):
+    # The bubble fraction is stated as zero over a
+    # schedule where the slowest stage is idle for more
+    # than half the makespan.
+    out = build_pipeline_schedule(spec)
+    out["bubble_fraction"] = 0.0
+    return out
+
+
+def pipeline_peak_memory_halved(spec):
+    # Peak held activations and their bytes are stated
+    # at half the trace values, so the memory plan is
+    # made against half the real peak.
+    out = build_pipeline_schedule(spec)
+    out["peak_inflight"] = [
+        max(0, peak // 2) for peak in out["peak_inflight"]]
+    out["peak_activation_bytes"] = [
+        peak_bytes // 2
+        for peak_bytes in out["peak_activation_bytes"]]
+    return out
+
+
+def pipeline_report(transform):
+    import copy
+    return check_pipeline_parallel(
+        transform(copy.deepcopy(PIPELINE_SPEC)),
+        PIPELINE_MODEL_REVISION,
+        PIPELINE_TOKENIZER_REVISION, PIPELINE_SCHEDULE,
+        PIPELINE_NUM_STAGES, PIPELINE_NUM_MICROBATCHES,
+        PIPELINE_COMM_TIME, PIPELINE_FORWARD_TIMES,
+        PIPELINE_BACKWARD_TIMES, PIPELINE_ACTIVATION_BYTES)
+
+
 def lag_report(transform):
     rows = [dict(row) for row in SALES_DAYS]
     return check_lag(
@@ -1266,6 +1326,17 @@ VARIANTS = [
     ("moe routes outside top k",
      moe_routes_outside_top_k, MOE_CONTRACT,
      lambda: moe_report(moe_routes_outside_top_k)),
+    ("pipeline flush labelled 1f1b",
+     pipeline_flush_labelled_1f1b, PIPELINE_CONTRACT,
+     lambda: pipeline_report(
+         pipeline_flush_labelled_1f1b)),
+    ("pipeline bubble hidden",
+     pipeline_bubble_hidden, PIPELINE_CONTRACT,
+     lambda: pipeline_report(pipeline_bubble_hidden)),
+    ("pipeline peak memory halved",
+     pipeline_peak_memory_halved, PIPELINE_CONTRACT,
+     lambda: pipeline_report(
+         pipeline_peak_memory_halved)),
 ]
 
 

@@ -89,7 +89,7 @@ It is deliberately honest about limits:
 4. CSV field round trip: quoting then decoding is identity,
    including commas, quotes, and line breaks.
 
-`examples/dataframe_contracts.py` adds twenty-five dataframe shaped
+`examples/dataframe_contracts.py` adds twenty-six dataframe shaped
 components over plain dict rows: group split (no group on both
 sides), time split (train strictly before the cutoff), feature
 selection (no target, no forbidden columns, nothing dropped), a
@@ -139,11 +139,14 @@ with reference counts and cache hits that recompute from
 the live requests, and a mixture of experts routing batch
 published only while its top k assignments, renormalized
 gate weights, capacity admission, and expert loads
-recompute from the router probabilities.
+recompute from the router probabilities, and a pipeline
+parallel schedule published only while its phase order,
+dependencies, bubble fraction, and peak held activations
+recompute from the stated stage times.
 
 ## Seeded-bug benchmark
 
-`benchmarks/seeded_bugs.py` runs seventy-five plausible but wrong
+`benchmarks/seeded_bugs.py` runs seventy-eight plausible but wrong
 implementations against the same contracts: rounding the wrong
 way, float money math, sorting away the median anchor, dropping a
 chunk boundary, a batch shifted by a unit change, order ids cast
@@ -181,8 +184,11 @@ storing a shared prefix twice or letting a reference
 count drift or evicting a block still in use, a mixture
 of experts batch admitting past expert capacity or
 stating raw router probabilities as gate weights or
-routing outside the top k, and similar.
-Current result: 75 of 75 caught, each with a concrete
+routing outside the top k, a pipeline parallel trace
+running a GPipe flush while naming 1F1B or stating a
+bubble of zero or half its peak held activations, and
+similar.
+Current result: 78 of 78 caught, each with a concrete
 counterexample. Results in `benchmarks/results.json`.
 
 One honest note from building it: the first quantile contract
@@ -993,6 +999,65 @@ over plain dict rows, no dataframe library needed:
   real model and no GPU, and that limit is stated with
   the numbers.
 
+- Pipeline parallel schedules: a GPipe or 1F1B trace
+  must follow the stated phase order on every stage,
+  GPipe running every forward before any backward and
+  1F1B warming up with the forwards from that stage to
+  the end of the pipeline, then alternating one backward
+  and one forward, then cooling down with the remaining
+  backwards, so a GPipe flush naming 1F1B fails naming
+  the stage whose order and held activations break the
+  stated bound. Every event must start at the earliest
+  time its stage order and its dependencies allow, a
+  forward needing the previous stage forward for the same
+  microbatch plus the stated communication time and a
+  backward needing its own forward and the next stage
+  backward plus communication, so a backward starting
+  before its gradient arrives, two events overlapping on
+  one stage, and an event delayed past its earliest start
+  each fail naming the stage, microbatch, and phase. The
+  makespan, idle time and utilization per stage, bubble
+  fraction, peak in flight microbatches, peak activation
+  bytes, warmup and cooldown counts, gradient scale of
+  one over the microbatch count, and optimizer step time
+  must recompute from the stated stage times, so a bubble
+  stated at zero over idle stages, a memory peak stated
+  below the activations really held, and an optimizer
+  step before the last backward finishes fail beside the
+  recomputed numbers. With unit stage times and no
+  communication the recomputation gives the textbook
+  bubble fraction of stages minus one over microbatches
+  plus stages minus one under either policy, while the
+  peak held activations differ, all microbatches under
+  GPipe and the warmup count under 1F1B. The trace is
+  pinned to the stated model and tokenizer revisions,
+  schedule, stage and microbatch counts, communication
+  time, stage times, and activation bytes. Interleaved or
+  virtual pipeline schedules, zero bubble schedules, and
+  hardware jitter beyond the stated tolerance (default
+  1e-6 in the stated time units) are different policies
+  and need a different contract; this one states the two
+  policies above. Every violation found is named, not
+  just the first. Thin evidence (no revision, schedule,
+  stage or microbatch count, communication time, stage
+  times, activation bytes, events, or summaries, an event
+  without its stage, microbatch, phase, start, or end) is
+  unknown, not a pass, with the missing evidence named;
+  `verify_pipeline_parallel` returns pass, fail, or
+  unknown with the full violation list. Whether the
+  stated stage times are the times the hardware really
+  took, whether the activations held are the tensors the
+  forward pass really produced, and whether the optimizer
+  really waited for the stated step time are outside what
+  these numbers can settle; the report note says so. In
+  the seeded eval behind the tests, 300 seeded synthetic
+  geometries with clean traces pass 300 of 300, and an
+  understated bubble, an understated peak, a delayed
+  event, an early backward, an understated makespan, and
+  a revision mismatch are each detected in 300 of 300
+  cases. The eval times are synthetic, with no real model
+  and no GPU, and that limit is stated with the numbers.
+
 Each invariant is a predicate (`is_separated`, `schema_holds`,
 `leakage_free`, `unique_keys`, `point_in_time_ok`,
 `join_cardinality`, `dedupe_ok`, `idempotent_ok`,
@@ -1004,7 +1069,7 @@ Each invariant is a predicate (`is_separated`, `schema_holds`,
 `lag_ok`, `category_drift_ok`, `nucleus_ok`,
 `constrained_decoding_ok`, `lora_merge_ok`,
 `speculative_decoding_ok`, `prefix_cache_ok`,
-`moe_routing_ok`),
+`moe_routing_ok`, `pipeline_parallel_ok`),
 a contract
 factory for `check()`
 (`separation_contract`, `schema_contract`, `leakage_contract`,
@@ -1021,7 +1086,8 @@ factory for `check()`
 `constrained_decoding_contract`,
 `lora_merge_contract`,
 `speculative_decoding_contract`,
-`prefix_cache_contract`, `moe_routing_contract`),
+`prefix_cache_contract`, `moe_routing_contract`,
+`pipeline_parallel_contract`),
 and a direct checker for data you already have
 (`check_separation`, `check_schema`, `check_leakage`,
 `check_unique`, `check_point_in_time`, `check_join`,
@@ -1034,7 +1100,8 @@ and a direct checker for data you already have
 `check_rolling`, `check_lag`, `check_category_drift`, `check_nucleus`,
 `check_constrained_decoding`, `check_lora_merge`,
 `check_speculative_decoding`,
-`check_prefix_cache`, `check_moe_routing`).
+`check_prefix_cache`, `check_moe_routing`,
+`check_pipeline_parallel`).
 `drift_stats` gives the
 per-column PSI, bin
 shares, and quantile shifts without a verdict, the way
@@ -1047,7 +1114,8 @@ shares, and quantile shifts without a verdict, the way
 `nucleus_stats`, `constrained_decoding_stats`,
 `lora_merge_stats`,
 `speculative_decoding_stats`,
-`prefix_cache_stats`, and `moe_routing_stats` give their
+`prefix_cache_stats`, `moe_routing_stats`, and
+`pipeline_parallel_stats` give their
 arithmetic.
 Direct checks return verdict TESTED with the row count: exact
 over these rows, silent about tomorrow's.
@@ -1578,7 +1646,7 @@ If you use this software, please cite it:
 @software{holds2026,
   author = {Kumbar, Prateek Kumar},
   title = {holds: contracts for Python data code},
-  version = {0.28.0},
+  version = {0.29.0},
   year = {2026},
   url = {https://github.com/prateekkumbar4546/holds}
 }
