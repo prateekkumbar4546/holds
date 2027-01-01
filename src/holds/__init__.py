@@ -90,7 +90,14 @@ residual norm(max(0, p minus q)) with later draft tokens
 discarded, a bonus token from the target when every draft
 token is accepted, emitted tokens equal to the accepted
 prefix plus one, positions consecutive across rounds, and
-thin evidence is unknown).
+thin evidence is unknown), and prefix cache (a paged KV
+cache snapshot where block tokens equal the request tokens
+at that position, the same prefix lives in one physical
+block under a consistent hash chain, reference counts
+recompute from the live requests, hits form a leading
+prefix of full blocks with cached tokens recomputing from
+them, only unreferenced blocks are evicted, and thin
+evidence is unknown).
 
 Standard library only. Runs on a laptop.
 """
@@ -192,6 +199,11 @@ from .frames import (
     speculative_decoding_stats,
     check_speculative_decoding,
     verify_speculative_decoding,
+    prefix_cache_contract,
+    prefix_cache_ok,
+    prefix_cache_stats,
+    check_prefix_cache,
+    verify_prefix_cache,
     lora_merge_stats,
     check_lora_merge,
     verify_lora_merge,
@@ -218,7 +230,7 @@ from .frames import (
     separation_contract,
 )
 
-__version__ = "0.26.0"
+__version__ = "0.27.0"
 __all__ = [
     "Contract",
     "ContractViolation",
@@ -336,6 +348,11 @@ __all__ = [
     "speculative_decoding_stats",
     "check_speculative_decoding",
     "verify_speculative_decoding",
+    "prefix_cache_contract",
+    "prefix_cache_ok",
+    "prefix_cache_stats",
+    "check_prefix_cache",
+    "verify_prefix_cache",
     "join_cardinality",
     "join_contract",
     "check_join",

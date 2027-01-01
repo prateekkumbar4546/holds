@@ -1,7 +1,7 @@
 """Seeded-bug benchmark: can contract checking catch plausible but
 wrong implementations?
 
-Sixty-nine buggy variants: twelve of the case-study components,
+Seventy-two buggy variants: twelve of the case-study components,
 each the kind of mistake a fast implementation makes (rounding
 the wrong way, sorting away the median anchor, dropping a chunk
 boundary row, and so on), three batch transforms that drift
@@ -50,7 +50,10 @@ merged weight instead of restoring the base, and three
 speculative decoding traces that accept a rejected draft
 token anyway, resample a rejection from outside the
 residual distribution, or emit a draft token discarded
-after a rejection. Each
+after a rejection, and three prefix cache snapshots that
+store a shared prefix twice, let a reference count drift
+from the live requests, or evict a block still in use.
+Each
 variant is checked against the same contract as the correct
 version. Detection means a concrete counterexample was found.
 
@@ -75,6 +78,7 @@ from holds import (Contract, check, check_as_of_join,
                    check_constrained_decoding,
                    check_lora_merge,
                    check_speculative_decoding,
+                   check_prefix_cache,
                    check_lag, check_nucleus, check_reconciliation,
                    check_rolling,
                    check_schema_evolution, ints,
@@ -124,6 +128,12 @@ from dataframe_contracts import (CHECKOUT_RULES, CHECKOUTS,
                                  publish_readings,
                                  publish_shipments,
                                  merge_lora_adapter,
+                                 build_prefix_cache,
+                                 PREFIX_BLOCK_SIZE,
+                                 PREFIX_CAPACITY_BLOCKS,
+                                 PREFIX_MODEL_REVISION,
+                                 PREFIX_SPEC,
+                                 PREFIX_TOKENIZER_REVISION,
                                  run_speculative_decoding,
                                  SPEC_DRAFT_REVISION,
                                  SPEC_GAMMA, SPEC_SPEC,
@@ -153,6 +163,7 @@ NUCLEUS_CONTRACT = truncate_nucleus.__contract__
 CONSTRAINED_CONTRACT = apply_grammar_mask.__contract__
 LORA_CONTRACT = merge_lora_adapter.__contract__
 SPEC_CONTRACT = run_speculative_decoding.__contract__
+PREFIX_CONTRACT = build_prefix_cache.__contract__
 
 
 def cap_rounds_up(equity, bps):
@@ -897,6 +908,42 @@ def spec_report(transform):
         SPEC_TOKENIZER_REVISION, SPEC_GAMMA)
 
 
+def prefix_stores_prefix_twice(spec):
+    # The shared first block is stored again under a new
+    # id, so the prefix the cache exists to share is held
+    # twice and its reference count is split.
+    import copy
+    out = build_prefix_cache(spec)
+    extra = copy.deepcopy(out["blocks"][0])
+    extra["block_id"] = 99
+    extra["ref_count"] = 0
+    out["blocks"].append(extra)
+    return out
+
+
+def prefix_ref_count_drifts(spec):
+    # The shared block count is one above the live
+    # references, so it can never be evicted.
+    out = build_prefix_cache(spec)
+    out["blocks"][0]["ref_count"] += 1
+    return out
+
+
+def prefix_evicts_in_use(spec):
+    # A block every live request reads is evicted.
+    out = build_prefix_cache(spec)
+    out["evictions"] = [{"block_id": 0, "ref_count": 0}]
+    return out
+
+
+def prefix_report(transform):
+    import copy
+    return check_prefix_cache(
+        transform(copy.deepcopy(PREFIX_SPEC)),
+        PREFIX_MODEL_REVISION, PREFIX_TOKENIZER_REVISION,
+        PREFIX_BLOCK_SIZE, PREFIX_CAPACITY_BLOCKS)
+
+
 def lag_report(transform):
     rows = [dict(row) for row in SALES_DAYS]
     return check_lag(
@@ -1150,6 +1197,15 @@ VARIANTS = [
     ("speculative emits discarded token",
      spec_emits_discarded, SPEC_CONTRACT,
      lambda: spec_report(spec_emits_discarded)),
+    ("prefix stores prefix twice",
+     prefix_stores_prefix_twice, PREFIX_CONTRACT,
+     lambda: prefix_report(prefix_stores_prefix_twice)),
+    ("prefix ref count drifts",
+     prefix_ref_count_drifts, PREFIX_CONTRACT,
+     lambda: prefix_report(prefix_ref_count_drifts)),
+    ("prefix evicts in use",
+     prefix_evicts_in_use, PREFIX_CONTRACT,
+     lambda: prefix_report(prefix_evicts_in_use)),
 ]
 
 

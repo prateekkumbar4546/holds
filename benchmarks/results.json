@@ -1,6 +1,6 @@
 {
-  "caught": 69,
-  "total": 69,
+  "caught": 72,
+  "total": 72,
   "variants": [
     {
       "variant": "cap rounds up",
@@ -1943,6 +1943,80 @@
             "round": 1,
             "start_position": 12,
             "expected_start_position": 13
+          }
+        ],
+        "missing_evidence": []
+      }
+    },
+    {
+      "variant": "prefix stores prefix twice",
+      "detected": true,
+      "verdict": "FAILED",
+      "cases_run": 3,
+      "counterexample": {
+        "kind": "duplicate_prefix_block",
+        "reason": "prefix cache: the same prefix is stored in more than one physical block, so the sharing the cache exists for did not happen and the reference count is split across copies",
+        "block_ids": [
+          "0",
+          "99"
+        ],
+        "prefix_hash": "3154104775",
+        "violation_count": 1,
+        "violations": [
+          {
+            "kind": "duplicate_prefix_block",
+            "reason": "prefix cache: the same prefix is stored in more than one physical block, so the sharing the cache exists for did not happen and the reference count is split across copies",
+            "block_ids": [
+              "0",
+              "99"
+            ],
+            "prefix_hash": "3154104775"
+          }
+        ],
+        "missing_evidence": []
+      }
+    },
+    {
+      "variant": "prefix ref count drifts",
+      "detected": true,
+      "verdict": "FAILED",
+      "cases_run": 3,
+      "counterexample": {
+        "kind": "ref_count_mismatch",
+        "reason": "prefix cache: stated ref_count does not equal the number of live request references in the snapshot, so the block either leaks or can be freed while read",
+        "block_id": "0",
+        "ref_count": 4,
+        "references": 3,
+        "violation_count": 1,
+        "violations": [
+          {
+            "kind": "ref_count_mismatch",
+            "reason": "prefix cache: stated ref_count does not equal the number of live request references in the snapshot, so the block either leaks or can be freed while read",
+            "block_id": "0",
+            "ref_count": 4,
+            "references": 3
+          }
+        ],
+        "missing_evidence": []
+      }
+    },
+    {
+      "variant": "prefix evicts in use",
+      "detected": true,
+      "verdict": "FAILED",
+      "cases_run": 3,
+      "counterexample": {
+        "kind": "evicting_in_use_block",
+        "reason": "prefix cache: an evicted block is still referenced by a live request in the snapshot",
+        "block_id": "0",
+        "references": 3,
+        "violation_count": 1,
+        "violations": [
+          {
+            "kind": "evicting_in_use_block",
+            "reason": "prefix cache: an evicted block is still referenced by a live request in the snapshot",
+            "block_id": "0",
+            "references": 3
           }
         ],
         "missing_evidence": []

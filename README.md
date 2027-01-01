@@ -89,7 +89,7 @@ It is deliberately honest about limits:
 4. CSV field round trip: quoting then decoding is identity,
    including commas, quotes, and line breaks.
 
-`examples/dataframe_contracts.py` adds twenty-three dataframe shaped
+`examples/dataframe_contracts.py` adds twenty-four dataframe shaped
 components over plain dict rows: group split (no group on both
 sides), time split (train strictly before the cutoff), feature
 selection (no target, no forbidden columns, nothing dropped), a
@@ -133,11 +133,14 @@ speculative decoding rounds published only while each
 draft token is accepted exactly when its uniform draw
 sits below min(1, p over q), a rejection is resampled
 from the residual, and an all accepted round adds its
-bonus token.
+bonus token, and a paged prefix cache snapshot published
+only while each shared prefix lives in one physical block
+with reference counts and cache hits that recompute from
+the live requests.
 
 ## Seeded-bug benchmark
 
-`benchmarks/seeded_bugs.py` runs sixty-nine plausible but wrong
+`benchmarks/seeded_bugs.py` runs seventy-two plausible but wrong
 implementations against the same contracts: rounding the wrong
 way, float money math, sorting away the median anchor, dropping a
 chunk boundary, a batch shifted by a unit change, order ids cast
@@ -170,8 +173,10 @@ over rank or leaving the adapter active after merging or
 unmerging to the merged weight instead of the base, a
 speculative decoding trace accepting a rejected draft
 token or resampling a rejection from outside the residual
-or emitting a discarded draft token, and similar.
-Current result: 69 of 69 caught, each with a concrete
+or emitting a discarded draft token, a prefix cache
+storing a shared prefix twice or letting a reference
+count drift or evicting a block still in use, and similar.
+Current result: 72 of 72 caught, each with a concrete
 counterexample. Results in `benchmarks/results.json`.
 
 One honest note from building it: the first quantile contract
@@ -871,6 +876,63 @@ over plain dict rows, no dataframe library needed:
   synthetic, with no real model and no GPU, and that
   limit is stated with the numbers.
 
+- Prefix (KV) cache: a paged cache snapshot where every
+  block holds exactly the request tokens at its position,
+  so reusing a block for a different prompt fails naming
+  the request, position, and expected tokens. The same
+  prefix must live in one physical block: two blocks with
+  the same prefix hash fail as a duplicated prefix, blocks
+  with different parents or tokens sharing a hash fail as
+  a collision, and the same parent and tokens under two
+  hashes fail as inconsistent, because a later lookup
+  would miss a resident block. Each block parent hash
+  must be the previous block hash in every request that
+  uses it, with None for a first block; hash identity is
+  judged over full blocks only, since a partial block
+  hash is provisional while the block can still grow.
+  Reference counts must recompute from the live requests
+  in the snapshot, so a count that leaks a block forever
+  or frees one still being read fails naming both
+  numbers. Cache hits must form a leading prefix of full
+  blocks, cached tokens must recompute as the leading hit
+  blocks times the block size, and computed tokens as
+  the rest, so a hit claimed past a miss or in the middle
+  of a block fails. Only full blocks are shareable in
+  the stated paged model: a partial block held by two
+  requests, sitting idle in the cache, or claimed as a
+  hit fails, and a shared block stated writable fails,
+  because one request could append into another prefix
+  instead of copying on write. Evictions must state a
+  reference count of zero and name a block no live
+  request references and the snapshot no longer holds.
+  The snapshot is pinned to the stated model and
+  tokenizer revisions, block size, and capacity, and
+  holding more blocks than capacity fails. Every
+  violation found is named, not just the first. Thin
+  evidence (no revision, block size, capacity, blocks,
+  requests, or evictions field, a block without its id,
+  tokens, reference count, or hashes, a request without
+  its id, tokens, blocks, or cached and computed counts,
+  a block entry without its hit flag, an eviction without
+  its reference count) is unknown, not a pass, with the
+  missing evidence named; `verify_prefix_cache` returns
+  pass, fail, or unknown with the full violation list.
+  Whether the tensors inside a block are the ones the
+  model actually computed for those tokens, whether a
+  block flagged as a hit was really resident before the
+  request arrived rather than computed and relabelled,
+  and whether the stated hashes came from the hash
+  function the engine claims are outside what these
+  numbers can settle; the report note says so. In the
+  seeded eval behind the tests, 300 seeded synthetic
+  snapshots with shared prefixes pass 300 of 300, and a
+  flipped block token, a duplicated prefix block, a
+  drifting reference count, an eviction of a block in
+  use, overstated cached tokens, and a revision mismatch
+  are each detected in 300 of 300 cases. The eval tokens
+  are synthetic, with no real model, no GPU, and no real
+  KV tensors, and that limit is stated with the numbers.
+
 Each invariant is a predicate (`is_separated`, `schema_holds`,
 `leakage_free`, `unique_keys`, `point_in_time_ok`,
 `join_cardinality`, `dedupe_ok`, `idempotent_ok`,
@@ -881,7 +943,8 @@ Each invariant is a predicate (`is_separated`, `schema_holds`,
 `schema_evolution_ok`, `as_of_join_ok`, `rolling_ok`,
 `lag_ok`, `category_drift_ok`, `nucleus_ok`,
 `constrained_decoding_ok`, `lora_merge_ok`,
-`speculative_decoding_ok`), a contract
+`speculative_decoding_ok`, `prefix_cache_ok`),
+a contract
 factory for `check()`
 (`separation_contract`, `schema_contract`, `leakage_contract`,
 `unique_contract`, `point_in_time_contract`, `join_contract`,
@@ -896,7 +959,8 @@ factory for `check()`
 `category_drift_contract`, `nucleus_contract`,
 `constrained_decoding_contract`,
 `lora_merge_contract`,
-`speculative_decoding_contract`),
+`speculative_decoding_contract`,
+`prefix_cache_contract`),
 and a direct checker for data you already have
 (`check_separation`, `check_schema`, `check_leakage`,
 `check_unique`, `check_point_in_time`, `check_join`,
@@ -908,7 +972,8 @@ and a direct checker for data you already have
 `check_schema_evolution`, `check_as_of_join`,
 `check_rolling`, `check_lag`, `check_category_drift`, `check_nucleus`,
 `check_constrained_decoding`, `check_lora_merge`,
-`check_speculative_decoding`).
+`check_speculative_decoding`,
+`check_prefix_cache`).
 `drift_stats` gives the
 per-column PSI, bin
 shares, and quantile shifts without a verdict, the way
@@ -919,8 +984,9 @@ shares, and quantile shifts without a verdict, the way
 `schema_evolution_stats`, `as_of_join_stats`,
 `rolling_stats`, `lag_stats`, `category_drift_stats`,
 `nucleus_stats`, `constrained_decoding_stats`,
-`lora_merge_stats`, and
-`speculative_decoding_stats` give their
+`lora_merge_stats`,
+`speculative_decoding_stats`, and
+`prefix_cache_stats` give their
 arithmetic.
 Direct checks return verdict TESTED with the row count: exact
 over these rows, silent about tomorrow's.
@@ -1451,7 +1517,7 @@ If you use this software, please cite it:
 @software{holds2026,
   author = {Kumbar, Prateek Kumar},
   title = {holds: contracts for Python data code},
-  version = {0.26.0},
+  version = {0.27.0},
   year = {2026},
   url = {https://github.com/prateekkumbar4546/holds}
 }

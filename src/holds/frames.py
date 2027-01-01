@@ -165,6 +165,22 @@ when they slip:
   the adapter is not still active after the merge, so
   serving cannot apply the update twice. Thin evidence
   is unknown, not a pass.
+- speculative decoding: a draft token is accepted
+  exactly when its uniform draw sits below min(1, p
+  over q), a rejection is resampled from the residual
+  norm(max(0, p minus q)) with later draft tokens
+  discarded, and an all accepted round adds a bonus
+  token from the target, so emitted tokens are the
+  accepted prefix plus one. Thin evidence is unknown,
+  not a pass.
+- prefix (KV) cache: block tokens equal the request
+  tokens at that position, the same prefix lives in one
+  physical block under a consistent hash chain,
+  reference counts recompute from the live requests,
+  hits form a leading prefix of full blocks with cached
+  tokens recomputing from them, and only unreferenced
+  blocks are evicted. Thin evidence is unknown, not a
+  pass.
 - deduplication and idempotency: a dedupe keeps exactly the
   stated occurrence of each key, in order, with its payload
   untouched, and no distinct row dropped or invented. A pipeline
@@ -12998,5 +13014,1003 @@ def check_speculative_decoding(
         f"acceptance_rate={stats['acceptance_rate']} "
         f"emitted={stats['emitted_tokens']} "
         f"tokens_per_round={stats['tokens_per_round']} "
+        f"violations={stats['violations']}")
+    return report
+
+
+# Prefix (KV) cache contracts.
+#
+# A paged prefix cache stores the key and value tensors for a
+# prompt prefix in fixed size blocks, keyed by a hash chain: each
+# block hash covers its parent hash and its own tokens, so two
+# prompts that share a prefix share the physical blocks, counted
+# once and held by a reference count, and a later prompt that
+# repeats the prefix skips recomputing those tokens. That is the
+# whole saving, and every part of it can break quietly. Reusing a
+# block whose tokens are not the request tokens at that position
+# serves attention over a different prompt. Storing the same
+# prefix in two physical blocks wastes the memory the cache was
+# meant to save and splits the reference count, so one copy can
+# be evicted while the other still looks live. A reference count
+# that disagrees with the live requests either leaks blocks that
+# can never be evicted or frees blocks still being read. Evicting
+# a block a request still references corrupts that request.
+# Claiming cached tokens past the first miss, or in the middle of
+# a block, overstates the hit and skips tokens nobody computed.
+# Sharing a partial block is unsafe in the paged model stated
+# here, because a partial block can still grow: only full blocks
+# are cacheable and shareable, and a partial block belongs to
+# exactly one live request. A shared block left writable lets one
+# request append into another request's prefix.
+#
+# The record is a snapshot stating the model and tokenizer
+# revisions, the block size, and the capacity in blocks, the
+# physical blocks (id, token ids, reference count, prefix hash,
+# parent hash, and whether the block is writable), the live
+# requests (id, token ids, the blocks in position order with a
+# cache hit flag per block, and the cached and computed token
+# counts), and the evictions since the last snapshot (block id
+# and its reference count at eviction). The hash algorithm itself
+# is not imposed: the audit checks that the stated hashes are
+# consistent, meaning the same parent and tokens always carry
+# the same hash, different parents or tokens never share one,
+# each block parent hash is the previous block hash in every
+# request that uses it, and the first block parent is None.
+# Hash identity is judged over full blocks only: a partial
+# block hash is provisional, since the block can still grow
+# and its hash with it, and no lookup may return it. A
+# reference count must equal the number of live request
+# references in the snapshot, so the snapshot has to state every
+# live request for the count to mean anything.
+#
+# Verdicts name the evidence honestly. A record that breaks a
+# stated rule is a violation, and every violation found is named,
+# not just the first. Missing evidence (no revision, block size,
+# capacity, blocks, requests, or evictions field, a block without
+# its id, tokens, reference count, or hashes, a request without
+# its id, tokens, blocks, or cached and computed counts, a block
+# entry without its hit flag, an eviction without its reference
+# count) is unknown, not a pass. Malformed records (a bool where
+# a token belongs, a negative token id, a block longer than the
+# block size, a duplicated block or request id, a reference to a
+# block the snapshot does not hold) fail, because a record that
+# cannot be read is not thin evidence, it is wrong. Whether the
+# tensors inside a block are the ones the model actually computed
+# for those tokens, whether a block flagged as a hit was really
+# resident before the request arrived rather than computed and
+# relabelled, and whether the stated hashes came from the hash
+# function the engine claims are outside what these numbers can
+# settle; the report note says so.
+
+
+def _prefix_id_ok(value):
+    return (isinstance(value, int)
+            and not isinstance(value, bool) and value >= 0) \
+        or (isinstance(value, str) and bool(value))
+
+
+def _prefix_hash_ok(value):
+    return (isinstance(value, int)
+            and not isinstance(value, bool)) \
+        or (isinstance(value, str) and bool(value))
+
+
+def _prefix_tokens_ok(value):
+    return isinstance(value, (list, tuple)) and bool(value) \
+        and all(isinstance(token, int)
+                and not isinstance(token, bool)
+                and token >= 0 for token in value)
+
+
+def _validate_prefix_args(model_revision, tokenizer_revision,
+                          block_size, capacity_blocks):
+    for label, value in (
+            ("model_revision", model_revision),
+            ("tokenizer_revision", tokenizer_revision)):
+        if not _is_token(value):
+            raise ValueError(
+                f"{label} must be a non-empty string or "
+                f"an int, got {value!r}; the snapshot is "
+                "pinned to it, so it has to name a "
+                "revision")
+    for label, value in (("block_size", block_size),
+                         ("capacity_blocks",
+                          capacity_blocks)):
+        if isinstance(value, bool) \
+                or not isinstance(value, int) or value <= 0:
+            raise ValueError(
+                f"{label} must be a positive int, "
+                f"got {value!r}")
+
+
+def _prefix_scan(record, model_revision, tokenizer_revision,
+                 block_size, capacity_blocks):
+    violations = []
+    missing = []
+
+    def violate(kind, reason, **fields):
+        violations.append(
+            {"kind": kind,
+             "reason": "prefix cache: " + reason,
+             **fields})
+
+    def miss(what, **fields):
+        entry = what
+        if fields:
+            entry = what + " (" + ", ".join(
+                f"{key}={value!r}"
+                for key, value in fields.items()) + ")"
+        if entry not in missing:
+            missing.append(entry)
+
+    stats = {
+        "blocks": 0,
+        "capacity_blocks": capacity_blocks,
+        "block_size": block_size,
+        "requests": 0,
+        "request_tokens": 0,
+        "cached_tokens": 0,
+        "computed_tokens": 0,
+        "cache_hit_rate": None,
+        "block_references": 0,
+        "shared_blocks": 0,
+        "idle_blocks": 0,
+        "evictions": 0,
+        "utilization": None,
+    }
+    if not isinstance(record, dict):
+        violate("malformed_record",
+                "record is not a dict stating the snapshot",
+                record_type=type(record).__name__)
+        return violations, missing, stats
+
+    pinned = (
+        ("model_revision", model_revision,
+         "model_revision_mismatch",
+         "blocks were computed by a different model "
+         "revision than the one stated, so reusing them "
+         "serves another model's tensors"),
+        ("tokenizer_revision", tokenizer_revision,
+         "tokenizer_revision_mismatch",
+         "snapshot was recorded under a different "
+         "tokenizer revision than the one stated, so "
+         "its token ids do not name the same text"),
+    )
+    for field, stated, kind, reason in pinned:
+        if field not in record:
+            miss(f"no {field}, so the snapshot cannot be "
+                 "pinned to the stated value")
+        elif record[field] != stated:
+            violate(kind, reason,
+                    **{field: repr(record[field]),
+                       "stated_" + field: repr(stated)})
+    for field, stated, kind in (
+            ("block_size", block_size,
+             "block_size_mismatch"),
+            ("capacity_blocks", capacity_blocks,
+             "capacity_mismatch")):
+        if field not in record:
+            miss(f"no {field}, so the stated value "
+                 "cannot be checked")
+        elif record[field] != stated \
+                or isinstance(record[field], bool):
+            violate(kind,
+                    f"record states a different {field} "
+                    "than the one stated",
+                    **{field: repr(record[field]),
+                       "stated_" + field: stated})
+
+    blocks = record.get("blocks")
+    if "blocks" not in record or blocks == []:
+        miss("no blocks, so no physical block can be "
+             "audited")
+        blocks = []
+    elif not isinstance(blocks, (list, tuple)):
+        violate("malformed_record",
+                "blocks is not a list of block entries",
+                blocks_type=type(blocks).__name__)
+        blocks = []
+    requests = record.get("requests")
+    if "requests" not in record or requests == []:
+        miss("no requests, so no reference count or "
+             "cache hit can be recomputed")
+        requests = []
+    elif not isinstance(requests, (list, tuple)):
+        violate("malformed_record",
+                "requests is not a list of request entries",
+                requests_type=type(requests).__name__)
+        requests = []
+    evictions = record.get("evictions")
+    if "evictions" not in record:
+        miss("no evictions field, so whether anything "
+             "was evicted while still referenced is "
+             "unstated; state an empty list when nothing "
+             "was evicted")
+        evictions = []
+    elif not isinstance(evictions, (list, tuple)):
+        violate("malformed_record",
+                "evictions is not a list of eviction "
+                "entries",
+                evictions_type=type(evictions).__name__)
+        evictions = []
+    stats["blocks"] = len(blocks)
+    stats["requests"] = len(requests)
+    stats["evictions"] = len(evictions)
+    stats["utilization"] = len(blocks) / capacity_blocks
+    if len(blocks) > capacity_blocks:
+        violate("capacity_exceeded",
+                "snapshot holds more physical blocks than "
+                "the stated capacity, so the cache is "
+                "overcommitted",
+                blocks=len(blocks),
+                capacity_blocks=capacity_blocks)
+
+    # Physical blocks, keyed by repr so 1 and "1" stay distinct.
+    by_id = {}
+    for b_index, entry in enumerate(blocks):
+        if not isinstance(entry, dict):
+            violate("malformed_block",
+                    "block entry is not a dict stating "
+                    "the block",
+                    block_index=b_index)
+            continue
+        block_id = entry.get("block_id")
+        if "block_id" not in entry:
+            miss("block has no block_id, so requests "
+                 "cannot name it",
+                 block_index=b_index)
+            continue
+        if not _prefix_id_ok(block_id):
+            violate("malformed_block",
+                    "block_id is not a non-negative int "
+                    "or a non-empty string",
+                    block_index=b_index,
+                    block_id=repr(block_id))
+            continue
+        if repr(block_id) in by_id:
+            violate("duplicate_block_id",
+                    "two physical blocks state the same "
+                    "block_id, so a reference to it names "
+                    "neither one",
+                    block_id=repr(block_id),
+                    block_index=b_index)
+            continue
+        parsed = {"block_id": block_id, "tokens": None,
+                  "ref_count": None, "prefix_hash": None,
+                  "parent_hash": None, "has_parent": False,
+                  "writable": None, "references": 0}
+        by_id[repr(block_id)] = parsed
+        if "token_ids" not in entry:
+            miss("block has no token_ids, so what it "
+                 "holds is unstated",
+                 block_id=repr(block_id))
+        elif not _prefix_tokens_ok(entry["token_ids"]):
+            violate("malformed_block",
+                    "token_ids is not a non-empty list "
+                    "of non-negative int token ids",
+                    block_id=repr(block_id))
+        elif len(entry["token_ids"]) > block_size:
+            violate("block_too_long",
+                    "block holds more tokens than the "
+                    "stated block size",
+                    block_id=repr(block_id),
+                    tokens=len(entry["token_ids"]),
+                    block_size=block_size)
+            parsed["tokens"] = list(entry["token_ids"])
+        else:
+            parsed["tokens"] = list(entry["token_ids"])
+        if "ref_count" not in entry:
+            miss("block has no ref_count, so whether it "
+                 "may be evicted is unstated",
+                 block_id=repr(block_id))
+        elif isinstance(entry["ref_count"], bool) \
+                or not isinstance(entry["ref_count"], int) \
+                or entry["ref_count"] < 0:
+            violate("malformed_block",
+                    "ref_count is not a non-negative int",
+                    block_id=repr(block_id),
+                    ref_count=repr(entry["ref_count"]))
+        else:
+            parsed["ref_count"] = entry["ref_count"]
+        if "prefix_hash" not in entry:
+            miss("block has no prefix_hash, so its place "
+                 "in the hash chain is unstated",
+                 block_id=repr(block_id))
+        elif not _prefix_hash_ok(entry["prefix_hash"]):
+            violate("malformed_block",
+                    "prefix_hash is not an int or a "
+                    "non-empty string",
+                    block_id=repr(block_id),
+                    prefix_hash=repr(entry["prefix_hash"]))
+        else:
+            parsed["prefix_hash"] = entry["prefix_hash"]
+        if "parent_hash" not in entry:
+            miss("block has no parent_hash, so the "
+                 "prefix it extends is unstated; state "
+                 "None for a first block",
+                 block_id=repr(block_id))
+        elif entry["parent_hash"] is not None \
+                and not _prefix_hash_ok(
+                    entry["parent_hash"]):
+            violate("malformed_block",
+                    "parent_hash is not None, an int, or "
+                    "a non-empty string",
+                    block_id=repr(block_id),
+                    parent_hash=repr(entry["parent_hash"]))
+        else:
+            parsed["parent_hash"] = entry["parent_hash"]
+            parsed["has_parent"] = True
+        if "writable" in entry:
+            if not isinstance(entry["writable"], bool):
+                violate("malformed_block",
+                        "writable is not a bool",
+                        block_id=repr(block_id),
+                        writable=repr(entry["writable"]))
+            else:
+                parsed["writable"] = entry["writable"]
+
+    # Hash chain consistency and one physical block per prefix.
+    by_hash = {}
+    by_prefix = {}
+    for parsed in by_id.values():
+        if parsed["prefix_hash"] is None:
+            continue
+        if parsed["tokens"] is not None \
+                and len(parsed["tokens"]) < block_size:
+            # Provisional hash on a block that can still
+            # grow; it is not a cache key yet.
+            continue
+        by_hash.setdefault(
+            repr(parsed["prefix_hash"]), []).append(parsed)
+        if parsed["has_parent"] \
+                and parsed["tokens"] is not None:
+            key = (repr(parsed["parent_hash"]),
+                   tuple(parsed["tokens"]))
+            by_prefix.setdefault(key, []).append(parsed)
+    for group in by_hash.values():
+        if len(group) < 2:
+            continue
+        ids = [repr(p["block_id"]) for p in group]
+        violate("duplicate_prefix_block",
+                "the same prefix is stored in more than "
+                "one physical block, so the sharing the "
+                "cache exists for did not happen and the "
+                "reference count is split across copies",
+                block_ids=ids,
+                prefix_hash=repr(group[0]["prefix_hash"]))
+        shapes = {(repr(p["parent_hash"]),
+                   tuple(p["tokens"]))
+                  for p in group
+                  if p["has_parent"]
+                  and p["tokens"] is not None}
+        if len(shapes) > 1:
+            violate("prefix_hash_collision",
+                    "blocks with different parents or "
+                    "tokens state the same prefix_hash, "
+                    "so a lookup by hash can return a "
+                    "block for a different prompt",
+                    block_ids=ids,
+                    prefix_hash=repr(
+                        group[0]["prefix_hash"]))
+    for group in by_prefix.values():
+        hashes = {repr(p["prefix_hash"]) for p in group}
+        if len(group) > 1 and len(hashes) > 1:
+            violate("prefix_hash_inconsistent",
+                    "blocks with the same parent and "
+                    "tokens state different prefix "
+                    "hashes, so a later lookup for this "
+                    "prefix will miss a block that is "
+                    "already resident",
+                    block_ids=[repr(p["block_id"])
+                               for p in group],
+                    prefix_hashes=sorted(hashes))
+
+    # Live requests: token conservation per position, the hash
+    # chain along the request, hits as a leading prefix only,
+    # and cached and computed counts that recompute.
+    seen_requests = set()
+    for r_index, entry in enumerate(requests):
+        if not isinstance(entry, dict):
+            violate("malformed_request",
+                    "request entry is not a dict stating "
+                    "the request",
+                    request_index=r_index)
+            continue
+        request_id = entry.get("request_id")
+        if "request_id" not in entry:
+            miss("request has no request_id, so its "
+                 "blocks cannot be attributed",
+                 request_index=r_index)
+            request_id = r_index
+        elif not _prefix_id_ok(request_id):
+            violate("malformed_request",
+                    "request_id is not a non-negative int "
+                    "or a non-empty string",
+                    request_index=r_index,
+                    request_id=repr(request_id))
+        elif repr(request_id) in seen_requests:
+            violate("duplicate_request_id",
+                    "two live requests state the same "
+                    "request_id",
+                    request_id=repr(request_id),
+                    request_index=r_index)
+        seen_requests.add(repr(request_id))
+
+        tokens = entry.get("token_ids")
+        tokens_ok = _prefix_tokens_ok(tokens)
+        if "token_ids" not in entry:
+            miss("request has no token_ids, so what its "
+                 "blocks must hold is unstated",
+                 request_id=repr(request_id))
+            tokens = []
+        elif not tokens_ok:
+            violate("malformed_request",
+                    "token_ids is not a non-empty list "
+                    "of non-negative int token ids",
+                    request_id=repr(request_id))
+            tokens = []
+        else:
+            tokens = list(tokens)
+            stats["request_tokens"] += len(tokens)
+
+        entries = entry.get("blocks")
+        if "blocks" not in entry:
+            miss("request has no blocks, so which "
+                 "physical blocks it reads is unstated",
+                 request_id=repr(request_id))
+            entries = []
+        elif not isinstance(entries, (list, tuple)):
+            violate("malformed_request",
+                    "blocks is not a list of block "
+                    "entries in position order",
+                    request_id=repr(request_id))
+            entries = []
+        if tokens and entries:
+            expected_blocks = -(-len(tokens) // block_size)
+            if len(entries) != expected_blocks:
+                violate("block_count_mismatch",
+                        "request holds a number of blocks "
+                        "other than its token count "
+                        "divided by the block size, "
+                        "rounded up",
+                        request_id=repr(request_id),
+                        blocks=len(entries),
+                        expected_blocks=expected_blocks,
+                        tokens=len(tokens),
+                        block_size=block_size)
+
+        leading_hits = 0
+        hits_known = bool(entries)
+        seen_miss = False
+        seen_blocks = set()
+        previous = None
+        for position, item in enumerate(entries):
+            if isinstance(item, dict):
+                if "block_id" not in item:
+                    miss("request block entry has no "
+                         "block_id",
+                         request_id=repr(request_id),
+                         position=position)
+                    previous = None
+                    continue
+                block_id = item["block_id"]
+                if "cache_hit" not in item:
+                    miss("request block entry has no "
+                         "cache_hit flag, so whether its "
+                         "tokens were computed or reused "
+                         "is unstated",
+                         request_id=repr(request_id),
+                         position=position)
+                    hit = None
+                elif not isinstance(item["cache_hit"],
+                                    bool):
+                    violate("malformed_request",
+                            "cache_hit is not a bool",
+                            request_id=repr(request_id),
+                            position=position,
+                            cache_hit=repr(
+                                item["cache_hit"]))
+                    hit = None
+                else:
+                    hit = item["cache_hit"]
+            else:
+                block_id = item
+                miss("request block entry has no "
+                     "cache_hit flag, so whether its "
+                     "tokens were computed or reused is "
+                     "unstated",
+                     request_id=repr(request_id),
+                     position=position)
+                hit = None
+            if hit is None:
+                hits_known = False
+            if hit is True:
+                if seen_miss:
+                    violate("hit_after_miss",
+                            "a cache hit follows a miss in "
+                            "the same request, but a hit "
+                            "is a prefix: once a block is "
+                            "computed, every later block "
+                            "extends a prefix that was not "
+                            "resident as stated",
+                            request_id=repr(request_id),
+                            position=position,
+                            block_id=repr(block_id))
+                elif position == leading_hits:
+                    leading_hits += 1
+            elif hit is False:
+                seen_miss = True
+            if not _prefix_id_ok(block_id) \
+                    or repr(block_id) not in by_id:
+                violate("unknown_block",
+                        "request references a block the "
+                        "snapshot does not hold",
+                        request_id=repr(request_id),
+                        position=position,
+                        block_id=repr(block_id))
+                previous = None
+                continue
+            if repr(block_id) in seen_blocks:
+                violate("block_reused_in_request",
+                        "the same physical block appears "
+                        "twice in one request, so it "
+                        "would have to hold two different "
+                        "positions at once",
+                        request_id=repr(request_id),
+                        position=position,
+                        block_id=repr(block_id))
+            seen_blocks.add(repr(block_id))
+            parsed = by_id[repr(block_id)]
+            parsed["references"] += 1
+            stats["block_references"] += 1
+            if tokens and parsed["tokens"] is not None:
+                start = position * block_size
+                expected = tokens[start:start + block_size]
+                if parsed["tokens"] != expected:
+                    violate("block_token_mismatch",
+                            "block tokens are not the "
+                            "request tokens at this "
+                            "position, so reusing it "
+                            "serves attention over a "
+                            "different prompt",
+                            request_id=repr(request_id),
+                            position=position,
+                            block_id=repr(block_id),
+                            expected_tokens=expected,
+                            actual_tokens=parsed["tokens"])
+            if hit is True and parsed["tokens"] is not None \
+                    and len(parsed["tokens"]) < block_size:
+                violate("partial_cache_hit",
+                        "a partial block is claimed as a "
+                        "cache hit, but only full blocks "
+                        "are cacheable in the stated "
+                        "paged model",
+                        request_id=repr(request_id),
+                        position=position,
+                        block_id=repr(block_id),
+                        tokens=len(parsed["tokens"]),
+                        block_size=block_size)
+            if parsed["has_parent"]:
+                if position == 0:
+                    if parsed["parent_hash"] is not None:
+                        violate("parent_hash_mismatch",
+                                "first block of a request "
+                                "states a parent hash, but "
+                                "a first block extends no "
+                                "prefix and its parent is "
+                                "None",
+                                request_id=repr(request_id),
+                                position=position,
+                                block_id=repr(block_id),
+                                parent_hash=repr(
+                                    parsed["parent_hash"]))
+                elif previous is not None \
+                        and previous["prefix_hash"] \
+                        is not None \
+                        and parsed["parent_hash"] \
+                        != previous["prefix_hash"]:
+                    violate("parent_hash_mismatch",
+                            "block parent hash is not the "
+                            "previous block prefix hash in "
+                            "this request, so the block "
+                            "extends a different prefix "
+                            "than the one before it",
+                            request_id=repr(request_id),
+                            position=position,
+                            block_id=repr(block_id),
+                            parent_hash=repr(
+                                parsed["parent_hash"]),
+                            expected_parent_hash=repr(
+                                previous["prefix_hash"]))
+            previous = parsed
+
+        cached = entry.get("cached_tokens")
+        computed = entry.get("computed_tokens")
+        for field, value in (("cached_tokens", cached),
+                             ("computed_tokens", computed)):
+            if field not in entry:
+                miss(f"request has no {field}, so the "
+                     "hit it claims cannot be recomputed",
+                     request_id=repr(request_id))
+            elif isinstance(value, bool) \
+                    or not isinstance(value, int) \
+                    or value < 0:
+                violate("malformed_request",
+                        f"{field} is not a non-negative "
+                        "int",
+                        request_id=repr(request_id),
+                        **{field: repr(value)})
+        if isinstance(cached, int) \
+                and not isinstance(cached, bool) \
+                and cached >= 0:
+            stats["cached_tokens"] += cached
+            if tokens and cached > len(tokens):
+                violate("cached_exceeds_request",
+                        "cached_tokens is larger than the "
+                        "request itself",
+                        request_id=repr(request_id),
+                        cached_tokens=cached,
+                        tokens=len(tokens))
+            if entries and hits_known and cached \
+                    != leading_hits * block_size:
+                violate("cached_tokens_mismatch",
+                        "cached_tokens does not recompute "
+                        "as the leading cache hit blocks "
+                        "times the block size, so the "
+                        "claimed hit is not the hit the "
+                        "blocks state",
+                        request_id=repr(request_id),
+                        cached_tokens=cached,
+                        leading_hit_blocks=leading_hits,
+                        block_size=block_size,
+                        expected_cached_tokens=(
+                            leading_hits * block_size))
+        if isinstance(computed, int) \
+                and not isinstance(computed, bool) \
+                and computed >= 0:
+            stats["computed_tokens"] += computed
+            if tokens and isinstance(cached, int) \
+                    and not isinstance(cached, bool) \
+                    and computed != len(tokens) - cached:
+                violate("computed_tokens_mismatch",
+                        "computed_tokens does not "
+                        "recompute as request tokens "
+                        "minus cached tokens",
+                        request_id=repr(request_id),
+                        computed_tokens=computed,
+                        tokens=len(tokens),
+                        cached_tokens=cached,
+                        expected_computed_tokens=(
+                            len(tokens) - cached))
+
+    # Reference counts against the live references, sharing
+    # rules for partial and writable blocks.
+    for parsed in by_id.values():
+        references = parsed["references"]
+        ref_count = parsed["ref_count"]
+        if references > 1:
+            stats["shared_blocks"] += 1
+        if references == 0:
+            stats["idle_blocks"] += 1
+        if ref_count is not None and requests \
+                and ref_count != references:
+            violate("ref_count_mismatch",
+                    "stated ref_count does not equal the "
+                    "number of live request references in "
+                    "the snapshot, so the block either "
+                    "leaks or can be freed while read",
+                    block_id=repr(parsed["block_id"]),
+                    ref_count=ref_count,
+                    references=references)
+        holders = max(references, ref_count or 0)
+        if parsed["tokens"] is not None \
+                and len(parsed["tokens"]) < block_size:
+            if holders > 1:
+                violate("shared_partial_block",
+                        "a partial block is held by more "
+                        "than one request, but a partial "
+                        "block can still grow and only "
+                        "full blocks are shareable in the "
+                        "stated paged model",
+                        block_id=repr(parsed["block_id"]),
+                        tokens=len(parsed["tokens"]),
+                        block_size=block_size,
+                        holders=holders)
+            elif holders == 0:
+                violate("partial_cached_block",
+                        "a partial block sits in the "
+                        "cache with no live request, but "
+                        "only full blocks are cacheable "
+                        "in the stated paged model",
+                        block_id=repr(parsed["block_id"]),
+                        tokens=len(parsed["tokens"]),
+                        block_size=block_size)
+        if holders > 1 and parsed["writable"] is True:
+            violate("shared_block_writable",
+                    "a block shared by more than one "
+                    "request is stated writable, so one "
+                    "request can append into another "
+                    "request's prefix instead of copying "
+                    "on write",
+                    block_id=repr(parsed["block_id"]),
+                    holders=holders)
+
+    # Evictions: only an unreferenced block may leave, and an
+    # evicted block is gone from the snapshot.
+    seen_evictions = set()
+    for e_index, entry in enumerate(evictions):
+        if isinstance(entry, dict):
+            if "block_id" not in entry:
+                miss("eviction has no block_id",
+                     eviction_index=e_index)
+                continue
+            block_id = entry["block_id"]
+            if "ref_count" not in entry:
+                miss("eviction has no ref_count, so "
+                     "whether the block was still "
+                     "referenced when evicted is unstated",
+                     block_id=repr(block_id))
+                evicted_ref = None
+            elif isinstance(entry["ref_count"], bool) \
+                    or not isinstance(entry["ref_count"],
+                                      int) \
+                    or entry["ref_count"] < 0:
+                violate("malformed_eviction",
+                        "eviction ref_count is not a "
+                        "non-negative int",
+                        block_id=repr(block_id),
+                        ref_count=repr(entry["ref_count"]))
+                evicted_ref = None
+            else:
+                evicted_ref = entry["ref_count"]
+        else:
+            block_id = entry
+            miss("eviction has no ref_count, so whether "
+                 "the block was still referenced when "
+                 "evicted is unstated",
+                 block_id=repr(block_id))
+            evicted_ref = None
+        if not _prefix_id_ok(block_id):
+            violate("malformed_eviction",
+                    "evicted block_id is not a "
+                    "non-negative int or a non-empty "
+                    "string",
+                    eviction_index=e_index,
+                    block_id=repr(block_id))
+            continue
+        if repr(block_id) in seen_evictions:
+            violate("duplicate_eviction",
+                    "the same block is evicted twice",
+                    block_id=repr(block_id))
+        seen_evictions.add(repr(block_id))
+        if evicted_ref is not None and evicted_ref != 0:
+            violate("evicting_referenced_block",
+                    "a block was evicted while its "
+                    "reference count was above zero",
+                    block_id=repr(block_id),
+                    ref_count=evicted_ref)
+        if repr(block_id) in by_id:
+            parsed = by_id[repr(block_id)]
+            if parsed["references"] > 0:
+                violate("evicting_in_use_block",
+                        "an evicted block is still "
+                        "referenced by a live request in "
+                        "the snapshot",
+                        block_id=repr(block_id),
+                        references=parsed["references"])
+            else:
+                violate("evicted_block_present",
+                        "an evicted block is still "
+                        "present in the snapshot, so the "
+                        "eviction did not free it",
+                        block_id=repr(block_id))
+
+    if stats["request_tokens"]:
+        stats["cache_hit_rate"] = (
+            stats["cached_tokens"]
+            / stats["request_tokens"])
+    return violations, missing, stats
+
+
+def _prefix_verdict(record, model_revision,
+                    tokenizer_revision, block_size,
+                    capacity_blocks):
+    _validate_prefix_args(model_revision, tokenizer_revision,
+                          block_size, capacity_blocks)
+    violations, missing, stats = _prefix_scan(
+        record, model_revision, tokenizer_revision,
+        block_size, capacity_blocks)
+    if violations:
+        verdict = "fail"
+    elif missing:
+        verdict = "unknown"
+    else:
+        verdict = "pass"
+    stats = {**stats,
+             "violations": len(violations),
+             "missing_evidence": list(missing)}
+    return verdict, violations, missing, stats
+
+
+def verify_prefix_cache(record, model_revision,
+                        tokenizer_revision, block_size,
+                        capacity_blocks):
+    """Verify a prefix (KV) cache snapshot, naming every
+    violation found.
+
+    Returns a dict with ``verdict`` (``"pass"``, ``"fail"``, or
+    ``"unknown"`` on thin evidence), ``violations`` (one entry
+    per broken rule, with the block and request named),
+    ``missing_evidence`` (what the record does not state, which
+    is why an unknown is not a pass), and ``stats``. The record
+    states the model and tokenizer revisions, block size, and
+    capacity in blocks, the physical blocks (id, token ids,
+    reference count, prefix hash, parent hash, writable flag),
+    the live requests (id, token ids, blocks in position order
+    with a cache hit flag each, cached and computed token
+    counts), and the evictions (block id and reference count at
+    eviction, an empty list when nothing was evicted). Block
+    tokens must equal the request tokens at that position, the
+    same prefix must live in one physical block with a
+    consistent hash chain, reference counts must recompute from
+    the live requests, hits must form a leading prefix of full
+    blocks with cached tokens recomputing from them, and only
+    unreferenced blocks may be evicted. Bad arguments (a
+    non-positive block size or capacity) raise ValueError
+    instead of stating nothing."""
+    verdict, violations, missing, stats = _prefix_verdict(
+        record, model_revision, tokenizer_revision,
+        block_size, capacity_blocks)
+    return {"verdict": verdict,
+            "violations": violations,
+            "missing_evidence": missing,
+            "stats": stats}
+
+
+def prefix_cache_ok(record, model_revision,
+                    tokenizer_revision, block_size,
+                    capacity_blocks):
+    """Predicate form: (True, None) only when the snapshot
+    passes with full evidence. A fail returns (False,
+    counterexample) carrying every violation; an unknown on
+    thin evidence also returns False, with the missing
+    evidence named, because a contract that passes on no
+    evidence proves nothing. Use ``verify_prefix_cache`` when
+    pass, fail, and unknown must stay distinct."""
+    verdict, violations, missing, stats = _prefix_verdict(
+        record, model_revision, tokenizer_revision,
+        block_size, capacity_blocks)
+    if verdict == "pass":
+        return True, None
+    if verdict == "fail":
+        first = violations[0]
+        return False, {
+            **first,
+            "violation_count": len(violations),
+            "violations": violations,
+            "missing_evidence": missing,
+        }
+    return False, {
+        "reason": "prefix cache: insufficient evidence "
+                  "to settle the statement (unknown, "
+                  "not a pass)",
+        "kind": "insufficient_evidence",
+        "missing_evidence": missing,
+        "violations": [],
+    }
+
+
+def prefix_cache_stats(record, model_revision,
+                       tokenizer_revision, block_size,
+                       capacity_blocks):
+    """Prefix cache arithmetic over a snapshot, without a
+    verdict: block, capacity, and request counts, request,
+    cached, and computed token counts, the cache hit rate over
+    request tokens, block references, shared and idle block
+    counts, evictions, capacity utilization, and the violation
+    and missing evidence counts. Raises ValueError for bad
+    arguments; use ``verify_prefix_cache`` for the named
+    violations."""
+    _, _, _, stats = _prefix_verdict(
+        record, model_revision, tokenizer_revision,
+        block_size, capacity_blocks)
+    return stats
+
+
+def prefix_cache_contract(model_revision, tokenizer_revision,
+                          block_size, capacity_blocks,
+                          name="prefix_cache"):
+    """Contract for fn(spec, ...) -> snapshot record, where
+    the output record must pass the prefix cache statement
+    with full evidence; an unknown on thin evidence fails the
+    contract, since check() passing on no evidence would prove
+    nothing. The statement is snapshotted when the contract is
+    built, so later mutation cannot rewrite it, and a
+    self-contradicting statement raises ValueError there
+    instead of failing every check later. The input must be a
+    dict stating a non-empty requests list; that precondition
+    is what lets check() shrink a counterexample without
+    shrinking it into a malformed input that fails for the
+    wrong reason."""
+    _validate_prefix_args(model_revision, tokenizer_revision,
+                          block_size, capacity_blocks)
+    snapshot = copy.deepcopy(
+        (model_revision, tokenizer_revision, block_size,
+         capacity_blocks))
+
+    def requires(spec, *rest):
+        return isinstance(spec, dict) \
+            and isinstance(spec.get("requests"), list) \
+            and bool(spec["requests"])
+
+    def ensures(*args):
+        result = args[-1]
+        if not isinstance(result, dict):
+            return False
+        ok, _ = prefix_cache_ok(result, *snapshot)
+        return ok
+
+    return Contract(requires=requires, ensures=ensures,
+                    name=name)
+
+
+def check_prefix_cache(record, model_revision,
+                       tokenizer_revision, block_size,
+                       capacity_blocks):
+    """Exact prefix cache check over a snapshot you already
+    have. Verdict TESTED is a pass with full evidence over
+    these requests, FAILED names every violation in the
+    counterexample, and UNKNOWN means the record states too
+    little to settle the statement (no revision, block size,
+    capacity, blocks, requests, or evictions field, a block
+    without its id, tokens, reference count, or hashes, a
+    request without its id, tokens, blocks, or cached and
+    computed counts, a block entry without its hit flag, or
+    an eviction without its reference count), with the
+    missing evidence named instead of a pass dressed as
+    proof."""
+    verdict, violations, missing, stats = _prefix_verdict(
+        record, model_revision, tokenizer_revision,
+        block_size, capacity_blocks)
+    report = Report(
+        function="check_prefix_cache",
+        verdict={"pass": Verdict.TESTED,
+                 "fail": Verdict.FAILED,
+                 "unknown": Verdict.UNKNOWN}[verdict],
+        cases_run=stats["requests"])
+    if verdict == "fail":
+        report.counterexample = {
+            **violations[0],
+            "violation_count": len(violations),
+            "violations": violations,
+            "missing_evidence": missing,
+        }
+    elif verdict == "unknown":
+        report.counterexample = {
+            "reason": "prefix cache: insufficient "
+                      "evidence to settle the statement "
+                      "(unknown, not a pass)",
+            "kind": "insufficient_evidence",
+            "missing_evidence": missing,
+        }
+    report.notes.append(
+        "exact over the snapshot given; whether the "
+        "tensors inside a block are the ones the model "
+        "actually computed for those tokens, whether a "
+        "block flagged as a hit was really resident "
+        "before the request arrived rather than computed "
+        "and relabelled, and whether the stated hashes "
+        "came from the hash function the engine claims "
+        "are outside what these numbers can settle, and "
+        "later snapshots are not covered")
+    report.notes.append(
+        f"prefix cache: requests={stats['requests']} "
+        f"blocks={stats['blocks']} "
+        f"capacity={stats['capacity_blocks']} "
+        f"cached={stats['cached_tokens']} "
+        f"request_tokens={stats['request_tokens']} "
+        f"cache_hit_rate={stats['cache_hit_rate']} "
+        f"shared_blocks={stats['shared_blocks']} "
+        f"evictions={stats['evictions']} "
         f"violations={stats['violations']}")
     return report

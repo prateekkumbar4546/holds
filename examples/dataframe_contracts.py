@@ -13,7 +13,9 @@ and a grammar constrained decoding trace whose mask runs
 before sampling, and a LoRA adapter merged into a base
 model at alpha over rank scaling, and speculative decoding
 rounds whose acceptance, residual resampling, and bonus
-token keep the output target distributed, checked with
+token keep the output target distributed, and a paged
+prefix cache whose shared blocks, reference counts, and
+cache hits recompute from the live requests, checked with
 holds.frames.
 
 The split functions are ordinary code. The contract next to each
@@ -36,6 +38,7 @@ from holds import (aggregation_contract, as_of_join_contract,
                    nucleus_contract, ordering_contract,
                    rolling_contract,
                    speculative_decoding_contract,
+                   prefix_cache_contract,
                    reconciliation_contract,
                    schema_evolution_contract,
                    separation_contract)
@@ -1472,4 +1475,146 @@ def run_speculative_decoding(spec: dict):
         "mode": "sampling",
         "gamma": spec["gamma"],
         "rounds": rounds,
+    }
+
+
+# Prefix (KV) cache with a shared system prompt. Three
+# requests open with the same four tokens, two of them share
+# the next four as well, and each ends with its own partial
+# block. The builder stores each full prefix block once,
+# keyed by its parent hash and tokens, counts references
+# across the live requests, and flags a block as a cache hit
+# only when it was already resident before the request
+# started, so hits form a leading prefix and cached tokens
+# recompute from them. Partial blocks are never shared and
+# stay writable by their one request; full blocks are not
+# writable, so a later append copies on write instead of
+# writing into a shared prefix.
+PREFIX_MODEL_REVISION = "model-v7"
+PREFIX_TOKENIZER_REVISION = "tok-v3"
+PREFIX_BLOCK_SIZE = 4
+PREFIX_CAPACITY_BLOCKS = 16
+PREFIX_SPEC = {
+    "model_revision": PREFIX_MODEL_REVISION,
+    "tokenizer_revision": PREFIX_TOKENIZER_REVISION,
+    "block_size": PREFIX_BLOCK_SIZE,
+    "capacity_blocks": PREFIX_CAPACITY_BLOCKS,
+    "requests": [
+        {"request_id": "req-1",
+         "token_ids": [10, 11, 12, 13, 20, 21, 22, 23,
+                       30, 31]},
+        {"request_id": "req-2",
+         "token_ids": [10, 11, 12, 13, 20, 21, 22, 23,
+                       40, 41, 42]},
+        {"request_id": "req-3",
+         "token_ids": [10, 11, 12, 13, 50, 51]},
+    ],
+    "evictions": [],
+}
+
+_prefix_cache = prefix_cache_contract(
+    PREFIX_MODEL_REVISION, PREFIX_TOKENIZER_REVISION,
+    PREFIX_BLOCK_SIZE, PREFIX_CAPACITY_BLOCKS,
+    name="build_prefix_cache")
+
+
+def _prefix_ensures(spec, result):
+    # The contract judges the snapshot it is handed, so a
+    # builder that rewrites the requests and then audits the
+    # rewrite would pass. Conservation of the stated
+    # revisions, geometry, and request tokens is the other
+    # half, as in the examples above.
+    if not isinstance(result, dict):
+        return False
+    for field in ("model_revision", "tokenizer_revision",
+                  "block_size", "capacity_blocks"):
+        if result.get(field) != spec.get(field):
+            return False
+    given = spec.get("requests") or []
+    produced = result.get("requests")
+    if not isinstance(produced, list) \
+            or len(produced) != len(given):
+        return False
+    for source, entry in zip(given, produced):
+        if entry.get("request_id") \
+                != source.get("request_id"):
+            return False
+        if entry.get("token_ids") \
+                != source.get("token_ids"):
+            return False
+    return _prefix_cache.ensures(spec, result)
+
+
+@contract(requires=_prefix_cache.requires,
+          ensures=_prefix_ensures,
+          name="build_prefix_cache")
+def build_prefix_cache(spec: dict):
+    """Allocate a paged prefix cache snapshot for the stated
+    requests: each full block is stored once under its
+    parent hash and tokens and shared by reference count, a
+    block resident before a request started is flagged a
+    cache hit, partial tail blocks stay private and
+    writable, and cached and computed token counts state
+    what the hits saved. The contract fails naming each
+    violation when a prefix is stored twice, a reference
+    count drifts from the live requests, a hit is claimed
+    past a miss, or a block still in use is evicted."""
+    block_size = spec["block_size"]
+    blocks = []
+    resident = {}
+    requests = []
+    for source in spec["requests"]:
+        tokens = list(source["token_ids"])
+        entries = []
+        parent_hash = None
+        leading_hits = 0
+        still_leading = True
+        for start in range(0, len(tokens), block_size):
+            chunk = tokens[start:start + block_size]
+            prefix_hash = zlib.crc32(
+                repr((parent_hash, chunk)).encode())
+            key = (parent_hash, tuple(chunk))
+            # Only full blocks are resident for reuse; a
+            # partial tail belongs to this request alone.
+            if len(chunk) == block_size \
+                    and key in resident:
+                block = resident[key]
+                hit = True
+            else:
+                block = {
+                    "block_id": len(blocks),
+                    "token_ids": list(chunk),
+                    "ref_count": 0,
+                    "prefix_hash": prefix_hash,
+                    "parent_hash": parent_hash,
+                    "writable": len(chunk) < block_size,
+                }
+                blocks.append(block)
+                if len(chunk) == block_size:
+                    resident[key] = block
+                hit = False
+            block["ref_count"] += 1
+            if hit and still_leading:
+                leading_hits += 1
+            else:
+                still_leading = False
+            entries.append({"block_id": block["block_id"],
+                            "cache_hit": hit})
+            parent_hash = prefix_hash
+        cached = leading_hits * block_size
+        requests.append({
+            "request_id": source["request_id"],
+            "token_ids": tokens,
+            "blocks": entries,
+            "cached_tokens": cached,
+            "computed_tokens": len(tokens) - cached,
+        })
+    return {
+        "model_revision": spec["model_revision"],
+        "tokenizer_revision": spec["tokenizer_revision"],
+        "block_size": block_size,
+        "capacity_blocks": spec["capacity_blocks"],
+        "blocks": blocks,
+        "requests": requests,
+        "evictions": list(spec.get("evictions") or []),
     }

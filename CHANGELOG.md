@@ -1,5 +1,77 @@
 # Changelog
 
+## 0.27.0
+
+- Prefix (KV) cache contracts in `holds.frames`:
+  `verify_prefix_cache`, `prefix_cache_ok`,
+  `prefix_cache_stats`, `prefix_cache_contract`, and
+  `check_prefix_cache` verify a paged prefix cache
+  snapshot against stated model and tokenizer revisions,
+  block size, and capacity in blocks. Every block must
+  hold exactly the request tokens at its position, so
+  reusing a block for a different prompt fails naming the
+  request, position, and expected tokens. The same
+  prefix must live in one physical block: two blocks
+  with the same prefix hash fail as a duplicated prefix,
+  different parents or tokens under one hash fail as a
+  collision, and the same parent and tokens under two
+  hashes fail as inconsistent. Each block parent hash
+  must be the previous block hash in every request that
+  uses it, with None for a first block; hash identity is
+  judged over full blocks only, since a partial block
+  hash is provisional while the block can still grow.
+  Reference counts must recompute from the live requests
+  in the snapshot. Cache hits must form a leading prefix
+  of full blocks, cached tokens must recompute as the
+  leading hit blocks times the block size, and computed
+  tokens as the rest. Only full blocks are shareable in
+  the stated paged model: a partial block held by two
+  requests, sitting idle in the cache, or claimed as a
+  hit fails, and a shared block stated writable fails.
+  Evictions must state a reference count of zero and
+  name a block no live request references and the
+  snapshot no longer holds, and holding more blocks than
+  capacity fails. Every violation found is named, not
+  just the first. Thin evidence (no revision, block
+  size, capacity, blocks, requests, or evictions field,
+  a block without its id, tokens, reference count, or
+  hashes, a request without its id, tokens, blocks, or
+  cached and computed counts, a block entry without its
+  hit flag, an eviction without its reference count)
+  returns unknown with the missing evidence named, never
+  a pass; malformed records (bool or negative token ids,
+  a block longer than the block size, duplicated block
+  or request ids, a reference to a block the snapshot
+  does not hold) fail. `prefix_cache_stats` reports
+  block, capacity, and request counts, request, cached,
+  and computed token counts, the cache hit rate, block
+  references, shared and idle block counts, evictions,
+  and capacity utilization, without a verdict. Whether
+  the tensors inside a block are the ones the model
+  actually computed for those tokens, whether a block
+  flagged as a hit was really resident before the
+  request arrived rather than computed and relabelled,
+  and whether the stated hashes came from the hash
+  function the engine claims are outside what these
+  numbers can settle; the report note says so.
+- Worked example: three requests sharing a four token
+  opening block, two of them sharing the next block as
+  well, each ending in a private partial block, in
+  `examples/dataframe_contracts.py`.
+- Seeded-bug benchmark: three prefix cache faults added
+  (storing a shared prefix twice, a reference count
+  drifting from the live requests, evicting a block
+  still in use), 72 of 72 caught. Seeded random eval in
+  the tests: 300 seeded synthetic snapshots with shared
+  prefixes pass 300 of 300, and a flipped block token, a
+  duplicated prefix block, a drifting reference count,
+  an eviction of a block in use, overstated cached
+  tokens, and a revision mismatch are each detected in
+  300 of 300 cases. The eval tokens are synthetic, with
+  no real model, no GPU, and no real KV tensors.
+- Tests: 653 total (56 new prefix cache tests), 4 SMT
+  tests skip when z3-solver is absent.
+
 ## 0.26.0
 
 - Speculative decoding contracts in `holds.frames`:
