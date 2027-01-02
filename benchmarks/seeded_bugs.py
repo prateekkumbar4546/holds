@@ -1,7 +1,7 @@
 """Seeded-bug benchmark: can contract checking catch plausible but
 wrong implementations?
 
-Seventy-eight buggy variants: twelve of the case-study components,
+Eighty-one buggy variants: twelve of the case-study components,
 each the kind of mistake a fast implementation makes (rounding
 the wrong way, sorting away the median anchor, dropping a chunk
 boundary row, and so on), three batch transforms that drift
@@ -60,7 +60,12 @@ route a token to an expert outside its top k, and three
 pipeline parallel traces that run a GPipe flush while
 naming 1F1B, state a bubble fraction of zero over a
 schedule full of idle time, or state half the peak held
-activations the trace really holds.
+activations the trace really holds, and three rollout
+weight sync records that leave one worker on the old
+version while the summary claims the fleet moved, admit
+a trajectory past the staleness bound, or relabel a
+trajectory with a version its worker had not applied
+when it started.
 Each
 variant is checked against the same contract as the correct
 version. Detection means a concrete counterexample was found.
@@ -89,6 +94,7 @@ from holds import (Contract, check, check_as_of_join,
                    check_prefix_cache,
                    check_moe_routing,
                    check_pipeline_parallel,
+                   check_rollout_weight_sync,
                    check_lag, check_nucleus, check_reconciliation,
                    check_rolling,
                    check_schema_evolution, ints,
@@ -141,6 +147,7 @@ from dataframe_contracts import (CHECKOUT_RULES, CHECKOUTS,
                                  build_prefix_cache,
                                  route_moe_tokens,
                                  build_pipeline_schedule,
+                                 build_rollout_weight_sync,
                                  PIPELINE_ACTIVATION_BYTES,
                                  PIPELINE_BACKWARD_TIMES,
                                  PIPELINE_COMM_TIME,
@@ -151,6 +158,15 @@ from dataframe_contracts import (CHECKOUT_RULES, CHECKOUTS,
                                  PIPELINE_SCHEDULE,
                                  PIPELINE_SPEC,
                                  PIPELINE_TOKENIZER_REVISION,
+                                 ROLLOUT_INITIAL_VERSION,
+                                 ROLLOUT_MAX_STALENESS,
+                                 ROLLOUT_MODEL_REVISION,
+                                 ROLLOUT_NUM_SHARDS,
+                                 ROLLOUT_NUM_WORKERS,
+                                 ROLLOUT_SYNC_MODE,
+                                 ROLLOUT_TOKENIZER_REVISION,
+                                 ROLLOUT_WEIGHT_BYTES,
+                                 ROLLOUT_WEIGHT_SYNC_SPEC,
                                  MOE_CAPACITY_FACTOR,
                                  MOE_MODEL_REVISION,
                                  MOE_NUM_EXPERTS, MOE_SPEC,
@@ -193,6 +209,7 @@ SPEC_CONTRACT = run_speculative_decoding.__contract__
 PREFIX_CONTRACT = build_prefix_cache.__contract__
 MOE_CONTRACT = route_moe_tokens.__contract__
 PIPELINE_CONTRACT = build_pipeline_schedule.__contract__
+ROLLOUT_CONTRACT = build_rollout_weight_sync.__contract__
 
 
 def cap_rounds_up(equity, bps):
@@ -1055,6 +1072,51 @@ def pipeline_report(transform):
         PIPELINE_BACKWARD_TIMES, PIPELINE_ACTIVATION_BYTES)
 
 
+def rollout_partial_apply(spec):
+    # One worker never moves to the new version, while
+    # the final version summary still claims it did.
+    out = build_rollout_weight_sync(spec)
+    sync = out["syncs"][-1]
+    sync["workers"][-1]["applied_version"] = \
+        sync["from_version"]
+    return out
+
+
+def rollout_admits_stale(spec):
+    # The trajectory past the staleness bound is
+    # admitted to the batch anyway.
+    out = build_rollout_weight_sync(spec)
+    for entry in out["trajectories"]:
+        if not entry["admitted"]:
+            entry["admitted"] = True
+    return out
+
+
+def rollout_relabels_trajectory(spec):
+    # A trajectory that started before the first sync
+    # is relabelled with the version its worker applied
+    # only after it started.
+    out = build_rollout_weight_sync(spec)
+    for entry in out["trajectories"]:
+        if entry["policy_version"] \
+                == spec["initial_version"] \
+                and entry["started_at"] == 3.0:
+            entry["policy_version"] = \
+                out["syncs"][0]["to_version"]
+    return out
+
+
+def rollout_report(transform):
+    import copy
+    return check_rollout_weight_sync(
+        transform(copy.deepcopy(ROLLOUT_WEIGHT_SYNC_SPEC)),
+        ROLLOUT_MODEL_REVISION,
+        ROLLOUT_TOKENIZER_REVISION, ROLLOUT_SYNC_MODE,
+        ROLLOUT_NUM_WORKERS, ROLLOUT_NUM_SHARDS,
+        ROLLOUT_WEIGHT_BYTES, ROLLOUT_MAX_STALENESS,
+        ROLLOUT_INITIAL_VERSION)
+
+
 def lag_report(transform):
     rows = [dict(row) for row in SALES_DAYS]
     return check_lag(
@@ -1337,6 +1399,16 @@ VARIANTS = [
      pipeline_peak_memory_halved, PIPELINE_CONTRACT,
      lambda: pipeline_report(
          pipeline_peak_memory_halved)),
+    ("rollout worker left behind",
+     rollout_partial_apply, ROLLOUT_CONTRACT,
+     lambda: rollout_report(rollout_partial_apply)),
+    ("rollout admits stale work",
+     rollout_admits_stale, ROLLOUT_CONTRACT,
+     lambda: rollout_report(rollout_admits_stale)),
+    ("rollout relabels trajectory",
+     rollout_relabels_trajectory, ROLLOUT_CONTRACT,
+     lambda: rollout_report(
+         rollout_relabels_trajectory)),
 ]
 
 

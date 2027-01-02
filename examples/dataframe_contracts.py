@@ -20,8 +20,11 @@ of experts routing whose top k assignments, renormalized
 gate weights, capacity admission, and expert loads
 recompute from the router probabilities, and a pipeline
 parallel schedule whose bubble fraction and peak held
-activations recompute from the stated stage times,
-checked with holds.frames.
+activations recompute from the stated stage times, and a
+rollout weight sync whose shard deliveries, worker
+applies, pinned trajectory versions, and staleness
+admission recompute from the stated syncs, checked with
+holds.frames.
 
 The split functions are ordinary code. The contract next to each
 one is the part a reviewer reads: no id, group, or time leakage
@@ -46,6 +49,7 @@ from holds import (aggregation_contract, as_of_join_contract,
                    prefix_cache_contract,
                    moe_routing_contract,
                    pipeline_parallel_contract,
+                   rollout_weight_sync_contract,
                    reconciliation_contract,
                    schema_evolution_contract,
                    separation_contract)
@@ -2020,4 +2024,227 @@ def build_pipeline_schedule(spec: dict):
             times[(stage, "backward", microbatch)][1]
             for stage in range(num_stages)
             for microbatch in range(num_microbatches)),
+    }
+
+
+# Rollout weight sync for reinforcement learning
+# post-training. Three rollout workers generate with
+# policy version 10 while the trainer steps to 12 and
+# then 15, each sync pushing four shards to every
+# worker. Under the async pinned policy a trajectory
+# that started before a sync finishes on the version it
+# started with, and only trajectories starting after a
+# worker applied the sync state the new version. One
+# trajectory generated at version 10 is admitted at
+# trainer step 13, past the stated staleness bound of
+# two, so it is dropped and counted dropped. The
+# builder states the syncs, shard deliveries, worker
+# applies, trajectories, and summaries recomputed from
+# them.
+ROLLOUT_MODEL_REVISION = "model-v7"
+ROLLOUT_TOKENIZER_REVISION = "tok-v3"
+ROLLOUT_SYNC_MODE = "async_pinned"
+ROLLOUT_NUM_WORKERS = 3
+ROLLOUT_NUM_SHARDS = 4
+ROLLOUT_WEIGHT_BYTES = 8000000
+ROLLOUT_MAX_STALENESS = 2
+ROLLOUT_INITIAL_VERSION = 10
+ROLLOUT_SYNC_VERSIONS = [12, 15]
+ROLLOUT_WEIGHT_SYNC_SPEC = {
+    "model_revision": ROLLOUT_MODEL_REVISION,
+    "tokenizer_revision": ROLLOUT_TOKENIZER_REVISION,
+    "sync_mode": ROLLOUT_SYNC_MODE,
+    "num_rollout_workers": ROLLOUT_NUM_WORKERS,
+    "num_shards": ROLLOUT_NUM_SHARDS,
+    "weight_bytes": ROLLOUT_WEIGHT_BYTES,
+    "max_staleness": ROLLOUT_MAX_STALENESS,
+    "initial_version": ROLLOUT_INITIAL_VERSION,
+    "sync_versions": list(ROLLOUT_SYNC_VERSIONS),
+}
+
+_rollout_weight_sync = rollout_weight_sync_contract(
+    ROLLOUT_MODEL_REVISION, ROLLOUT_TOKENIZER_REVISION,
+    ROLLOUT_SYNC_MODE, ROLLOUT_NUM_WORKERS,
+    ROLLOUT_NUM_SHARDS, ROLLOUT_WEIGHT_BYTES,
+    ROLLOUT_MAX_STALENESS, ROLLOUT_INITIAL_VERSION,
+    name="build_rollout_weight_sync")
+
+
+def _rollout_sync_ensures(spec, result):
+    # The contract judges the record it is handed, so a
+    # builder that rewrites the geometry and then audits
+    # the rewrite would pass. Conservation of the stated
+    # revisions and geometry is the other half, as in
+    # the examples above.
+    if not isinstance(result, dict):
+        return False
+    for field in ("model_revision", "tokenizer_revision",
+                  "sync_mode", "num_rollout_workers",
+                  "num_shards", "weight_bytes",
+                  "max_staleness", "initial_version"):
+        if result.get(field) != spec.get(field):
+            return False
+    # The sync statement is the one the spec states, so
+    # the same builder runs a barrier sync or a
+    # different fleet size under its own stated
+    # geometry.
+    statement = rollout_weight_sync_contract(
+        spec["model_revision"],
+        spec["tokenizer_revision"], spec["sync_mode"],
+        spec["num_rollout_workers"], spec["num_shards"],
+        spec["weight_bytes"], spec["max_staleness"],
+        spec["initial_version"])
+    return statement.ensures(spec, result)
+
+
+@contract(requires=_rollout_weight_sync.requires,
+          ensures=_rollout_sync_ensures,
+          name="build_rollout_weight_sync")
+def build_rollout_weight_sync(spec: dict):
+    """Build a rollout weight sync record: syncs chain
+    from the initial version to each stated sync
+    version, every worker receives every shard with the
+    trainer checksum and applies after its last shard
+    arrived, trajectories state the version their
+    worker had applied when they started, and admission
+    follows the staleness bound exactly, with the
+    summaries stated from the record. The contract
+    fails naming each violation when a worker applies
+    before its shards complete, a trajectory claims a
+    version before its worker applied it, or stale work
+    is admitted past the bound."""
+    num_workers = spec["num_rollout_workers"]
+    num_shards = spec["num_shards"]
+    weight_bytes = spec["weight_bytes"]
+    max_staleness = spec["max_staleness"]
+    shard_bytes = weight_bytes // num_shards
+    versions = [spec["initial_version"]] \
+        + list(spec["sync_versions"])
+    syncs = []
+    trajectories = []
+    next_id = 0
+    phase_start = 0.0
+    for phase, version in enumerate(versions):
+        # Two trajectories per worker in this phase,
+        # admitted one and two trainer steps after
+        # their policy version, capped by the stated
+        # staleness bound.
+        for worker in range(num_workers):
+            for offset, lag in (
+                    (0.0, min(1, max_staleness)),
+                    (1.0, min(2, max_staleness))):
+                trajectories.append({
+                    "trajectory_id": next_id,
+                    "worker": worker,
+                    "policy_version": version,
+                    "started_at": phase_start + offset,
+                    "finished_at":
+                        phase_start + offset + 3.0,
+                    "trainer_step_at_admission":
+                        version + lag,
+                    "admitted": True,
+                })
+                next_id += 1
+        if phase == 0:
+            # One trajectory admitted past the bound,
+            # stated dropped and counted dropped.
+            trajectories.append({
+                "trajectory_id": next_id,
+                "worker": 0,
+                "policy_version": version,
+                "started_at": phase_start,
+                "finished_at": phase_start + 2.0,
+                "trainer_step_at_admission":
+                    version + max_staleness + 1,
+                "admitted": False,
+            })
+            next_id += 1
+        if phase == len(versions) - 1:
+            break
+        target = versions[phase + 1]
+        sync_start = phase_start + 4.0
+        shards = []
+        workers = []
+        for worker in range(num_workers):
+            last_arrival = sync_start
+            for shard in range(num_shards):
+                arrived = sync_start \
+                    + 0.25 * (shard + 1) \
+                    + 0.1 * worker
+                last_arrival = max(last_arrival, arrived)
+                shards.append({
+                    "worker": worker,
+                    "shard": shard,
+                    "bytes": shard_bytes,
+                    "checksum":
+                        f"v{target}-shard{shard}",
+                    "received_at": arrived,
+                })
+            workers.append({
+                "worker": worker,
+                "applied_version": target,
+                "applied_at": last_arrival + 0.5,
+                "checksum": f"v{target}-full",
+            })
+        completed = max(entry["applied_at"]
+                        for entry in workers)
+        syncs.append({
+            "sync_id": phase,
+            "from_version": version,
+            "to_version": target,
+            "trainer_checksum": f"v{target}-full",
+            "trainer_shard_checksums": [
+                f"v{target}-shard{shard}"
+                for shard in range(num_shards)],
+            "started_at": sync_start,
+            "completed_at": completed,
+            "shards": shards,
+            "workers": workers,
+        })
+        if spec["sync_mode"] == "async_pinned":
+            # A trajectory that started before the sync
+            # finishes after it, pinned to the version
+            # it started with.
+            trajectories.append({
+                "trajectory_id": next_id,
+                "worker": 0,
+                "policy_version": version,
+                "started_at": sync_start - 1.0,
+                "finished_at": completed + 1.3,
+                "trainer_step_at_admission":
+                    version + min(2, max_staleness),
+                "admitted": True,
+            })
+            next_id += 1
+        phase_start = completed + 0.3
+    admitted = [entry for entry in trajectories
+                if entry["admitted"]]
+    staleness = [
+        entry["trainer_step_at_admission"]
+        - entry["policy_version"] for entry in admitted]
+    return {
+        "model_revision": spec["model_revision"],
+        "tokenizer_revision":
+            spec["tokenizer_revision"],
+        "sync_mode": spec["sync_mode"],
+        "num_rollout_workers": num_workers,
+        "num_shards": num_shards,
+        "weight_bytes": weight_bytes,
+        "max_staleness": max_staleness,
+        "initial_version": spec["initial_version"],
+        "syncs": syncs,
+        "trajectories": trajectories,
+        "sync_count": len(syncs),
+        "final_worker_versions":
+            [versions[-1]] * num_workers,
+        "admitted_trajectories": len(admitted),
+        "dropped_trajectories":
+            len(trajectories) - len(admitted),
+        "max_observed_staleness":
+            max(staleness) if staleness else 0,
+        "mean_admitted_staleness":
+            sum(staleness) / len(staleness)
+            if staleness else 0.0,
+        "total_bytes_transferred":
+            len(syncs) * num_workers * weight_bytes,
     }

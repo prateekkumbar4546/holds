@@ -1,5 +1,96 @@
 # Changelog
 
+## 0.30.0
+
+- Rollout weight sync contracts for reinforcement
+  learning post-training in `holds.frames`:
+  `verify_rollout_weight_sync`,
+  `rollout_weight_sync_ok`,
+  `rollout_weight_sync_stats`,
+  `rollout_weight_sync_contract`, and
+  `check_rollout_weight_sync` verify a declared sync
+  record against stated model and tokenizer revisions,
+  sync mode, rollout worker and shard counts, weight
+  bytes per worker, maximum staleness, and initial
+  version. A policy version is a trainer step count,
+  and syncs must chain from the initial version to
+  strictly newer versions without overlapping, so a
+  skipped or replayed version fails naming the sync.
+  Every worker must receive every shard exactly once,
+  the shard bytes for one shard index agreeing across
+  workers and summing per worker to the stated weight
+  bytes, with each shard checksum matching the trainer
+  checksum for that shard. A worker applies a sync
+  only after its last shard arrived and states the new
+  version and the trainer checksum when it applies,
+  and the sync completes when the last worker applies,
+  so applying before the shards complete and
+  generating with a mix of two versions, and one
+  worker left on the old version while the final
+  version summary claims the fleet moved, both fail
+  naming the worker. A trajectory must state the
+  policy version its worker had applied when it
+  started, so under the async pinned mode a trajectory
+  spanning a sync keeps the old version and
+  relabelling it with the new one fails, while under
+  the barrier mode no trajectory interval overlaps a
+  sync window. Admission is exact: a trajectory is
+  admitted exactly when the trainer step at admission
+  minus its policy version sits between zero and the
+  stated maximum staleness, so admitted stale work and
+  silently dropped fresh work both fail naming the
+  trajectory and its staleness. The sync count, final
+  version per worker, admitted and dropped counts,
+  largest and mean admitted staleness, and total bytes
+  transferred must recompute from the record. Partial
+  or delta weight updates, version schemes that are
+  not trainer step counts, and admission rules with
+  sampling or prioritization are different policies
+  and need a different contract. Every violation found
+  is named, not just the first. Thin evidence (no
+  revision, mode, worker or shard count, weight bytes,
+  staleness bound, initial version, syncs,
+  trajectories, or summaries, a sync without its
+  versions, checksums, times, shards, or workers, a
+  shard, worker, or trajectory without its fields)
+  returns unknown with the missing evidence named,
+  never a pass; malformed records (a duplicated or
+  missing shard, worker, or trajectory id, a worker or
+  shard outside the stated range, a bool where a count
+  belongs, a negative time, a trajectory ending before
+  it starts) fail. `rollout_weight_sync_stats` reports
+  sync, shard record, and trajectory counts, admitted
+  and dropped counts, final version per worker,
+  largest and mean admitted staleness, and total bytes
+  transferred, without a verdict. Whether the stated
+  checksums are the checksums of the tensors that
+  really moved, whether a worker really generated with
+  the version it states, and whether the trainer
+  really admitted the trajectories it states are
+  outside what these numbers can settle; the report
+  note says so.
+- Worked example: three rollout workers generating at
+  version 10 while the trainer steps to 12 and then
+  15, four shards per sync, one trajectory spanning
+  each sync pinned to the old version, and one stale
+  trajectory dropped past the staleness bound of two,
+  in `examples/dataframe_contracts.py`.
+- Seeded-bug benchmark: three rollout weight sync
+  faults added (one worker left on the old version,
+  stale work admitted past the bound, a trajectory
+  relabelled with a version its worker had not applied
+  when it started), 81 of 81 caught. Seeded random eval
+  in the tests: 300 seeded synthetic fleets with clean
+  records pass 300 of 300, and a partial apply, stale
+  work admitted, a wrong version claim, a flipped
+  shard checksum, understated bytes transferred, and a
+  revision mismatch are each detected in 300 of 300
+  cases. The eval versions, checksums, and times are
+  synthetic, with no real trainer, no real rollout
+  workers, and no GPU.
+- Tests: 787 total (37 new rollout weight sync
+  tests), 4 SMT tests skip when z3-solver is absent.
+
 ## 0.29.0
 
 - Pipeline parallel schedule contracts in

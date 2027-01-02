@@ -1,6 +1,6 @@
 {
-  "caught": 78,
-  "total": 78,
+  "caught": 81,
+  "total": 81,
   "variants": [
     {
       "variant": "cap rounds up",
@@ -3360,6 +3360,136 @@
             "stage": 3,
             "actual": "524288",
             "expected": 1048576
+          }
+        ],
+        "missing_evidence": []
+      }
+    },
+    {
+      "variant": "rollout worker left behind",
+      "detected": true,
+      "verdict": "FAILED",
+      "cases_run": 45,
+      "counterexample": {
+        "kind": "partial_apply",
+        "reason": "a worker states an applied version other than the sync target, so it keeps generating with older weights while the fleet summary claims it moved",
+        "sync_id": "1",
+        "worker": 2,
+        "expected": 15,
+        "actual": 12,
+        "violation_count": 2,
+        "violations": [
+          {
+            "kind": "partial_apply",
+            "reason": "a worker states an applied version other than the sync target, so it keeps generating with older weights while the fleet summary claims it moved",
+            "sync_id": "1",
+            "worker": 2,
+            "expected": 15,
+            "actual": 12
+          },
+          {
+            "kind": "final_versions_mismatch",
+            "reason": "stated final_worker_versions does not recompute from the worker applies, so a worker left on an old version is hidden",
+            "field": "final_worker_versions",
+            "actual": "[15, 15, 15]",
+            "expected": [
+              15,
+              15,
+              12
+            ]
+          }
+        ],
+        "missing_evidence": []
+      }
+    },
+    {
+      "variant": "rollout admits stale work",
+      "detected": true,
+      "verdict": "FAILED",
+      "cases_run": 45,
+      "counterexample": {
+        "kind": "admitted_stale",
+        "reason": "a trajectory is admitted past the stated staleness bound, so the update is off policy by more than the run admits",
+        "trajectory_id": "6",
+        "worker": 0,
+        "policy_version": 10,
+        "trainer_step_at_admission": 13,
+        "staleness": 3,
+        "max_staleness": 2,
+        "violation_count": 5,
+        "violations": [
+          {
+            "kind": "admitted_stale",
+            "reason": "a trajectory is admitted past the stated staleness bound, so the update is off policy by more than the run admits",
+            "trajectory_id": "6",
+            "worker": 0,
+            "policy_version": 10,
+            "trainer_step_at_admission": 13,
+            "staleness": 3,
+            "max_staleness": 2
+          },
+          {
+            "kind": "admitted_count_mismatch",
+            "reason": "stated admitted_trajectories does not recompute from the stated syncs and trajectories",
+            "field": "admitted_trajectories",
+            "actual": "20",
+            "expected": 21
+          },
+          {
+            "kind": "dropped_count_mismatch",
+            "reason": "stated dropped_trajectories does not recompute from the stated syncs and trajectories",
+            "field": "dropped_trajectories",
+            "actual": "1",
+            "expected": 0
+          },
+          {
+            "kind": "max_staleness_mismatch",
+            "reason": "stated max_observed_staleness does not recompute from the stated syncs and trajectories",
+            "field": "max_observed_staleness",
+            "actual": "2",
+            "expected": 3
+          },
+          {
+            "kind": "mean_staleness_mismatch",
+            "reason": "stated mean_admitted_staleness does not recompute from the stated syncs and trajectories",
+            "field": "mean_admitted_staleness",
+            "actual": "1.55",
+            "expected": 1.619047619047619
+          }
+        ],
+        "missing_evidence": []
+      }
+    },
+    {
+      "variant": "rollout relabels trajectory",
+      "detected": true,
+      "verdict": "FAILED",
+      "cases_run": 45,
+      "counterexample": {
+        "kind": "policy_version_not_active",
+        "reason": "a trajectory states a policy version its worker had not applied when the trajectory started, so its tokens are scored against a policy that did not produce them",
+        "trajectory_id": "7",
+        "worker": 0,
+        "expected": 10,
+        "actual": 12,
+        "started_at": 3.0,
+        "violation_count": 2,
+        "violations": [
+          {
+            "kind": "policy_version_not_active",
+            "reason": "a trajectory states a policy version its worker had not applied when the trajectory started, so its tokens are scored against a policy that did not produce them",
+            "trajectory_id": "7",
+            "worker": 0,
+            "expected": 10,
+            "actual": 12,
+            "started_at": 3.0
+          },
+          {
+            "kind": "mean_staleness_mismatch",
+            "reason": "stated mean_admitted_staleness does not recompute from the stated syncs and trajectories",
+            "field": "mean_admitted_staleness",
+            "actual": "1.55",
+            "expected": 1.45
           }
         ],
         "missing_evidence": []

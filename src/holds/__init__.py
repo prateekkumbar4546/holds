@@ -111,7 +111,14 @@ stage and its activation or gradient dependencies allow,
 and the makespan, idle time, bubble fraction, peak in
 flight microbatches, and peak activation bytes recompute
 from the stated stage times, and thin evidence is
-unknown).
+unknown), and rollout weight sync for reinforcement
+learning post-training (syncs chain from the initial
+version to strictly newer versions, every rollout worker
+receives every weight shard with the trainer checksum
+and applies only after its last shard arrived, a
+trajectory states the policy version its worker had
+applied when it started, admission matches the stated
+staleness bound exactly, and thin evidence is unknown).
 
 Standard library only. Runs on a laptop.
 """
@@ -228,6 +235,11 @@ from .frames import (
     pipeline_parallel_stats,
     check_pipeline_parallel,
     verify_pipeline_parallel,
+    rollout_weight_sync_contract,
+    rollout_weight_sync_ok,
+    rollout_weight_sync_stats,
+    check_rollout_weight_sync,
+    verify_rollout_weight_sync,
     lora_merge_stats,
     check_lora_merge,
     verify_lora_merge,
@@ -254,7 +266,7 @@ from .frames import (
     separation_contract,
 )
 
-__version__ = "0.29.0"
+__version__ = "0.30.0"
 __all__ = [
     "Contract",
     "ContractViolation",
@@ -387,6 +399,11 @@ __all__ = [
     "pipeline_parallel_stats",
     "check_pipeline_parallel",
     "verify_pipeline_parallel",
+    "rollout_weight_sync_contract",
+    "rollout_weight_sync_ok",
+    "rollout_weight_sync_stats",
+    "check_rollout_weight_sync",
+    "verify_rollout_weight_sync",
     "join_cardinality",
     "join_contract",
     "check_join",

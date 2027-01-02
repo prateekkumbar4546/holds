@@ -186,9 +186,12 @@ of experts batch admitting past expert capacity or
 stating raw router probabilities as gate weights or
 routing outside the top k, a pipeline parallel trace
 running a GPipe flush while naming 1F1B or stating a
-bubble of zero or half its peak held activations, and
-similar.
-Current result: 78 of 78 caught, each with a concrete
+bubble of zero or half its peak held activations, a
+rollout weight sync leaving one worker on the old
+version, admitting stale work, or relabelling a
+trajectory with a version its worker had not applied,
+and similar.
+Current result: 81 of 81 caught, each with a concrete
 counterexample. Results in `benchmarks/results.json`.
 
 One honest note from building it: the first quantile contract
@@ -1058,6 +1061,70 @@ over plain dict rows, no dataframe library needed:
   cases. The eval times are synthetic, with no real model
   and no GPU, and that limit is stated with the numbers.
 
+- Rollout weight sync for reinforcement learning
+  post-training: syncs must chain from the stated
+  initial version to strictly newer versions, a policy
+  version being a trainer step count, so a skipped or
+  replayed version fails naming the sync. Every rollout
+  worker must receive every weight shard exactly once,
+  the shard bytes for one shard index agreeing across
+  workers and summing per worker to the stated weight
+  bytes, with each shard checksum matching the trainer
+  checksum for that shard, so a missing shard or a
+  checksum from the previous version fails naming the
+  worker and shard. A worker applies a sync only after
+  its last shard arrived and states the new version and
+  the trainer checksum when it applies, and the sync
+  completes when the last worker applies, so applying
+  early and generating with a mix of two versions, and
+  one worker left on the old version while the summary
+  claims the fleet moved, both fail. A trajectory must
+  state the policy version its worker had applied when
+  the trajectory started, so under the async pinned
+  mode a trajectory spanning a sync keeps the old
+  version and relabelling it with the new one fails,
+  while under the barrier mode no trajectory interval
+  overlaps a sync window at all. Admission is exact: a
+  trajectory is admitted exactly when the trainer step
+  at admission minus its policy version sits between
+  zero and the stated maximum staleness, so admitted
+  stale work and silently dropped fresh work both fail
+  naming the trajectory and its staleness. The sync
+  count, final version per worker, admitted and dropped
+  counts, largest and mean admitted staleness, and
+  total bytes transferred must recompute from the
+  record. The record is pinned to the stated model and
+  tokenizer revisions, sync mode, worker and shard
+  counts, weight bytes, staleness bound, and initial
+  version. Partial or delta weight updates, version
+  schemes that are not trainer step counts, and
+  admission rules with sampling or prioritization are
+  different policies and need a different contract;
+  this one states the policy above. Every violation
+  found is named, not just the first. Thin evidence (no
+  revision, mode, worker or shard count, weight bytes,
+  staleness bound, initial version, syncs,
+  trajectories, or summaries, a sync without its
+  versions, checksums, times, shards, or workers, a
+  shard, worker, or trajectory without its fields) is
+  unknown, not a pass, with the missing evidence named;
+  `verify_rollout_weight_sync` returns pass, fail, or
+  unknown with the full violation list. Whether the
+  stated checksums are the checksums of the tensors
+  that really moved, whether a worker really generated
+  with the version it states, and whether the trainer
+  really admitted the trajectories it states are
+  outside what these numbers can settle; the report
+  note says so. In the seeded eval behind the tests,
+  300 seeded synthetic fleets with clean records pass
+  300 of 300, and a partial apply, stale work admitted,
+  a wrong version claim, a flipped shard checksum,
+  understated bytes transferred, and a revision
+  mismatch are each detected in 300 of 300 cases. The
+  eval versions, checksums, and times are synthetic,
+  with no real trainer, no real rollout workers, and no
+  GPU, and that limit is stated with the numbers.
+
 Each invariant is a predicate (`is_separated`, `schema_holds`,
 `leakage_free`, `unique_keys`, `point_in_time_ok`,
 `join_cardinality`, `dedupe_ok`, `idempotent_ok`,
@@ -1069,7 +1136,8 @@ Each invariant is a predicate (`is_separated`, `schema_holds`,
 `lag_ok`, `category_drift_ok`, `nucleus_ok`,
 `constrained_decoding_ok`, `lora_merge_ok`,
 `speculative_decoding_ok`, `prefix_cache_ok`,
-`moe_routing_ok`, `pipeline_parallel_ok`),
+`moe_routing_ok`, `pipeline_parallel_ok`,
+`rollout_weight_sync_ok`),
 a contract
 factory for `check()`
 (`separation_contract`, `schema_contract`, `leakage_contract`,
@@ -1087,7 +1155,8 @@ factory for `check()`
 `lora_merge_contract`,
 `speculative_decoding_contract`,
 `prefix_cache_contract`, `moe_routing_contract`,
-`pipeline_parallel_contract`),
+`pipeline_parallel_contract`,
+`rollout_weight_sync_contract`),
 and a direct checker for data you already have
 (`check_separation`, `check_schema`, `check_leakage`,
 `check_unique`, `check_point_in_time`, `check_join`,
@@ -1101,7 +1170,8 @@ and a direct checker for data you already have
 `check_constrained_decoding`, `check_lora_merge`,
 `check_speculative_decoding`,
 `check_prefix_cache`, `check_moe_routing`,
-`check_pipeline_parallel`).
+`check_pipeline_parallel`,
+`check_rollout_weight_sync`).
 `drift_stats` gives the
 per-column PSI, bin
 shares, and quantile shifts without a verdict, the way
@@ -1114,8 +1184,9 @@ shares, and quantile shifts without a verdict, the way
 `nucleus_stats`, `constrained_decoding_stats`,
 `lora_merge_stats`,
 `speculative_decoding_stats`,
-`prefix_cache_stats`, `moe_routing_stats`, and
-`pipeline_parallel_stats` give their
+`prefix_cache_stats`, `moe_routing_stats`,
+`pipeline_parallel_stats`, and
+`rollout_weight_sync_stats` give their
 arithmetic.
 Direct checks return verdict TESTED with the row count: exact
 over these rows, silent about tomorrow's.
@@ -1646,7 +1717,7 @@ If you use this software, please cite it:
 @software{holds2026,
   author = {Kumbar, Prateek Kumar},
   title = {holds: contracts for Python data code},
-  version = {0.29.0},
+  version = {0.30.0},
   year = {2026},
   url = {https://github.com/prateekkumbar4546/holds}
 }

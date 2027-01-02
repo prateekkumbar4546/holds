@@ -15877,3 +15877,1219 @@ def check_pipeline_parallel(record, model_revision,
         f"peak_inflight={stats['peak_inflight']} "
         f"violations={stats['violations']}")
     return report
+
+
+# Rollout weight sync contracts. In reinforcement
+# learning post-training, rollout workers generate
+# trajectories with one policy version while a trainer
+# keeps stepping, and new weights are pushed to the
+# workers in shards. The failures are quiet ones: a
+# worker applies a sync before every shard arrived, so
+# it generates with a mix of two versions; one worker
+# never applies and keeps generating with stale weights
+# while the summary claims the fleet moved; a trajectory
+# that started before a sync is relabelled with the new
+# version, so its log probabilities are scored against a
+# policy that never produced it; a trajectory generated
+# many trainer steps ago is admitted to the batch past
+# the stated staleness bound, so the update is off
+# policy by more than the run admits; or a fresh
+# trajectory is dropped while the summary counts it
+# admitted. None of these show up in a loss curve until
+# the run is already hard to explain.
+#
+# The stated policy: a policy version is a trainer step
+# count. Syncs chain, each sync moving every worker from
+# the previous version to a strictly newer one, starting
+# from the stated initial version. Every worker receives
+# every shard exactly once, the shard bytes for one
+# shard index agree across workers and sum per worker to
+# the stated weight bytes, and each shard checksum
+# matches the trainer checksum for that shard in that
+# sync. A worker applies a sync only after its last
+# shard arrived, states the new version and the trainer
+# checksum when it applies, and the sync completes when
+# the last worker applies; syncs do not overlap. A
+# trajectory is pinned to the version its worker had
+# applied when the trajectory started, so a trajectory
+# spanning a sync keeps the old version under the
+# "async_pinned" mode, while under "barrier" no
+# trajectory interval overlaps a sync window at all.
+# Admission is exact: a trajectory is admitted exactly
+# when the trainer step at admission minus its policy
+# version sits between zero and the stated maximum
+# staleness, so admitted stale work and silently dropped
+# fresh work both fail. The sync count, final version
+# per worker, admitted and dropped counts, largest and
+# mean admitted staleness, and total bytes transferred
+# (syncs times workers times weight bytes) recompute
+# from the record. Partial or delta weight updates,
+# version schemes that are not trainer step counts, and
+# admission rules with sampling or prioritization are
+# different policies and need a different contract.
+#
+# Verdicts name the evidence honestly. A record that
+# breaks a stated rule is a violation, and every
+# violation found is named, not just the first. Missing
+# evidence (no revision, mode, worker or shard count,
+# weight bytes, staleness bound, initial version, syncs,
+# trajectories, or summaries, a sync without its
+# versions, checksums, times, shards, or workers, a
+# shard, worker, or trajectory without its fields) is
+# unknown, not a pass. Malformed records (a duplicated
+# or missing shard, worker, or trajectory id, a worker
+# or shard outside the stated range, a bool where a
+# count belongs, a negative time, a trajectory ending
+# before it starts) fail, because a record that cannot
+# be read is not thin evidence, it is wrong. Whether the
+# stated checksums are the checksums of the tensors that
+# really moved, whether a worker really generated with
+# the version it states, and whether the trainer really
+# admitted the trajectories it states are outside what
+# these numbers can settle; the report note says so.
+
+
+def _validate_rollout_sync_args(model_revision,
+                                tokenizer_revision,
+                                sync_mode,
+                                num_rollout_workers,
+                                num_shards, weight_bytes,
+                                max_staleness,
+                                initial_version,
+                                tolerance):
+    for label, value in (
+            ("model_revision", model_revision),
+            ("tokenizer_revision", tokenizer_revision)):
+        if not _is_token(value):
+            raise ValueError(
+                f"{label} must be a non-empty string or "
+                f"an int, got {value!r}; the record is "
+                "pinned to it, so it has to name a "
+                "revision")
+    if sync_mode not in ("barrier", "async_pinned"):
+        raise ValueError(
+            "sync_mode must be 'barrier' or "
+            f"'async_pinned', got {sync_mode!r}; other "
+            "sync policies are different policies and "
+            "need a different contract")
+    for label, value, floor in (
+            ("num_rollout_workers", num_rollout_workers,
+             1),
+            ("num_shards", num_shards, 1),
+            ("weight_bytes", weight_bytes, 1),
+            ("max_staleness", max_staleness, 0),
+            ("initial_version", initial_version, 0)):
+        if isinstance(value, bool) \
+                or not isinstance(value, int) \
+                or value < floor:
+            raise ValueError(
+                f"{label} must be an int of at least "
+                f"{floor}, got {value!r}")
+    if not _pipeline_number_ok(tolerance) \
+            or tolerance < 0:
+        raise ValueError(
+            "tolerance must be a nonnegative finite "
+            f"number, got {tolerance!r}")
+
+
+def _rollout_sync_scan(record, model_revision,
+                       tokenizer_revision, sync_mode,
+                       num_rollout_workers, num_shards,
+                       weight_bytes, max_staleness,
+                       initial_version, tolerance):
+    violations = []
+    missing = []
+    stats = {
+        "sync_mode": sync_mode,
+        "num_rollout_workers": num_rollout_workers,
+        "num_shards": num_shards,
+        "weight_bytes": weight_bytes,
+        "max_staleness": max_staleness,
+        "initial_version": initial_version,
+        "syncs": 0,
+        "shard_records": 0,
+        "trajectories": 0,
+        "admitted_trajectories": 0,
+        "dropped_trajectories": 0,
+        "final_worker_versions":
+            [initial_version] * num_rollout_workers,
+        "final_version": initial_version,
+        "max_observed_staleness": 0,
+        "mean_admitted_staleness": 0.0,
+        "total_bytes_transferred": 0,
+    }
+
+    def violate(kind, reason, **fields):
+        violations.append({"kind": kind, "reason": reason,
+                           **fields})
+
+    def miss(text):
+        if text not in missing:
+            missing.append(text)
+
+    def is_int(value):
+        return isinstance(value, int) \
+            and not isinstance(value, bool)
+
+    if not isinstance(record, dict):
+        violate("malformed_record",
+                "rollout weight sync record is not a "
+                "dict, so nothing in it can be "
+                "recomputed",
+                record_type=type(record).__name__)
+        return violations, missing, stats
+
+    for field, wanted in (
+            ("model_revision", model_revision),
+            ("tokenizer_revision", tokenizer_revision),
+            ("sync_mode", sync_mode),
+            ("num_rollout_workers", num_rollout_workers),
+            ("num_shards", num_shards),
+            ("weight_bytes", weight_bytes),
+            ("max_staleness", max_staleness),
+            ("initial_version", initial_version)):
+        if field not in record:
+            miss(f"record does not state {field}")
+        elif record[field] != wanted \
+                or isinstance(record[field], bool):
+            violate(f"{field}_mismatch",
+                    f"record states {field} "
+                    f"{record[field]!r}, not the stated "
+                    f"{wanted!r}",
+                    field=field,
+                    expected=repr(wanted),
+                    actual=repr(record[field]))
+    for field in ("syncs", "trajectories", "sync_count",
+                  "final_worker_versions",
+                  "admitted_trajectories",
+                  "dropped_trajectories",
+                  "max_observed_staleness",
+                  "mean_admitted_staleness",
+                  "total_bytes_transferred"):
+        if field not in record:
+            miss(f"record does not state {field}")
+
+    syncs = record.get("syncs")
+    if syncs is not None and not isinstance(syncs, list):
+        violate("malformed_record",
+                "syncs is not a list, so the sync order "
+                "is not stated",
+                syncs_type=type(syncs).__name__)
+        syncs = None
+    if isinstance(syncs, list) and not syncs:
+        miss("record states no syncs, so no weight "
+             "movement is evidenced")
+        syncs = None
+    trajectories = record.get("trajectories")
+    if trajectories is not None \
+            and not isinstance(trajectories, list):
+        violate("malformed_record",
+                "trajectories is not a list, so the "
+                "rollout work is not stated",
+                trajectories_type=
+                type(trajectories).__name__)
+        trajectories = None
+    if isinstance(trajectories, list) \
+            and not trajectories:
+        miss("record states no trajectories, so no "
+             "rollout work is evidenced")
+        trajectories = None
+
+    # Parsed sync facts the trajectory checks and the
+    # summaries recompute from. A sync that cannot be
+    # read in full sets syncs_complete False, which
+    # suppresses the checks that would otherwise turn
+    # thin evidence into a second, misleading failure.
+    parsed_syncs = []
+    syncs_complete = syncs is not None
+    if syncs is not None:
+        stats["syncs"] = len(syncs)
+        seen_sync_ids = set()
+        previous = None
+        for index, sync in enumerate(syncs):
+            if not isinstance(sync, dict):
+                syncs_complete = False
+                violate("malformed_sync",
+                        "a sync is not a dict, so its "
+                        "versions and times cannot be "
+                        "recomputed",
+                        sync_index=index)
+                continue
+            fields = ("sync_id", "from_version",
+                      "to_version", "trainer_checksum",
+                      "trainer_shard_checksums",
+                      "started_at", "completed_at",
+                      "shards", "workers")
+            absent = [field for field in fields
+                      if field not in sync]
+            for field in absent:
+                syncs_complete = False
+                miss(f"sync {index} does not state "
+                     f"{field}")
+            if absent:
+                # Keep the chain readable for the next
+                # sync when this one states its target
+                # version and completion, so thin
+                # evidence here does not manufacture a
+                # chain break there.
+                if is_int(sync.get("to_version")) \
+                        and _pipeline_number_ok(
+                            sync.get("completed_at")):
+                    previous = {
+                        "to_version":
+                            sync["to_version"],
+                        "completed_at": float(
+                            sync["completed_at"]),
+                    }
+                continue
+            sync_id = sync["sync_id"]
+            if not _is_token(sync_id):
+                syncs_complete = False
+                violate("malformed_sync",
+                        "a sync states an id that "
+                        "cannot be read",
+                        sync_index=index,
+                        sync_id=repr(sync_id))
+                continue
+            if repr(sync_id) in seen_sync_ids:
+                violate("duplicate_sync",
+                        "the same sync id is stated "
+                        "twice, so the weight movement "
+                        "cannot be tied to one sync",
+                        sync_id=repr(sync_id))
+            seen_sync_ids.add(repr(sync_id))
+            from_version = sync["from_version"]
+            to_version = sync["to_version"]
+            started = sync["started_at"]
+            completed = sync["completed_at"]
+            if not is_int(from_version) \
+                    or not is_int(to_version) \
+                    or from_version < 0 or to_version < 0 \
+                    or not _pipeline_number_ok(started) \
+                    or not _pipeline_number_ok(completed) \
+                    or started < 0 \
+                    or completed <= started \
+                    or not _is_token(
+                        sync["trainer_checksum"]):
+                syncs_complete = False
+                violate("malformed_sync",
+                        "a sync states versions, times, "
+                        "or a trainer checksum that "
+                        "cannot be read",
+                        sync_index=index,
+                        from_version=repr(from_version),
+                        to_version=repr(to_version),
+                        started_at=repr(started),
+                        completed_at=repr(completed))
+                continue
+            if to_version <= from_version:
+                violate("version_not_increasing",
+                        "a sync moves workers to a "
+                        "version no newer than the one "
+                        "they already had, so the sync "
+                        "states progress it did not make",
+                        sync_id=repr(sync_id),
+                        from_version=from_version,
+                        to_version=to_version)
+            if previous is None:
+                if from_version != initial_version:
+                    violate("version_chain_break",
+                            "the first sync does not "
+                            "start from the stated "
+                            "initial version, so the "
+                            "workers held weights the "
+                            "record never accounts for",
+                            sync_id=repr(sync_id),
+                            expected=initial_version,
+                            actual=from_version)
+            else:
+                if from_version != previous["to_version"]:
+                    violate("version_chain_break",
+                            "a sync does not start from "
+                            "the version the previous "
+                            "sync applied, so a version "
+                            "was skipped or replayed",
+                            sync_id=repr(sync_id),
+                            expected=
+                            previous["to_version"],
+                            actual=from_version)
+                if float(started) + tolerance \
+                        < previous["completed_at"]:
+                    violate("sync_overlap",
+                            "a sync starts before the "
+                            "previous sync completed, so "
+                            "two weight versions are in "
+                            "flight at once and a worker "
+                            "can apply them out of order",
+                            sync_id=repr(sync_id),
+                            started_at=float(started),
+                            previous_completed_at=
+                            previous["completed_at"])
+            trainer_shards = \
+                sync["trainer_shard_checksums"]
+            if not isinstance(trainer_shards, list) \
+                    or len(trainer_shards) != num_shards \
+                    or not all(_is_token(value)
+                               for value
+                               in trainer_shards):
+                syncs_complete = False
+                violate("shard_checksum_count",
+                        "a sync does not state one "
+                        "trainer checksum per shard, so "
+                        "received shards cannot be "
+                        "checked against the trainer",
+                        sync_id=repr(sync_id),
+                        expected=num_shards,
+                        actual=repr(trainer_shards))
+                trainer_shards = None
+
+            shard_entries = sync["shards"]
+            worker_entries = sync["workers"]
+            if not isinstance(shard_entries, list) \
+                    or not isinstance(worker_entries,
+                                      list):
+                syncs_complete = False
+                violate("malformed_sync",
+                        "a sync states shards or "
+                        "workers that are not lists, so "
+                        "delivery cannot be recomputed",
+                        sync_id=repr(sync_id))
+                continue
+            stats["shard_records"] += len(shard_entries)
+
+            received = {}
+            shard_bytes = {}
+            shards_readable = True
+            for shard_index, entry in enumerate(
+                    shard_entries):
+                if not isinstance(entry, dict):
+                    shards_readable = False
+                    syncs_complete = False
+                    violate("malformed_shard",
+                            "a shard record is not a "
+                            "dict, so its delivery "
+                            "cannot be recomputed",
+                            sync_id=repr(sync_id),
+                            shard_index=shard_index)
+                    continue
+                absent = [field for field in
+                          ("worker", "shard", "bytes",
+                           "checksum", "received_at")
+                          if field not in entry]
+                for field in absent:
+                    shards_readable = False
+                    syncs_complete = False
+                    miss(f"sync {index} shard "
+                         f"{shard_index} does not state "
+                         f"{field}")
+                if absent:
+                    continue
+                worker = entry["worker"]
+                shard = entry["shard"]
+                size = entry["bytes"]
+                arrived = entry["received_at"]
+                if not is_int(worker) \
+                        or not is_int(shard) \
+                        or not is_int(size) or size <= 0 \
+                        or not _is_token(
+                            entry["checksum"]) \
+                        or not _pipeline_number_ok(
+                            arrived) or arrived < 0:
+                    shards_readable = False
+                    syncs_complete = False
+                    violate("malformed_shard",
+                            "a shard record states a "
+                            "worker, shard, byte count, "
+                            "checksum, or arrival time "
+                            "that cannot be read",
+                            sync_id=repr(sync_id),
+                            shard_index=shard_index,
+                            worker=repr(worker),
+                            shard=repr(shard),
+                            bytes=repr(size))
+                    continue
+                if not 0 <= worker < num_rollout_workers \
+                        or not 0 <= shard < num_shards:
+                    violate("extra_shard",
+                            "a shard record names a "
+                            "worker or shard outside the "
+                            "stated geometry, so weights "
+                            "went somewhere the record "
+                            "does not state",
+                            sync_id=repr(sync_id),
+                            worker=worker, shard=shard)
+                    continue
+                if (worker, shard) in received:
+                    violate("duplicate_shard",
+                            "the same worker and shard "
+                            "is stated twice in one "
+                            "sync, so delivery cannot be "
+                            "tied to one transfer",
+                            sync_id=repr(sync_id),
+                            worker=worker, shard=shard)
+                    continue
+                received[(worker, shard)] = entry
+                if trainer_shards is not None and \
+                        entry["checksum"] \
+                        != trainer_shards[shard]:
+                    violate("shard_checksum_mismatch",
+                            "a received shard checksum "
+                            "does not match the trainer "
+                            "checksum for that shard, so "
+                            "the worker holds different "
+                            "weights than the trainer "
+                            "sent",
+                            sync_id=repr(sync_id),
+                            worker=worker, shard=shard,
+                            expected=repr(
+                                trainer_shards[shard]),
+                            actual=repr(
+                                entry["checksum"]))
+                if shard in shard_bytes and \
+                        shard_bytes[shard] != size:
+                    violate("shard_bytes_inconsistent",
+                            "the same shard index "
+                            "states different byte counts "
+                            "on different workers, so "
+                            "the workers did not receive "
+                            "the same weights",
+                            sync_id=repr(sync_id),
+                            worker=worker, shard=shard,
+                            expected=shard_bytes[shard],
+                            actual=size)
+                else:
+                    shard_bytes.setdefault(shard, size)
+                if float(arrived) + tolerance \
+                        < float(started):
+                    violate("shard_before_sync",
+                            "a shard arrives before its "
+                            "sync starts, so it belongs "
+                            "to an earlier movement the "
+                            "record does not state",
+                            sync_id=repr(sync_id),
+                            worker=worker, shard=shard,
+                            received_at=float(arrived),
+                            started_at=float(started))
+            if shards_readable:
+                for worker in range(num_rollout_workers):
+                    held = [shard for shard
+                            in range(num_shards)
+                            if (worker, shard) in received]
+                    for shard in range(num_shards):
+                        if (worker, shard) not in received:
+                            violate("missing_shard",
+                                    "a worker never "
+                                    "receives a shard in "
+                                    "a sync, so applying "
+                                    "it leaves that shard "
+                                    "at the old version",
+                                    sync_id=repr(sync_id),
+                                    worker=worker,
+                                    shard=shard)
+                    if len(held) == num_shards:
+                        total = sum(
+                            received[(worker, shard)]
+                            ["bytes"]
+                            for shard in held)
+                        if total != weight_bytes:
+                            violate(
+                                "shard_bytes_mismatch",
+                                "the shards a worker "
+                                "received do not sum "
+                                "to the stated weight "
+                                "bytes, so the worker "
+                                "holds a partial or "
+                                "padded model",
+                                sync_id=repr(sync_id),
+                                worker=worker,
+                                expected=weight_bytes,
+                                actual=total)
+
+            applied = {}
+            workers_readable = True
+            for worker_index, entry in enumerate(
+                    worker_entries):
+                if not isinstance(entry, dict):
+                    workers_readable = False
+                    syncs_complete = False
+                    violate("malformed_worker",
+                            "a worker record is not a "
+                            "dict, so its apply cannot "
+                            "be recomputed",
+                            sync_id=repr(sync_id),
+                            worker_index=worker_index)
+                    continue
+                absent = [field for field in
+                          ("worker", "applied_version",
+                           "applied_at", "checksum")
+                          if field not in entry]
+                for field in absent:
+                    workers_readable = False
+                    syncs_complete = False
+                    miss(f"sync {index} worker "
+                         f"{worker_index} does not "
+                         f"state {field}")
+                if absent:
+                    continue
+                worker = entry["worker"]
+                version = entry["applied_version"]
+                applied_at = entry["applied_at"]
+                if not is_int(worker) \
+                        or not is_int(version) \
+                        or version < 0 \
+                        or not _pipeline_number_ok(
+                            applied_at) \
+                        or applied_at < 0 \
+                        or not _is_token(
+                            entry["checksum"]):
+                    workers_readable = False
+                    syncs_complete = False
+                    violate("malformed_worker",
+                            "a worker record states a "
+                            "worker, version, apply "
+                            "time, or checksum that "
+                            "cannot be read",
+                            sync_id=repr(sync_id),
+                            worker_index=worker_index,
+                            worker=repr(worker),
+                            applied_version=repr(version))
+                    continue
+                if not 0 <= worker < num_rollout_workers:
+                    violate("extra_worker",
+                            "a worker record names a "
+                            "worker outside the stated "
+                            "fleet",
+                            sync_id=repr(sync_id),
+                            worker=worker)
+                    continue
+                if worker in applied:
+                    violate("duplicate_worker",
+                            "the same worker applies "
+                            "one sync twice in the "
+                            "record",
+                            sync_id=repr(sync_id),
+                            worker=worker)
+                    continue
+                applied[worker] = entry
+                if version != to_version:
+                    violate("partial_apply",
+                            "a worker states an applied "
+                            "version other than the "
+                            "sync target, so it keeps "
+                            "generating with older "
+                            "weights while the fleet "
+                            "summary claims it moved",
+                            sync_id=repr(sync_id),
+                            worker=worker,
+                            expected=to_version,
+                            actual=version)
+                if entry["checksum"] \
+                        != sync["trainer_checksum"]:
+                    violate("worker_checksum_mismatch",
+                            "a worker checksum after "
+                            "applying does not match "
+                            "the trainer checksum, so "
+                            "the applied weights are not "
+                            "the weights the trainer "
+                            "sent",
+                            sync_id=repr(sync_id),
+                            worker=worker,
+                            expected=repr(
+                                sync["trainer_checksum"]),
+                            actual=repr(
+                                entry["checksum"]))
+                if float(applied_at) + tolerance \
+                        < float(started) \
+                        or float(applied_at) \
+                        > float(completed) + tolerance:
+                    violate("apply_outside_sync",
+                            "a worker applies a sync "
+                            "outside the sync window, "
+                            "so generation around it "
+                            "cannot be pinned to a "
+                            "version",
+                            sync_id=repr(sync_id),
+                            worker=worker,
+                            applied_at=float(applied_at),
+                            started_at=float(started),
+                            completed_at=float(completed))
+                arrivals = [
+                    float(received[(worker, shard)]
+                          ["received_at"])
+                    for shard in range(num_shards)
+                    if (worker, shard) in received]
+                if len(arrivals) == num_shards and \
+                        float(applied_at) + tolerance \
+                        < max(arrivals):
+                    violate("apply_before_shards_complete",
+                            "a worker applies a sync "
+                            "before its last shard "
+                            "arrived, so it generates "
+                            "with a mix of the old and "
+                            "new versions",
+                            sync_id=repr(sync_id),
+                            worker=worker,
+                            applied_at=float(applied_at),
+                            last_shard_at=max(arrivals))
+            if workers_readable:
+                for worker in range(num_rollout_workers):
+                    if worker not in applied:
+                        violate("missing_worker",
+                                "a worker never applies "
+                                "a sync in the record, "
+                                "so it keeps generating "
+                                "with the old version",
+                                sync_id=repr(sync_id),
+                                worker=worker)
+                if len(applied) == num_rollout_workers:
+                    last_apply = max(
+                        float(entry["applied_at"])
+                        for entry in applied.values())
+                    if abs(float(completed)
+                           - last_apply) > tolerance:
+                        violate("completed_at_mismatch",
+                                "the stated sync "
+                                "completion is not the "
+                                "last worker apply, so "
+                                "the window generation "
+                                "must avoid is misstated",
+                                sync_id=repr(sync_id),
+                                expected=last_apply,
+                                actual=float(completed))
+            parsed = {
+                "sync_id": sync_id,
+                "from_version": from_version,
+                "to_version": to_version,
+                "started_at": float(started),
+                "completed_at": float(completed),
+                "applied": applied,
+            }
+            parsed_syncs.append(parsed)
+            previous = parsed
+
+    if syncs is not None:
+        stats["total_bytes_transferred"] = \
+            len(syncs) * num_rollout_workers \
+            * weight_bytes
+    if syncs_complete and parsed_syncs:
+        final_versions = []
+        for worker in range(num_rollout_workers):
+            version = initial_version
+            for parsed in parsed_syncs:
+                entry = parsed["applied"].get(worker)
+                if entry is not None:
+                    version = entry["applied_version"]
+            final_versions.append(version)
+        stats["final_worker_versions"] = final_versions
+        stats["final_version"] = \
+            parsed_syncs[-1]["to_version"]
+
+    parsed_trajectories = []
+    trajectories_complete = trajectories is not None
+    if trajectories is not None:
+        stats["trajectories"] = len(trajectories)
+        seen_ids = set()
+        for index, entry in enumerate(trajectories):
+            if not isinstance(entry, dict):
+                trajectories_complete = False
+                violate("malformed_trajectory",
+                        "a trajectory is not a dict, "
+                        "so its policy version cannot "
+                        "be recomputed",
+                        trajectory_index=index)
+                continue
+            fields = ("trajectory_id", "worker",
+                      "policy_version", "started_at",
+                      "finished_at",
+                      "trainer_step_at_admission",
+                      "admitted")
+            absent = [field for field in fields
+                      if field not in entry]
+            for field in absent:
+                trajectories_complete = False
+                miss(f"trajectory {index} does not "
+                     f"state {field}")
+            if absent:
+                continue
+            traj_id = entry["trajectory_id"]
+            worker = entry["worker"]
+            policy = entry["policy_version"]
+            started = entry["started_at"]
+            finished = entry["finished_at"]
+            step = entry["trainer_step_at_admission"]
+            admitted = entry["admitted"]
+            if not _is_token(traj_id) \
+                    or not is_int(worker) \
+                    or not is_int(policy) or policy < 0 \
+                    or not _pipeline_number_ok(started) \
+                    or not _pipeline_number_ok(finished) \
+                    or started < 0 \
+                    or finished < started \
+                    or not is_int(step) or step < 0 \
+                    or not isinstance(admitted, bool):
+                trajectories_complete = False
+                violate("malformed_trajectory",
+                        "a trajectory states an id, "
+                        "worker, policy version, "
+                        "times, trainer step, or "
+                        "admitted flag that cannot be "
+                        "read",
+                        trajectory_index=index,
+                        trajectory_id=repr(traj_id),
+                        worker=repr(worker),
+                        policy_version=repr(policy),
+                        started_at=repr(started),
+                        finished_at=repr(finished),
+                        admitted=repr(admitted))
+                continue
+            if repr(traj_id) in seen_ids:
+                violate("duplicate_trajectory",
+                        "the same trajectory id is "
+                        "stated twice, so its work "
+                        "can be admitted twice",
+                        trajectory_id=repr(traj_id))
+            seen_ids.add(repr(traj_id))
+            if not 0 <= worker < num_rollout_workers:
+                violate("extra_worker",
+                        "a trajectory names a worker "
+                        "outside the stated fleet",
+                        trajectory_id=repr(traj_id),
+                        worker=worker)
+                continue
+            staleness = step - policy
+            if staleness < 0:
+                violate("future_policy",
+                        "a trajectory states a policy "
+                        "version newer than the "
+                        "trainer step at admission, "
+                        "so it claims weights that did "
+                        "not exist yet",
+                        trajectory_id=repr(traj_id),
+                        worker=worker,
+                        policy_version=policy,
+                        trainer_step_at_admission=step)
+            elif admitted and staleness > max_staleness:
+                violate("admitted_stale",
+                        "a trajectory is admitted "
+                        "past the stated staleness "
+                        "bound, so the update is off "
+                        "policy by more than the run "
+                        "admits",
+                        trajectory_id=repr(traj_id),
+                        worker=worker,
+                        policy_version=policy,
+                        trainer_step_at_admission=step,
+                        staleness=staleness,
+                        max_staleness=max_staleness)
+            elif not admitted \
+                    and staleness <= max_staleness:
+                violate("dropped_fresh",
+                        "a trajectory inside the "
+                        "staleness bound is dropped, "
+                        "so usable rollout work is "
+                        "discarded while the summary "
+                        "can count it admitted",
+                        trajectory_id=repr(traj_id),
+                        worker=worker,
+                        policy_version=policy,
+                        trainer_step_at_admission=step,
+                        staleness=staleness,
+                        max_staleness=max_staleness)
+            if syncs_complete:
+                active = initial_version
+                for parsed in parsed_syncs:
+                    entry_applied = \
+                        parsed["applied"].get(worker)
+                    if entry_applied is not None and \
+                            float(entry_applied
+                                  ["applied_at"]) \
+                            <= float(started) + tolerance:
+                        active = parsed["to_version"]
+                if policy != active:
+                    violate("policy_version_not_active",
+                            "a trajectory states a "
+                            "policy version its worker "
+                            "had not applied when the "
+                            "trajectory started, so "
+                            "its tokens are scored "
+                            "against a policy that did "
+                            "not produce them",
+                            trajectory_id=repr(traj_id),
+                            worker=worker,
+                            expected=active,
+                            actual=policy,
+                            started_at=float(started))
+                if sync_mode == "barrier":
+                    for parsed in parsed_syncs:
+                        if float(started) \
+                                < parsed["completed_at"] \
+                                - tolerance \
+                                and float(finished) \
+                                > parsed["started_at"] \
+                                + tolerance:
+                            violate(
+                                "generation_during_sync",
+                                "a trajectory "
+                                "overlaps a barrier "
+                                "sync window, so "
+                                "generation ran while "
+                                "weights were being "
+                                "replaced",
+                                trajectory_id=
+                                repr(traj_id),
+                                worker=worker,
+                                sync_id=repr(
+                                    parsed["sync_id"]),
+                                started_at=float(started),
+                                finished_at=
+                                float(finished))
+            parsed_trajectories.append({
+                "trajectory_id": traj_id,
+                "worker": worker,
+                "policy_version": policy,
+                "staleness": staleness,
+                "admitted": admitted,
+            })
+
+    if trajectories_complete and parsed_trajectories:
+        admitted_rows = [row for row
+                         in parsed_trajectories
+                         if row["admitted"]]
+        stats["admitted_trajectories"] = \
+            len(admitted_rows)
+        stats["dropped_trajectories"] = \
+            len(parsed_trajectories) - len(admitted_rows)
+        if admitted_rows:
+            stats["max_observed_staleness"] = max(
+                row["staleness"] for row in admitted_rows)
+            stats["mean_admitted_staleness"] = sum(
+                row["staleness"]
+                for row in admitted_rows) \
+                / len(admitted_rows)
+
+    # Summaries recompute from the readable record, so a
+    # summary that hides a stale worker or stale admitted
+    # work fails beside the recomputed numbers. A summary
+    # whose inputs are thin evidence is not judged, so an
+    # unknown stays unknown instead of failing twice.
+    def check_summary(field, wanted, kind, exact=True):
+        if field not in record:
+            return
+        actual = record[field]
+        if exact:
+            matches = is_int(actual) and actual == wanted
+        else:
+            matches = _pipeline_number_ok(actual) \
+                and abs(float(actual) - wanted) \
+                <= tolerance
+        if not matches:
+            violate(kind,
+                    f"stated {field} does not "
+                    "recompute from the stated syncs "
+                    "and trajectories",
+                    field=field,
+                    actual=repr(actual),
+                    expected=wanted)
+
+    if syncs is not None:
+        check_summary("sync_count", len(syncs),
+                      "sync_count_mismatch")
+        check_summary("total_bytes_transferred",
+                      stats["total_bytes_transferred"],
+                      "total_bytes_mismatch")
+    if syncs_complete and parsed_syncs \
+            and "final_worker_versions" in record:
+        stated = record["final_worker_versions"]
+        wanted = stats["final_worker_versions"]
+        if not isinstance(stated, (list, tuple)) \
+                or len(stated) != num_rollout_workers \
+                or any(not is_int(value)
+                       or value != want
+                       for value, want
+                       in zip(stated, wanted)):
+            violate("final_versions_mismatch",
+                    "stated final_worker_versions "
+                    "does not recompute from the "
+                    "worker applies, so a worker left "
+                    "on an old version is hidden",
+                    field="final_worker_versions",
+                    actual=repr(stated),
+                    expected=list(wanted))
+    if trajectories_complete and parsed_trajectories:
+        check_summary("admitted_trajectories",
+                      stats["admitted_trajectories"],
+                      "admitted_count_mismatch")
+        check_summary("dropped_trajectories",
+                      stats["dropped_trajectories"],
+                      "dropped_count_mismatch")
+        check_summary("max_observed_staleness",
+                      stats["max_observed_staleness"],
+                      "max_staleness_mismatch")
+        check_summary("mean_admitted_staleness",
+                      stats["mean_admitted_staleness"],
+                      "mean_staleness_mismatch",
+                      exact=False)
+    return violations, missing, stats
+
+
+def _rollout_sync_verdict(record, model_revision,
+                          tokenizer_revision, sync_mode,
+                          num_rollout_workers, num_shards,
+                          weight_bytes, max_staleness,
+                          initial_version, tolerance):
+    _validate_rollout_sync_args(
+        model_revision, tokenizer_revision, sync_mode,
+        num_rollout_workers, num_shards, weight_bytes,
+        max_staleness, initial_version, tolerance)
+    violations, missing, stats = _rollout_sync_scan(
+        record, model_revision, tokenizer_revision,
+        sync_mode, num_rollout_workers, num_shards,
+        weight_bytes, max_staleness, initial_version,
+        tolerance)
+    if violations:
+        verdict = "fail"
+    elif missing:
+        verdict = "unknown"
+    else:
+        verdict = "pass"
+    stats = {**stats,
+             "violations": len(violations),
+             "missing_evidence": list(missing)}
+    return verdict, violations, missing, stats
+
+
+def verify_rollout_weight_sync(record, model_revision,
+                               tokenizer_revision,
+                               sync_mode,
+                               num_rollout_workers,
+                               num_shards, weight_bytes,
+                               max_staleness,
+                               initial_version,
+                               tolerance=1e-6):
+    """Verify a rollout weight sync record, naming every
+    violation found.
+
+    Returns a dict with ``verdict`` (``"pass"``,
+    ``"fail"``, or ``"unknown"`` on thin evidence),
+    ``violations`` (one entry per broken rule, with the
+    sync, worker, shard, or trajectory named),
+    ``missing_evidence`` (what the record does not
+    state, which is why an unknown is not a pass), and
+    ``stats``. The record states the model and tokenizer
+    revisions, the sync mode (``"barrier"`` or
+    ``"async_pinned"``), the rollout worker and shard
+    counts, the weight bytes per worker, the maximum
+    staleness, the initial version, the syncs with their
+    shard deliveries and worker applies, the
+    trajectories, and the summaries. Syncs must chain
+    from the initial version to strictly newer versions,
+    every worker must receive every shard with the
+    trainer checksum and apply only after its last shard
+    arrived, a trajectory must state the version its
+    worker had applied when it started, admission must
+    match the staleness bound exactly, and the summaries
+    must recompute. Bad arguments (an unknown mode, no
+    workers or shards, a negative staleness bound) raise
+    ValueError instead of stating nothing."""
+    verdict, violations, missing, stats = \
+        _rollout_sync_verdict(
+            record, model_revision, tokenizer_revision,
+            sync_mode, num_rollout_workers, num_shards,
+            weight_bytes, max_staleness, initial_version,
+            tolerance)
+    return {"verdict": verdict,
+            "violations": violations,
+            "missing_evidence": missing,
+            "stats": stats}
+
+
+def rollout_weight_sync_ok(record, model_revision,
+                           tokenizer_revision, sync_mode,
+                           num_rollout_workers,
+                           num_shards, weight_bytes,
+                           max_staleness, initial_version,
+                           tolerance=1e-6):
+    """Predicate form: (True, None) only when the record
+    passes with full evidence. A fail returns (False,
+    counterexample) carrying every violation; an unknown
+    on thin evidence also returns False, with the
+    missing evidence named, because a contract that
+    passes on no evidence proves nothing. Use
+    ``verify_rollout_weight_sync`` when pass, fail, and
+    unknown must stay distinct."""
+    verdict, violations, missing, stats = \
+        _rollout_sync_verdict(
+            record, model_revision, tokenizer_revision,
+            sync_mode, num_rollout_workers, num_shards,
+            weight_bytes, max_staleness, initial_version,
+            tolerance)
+    if verdict == "pass":
+        return True, None
+    if verdict == "fail":
+        first = violations[0]
+        return False, {
+            **first,
+            "violation_count": len(violations),
+            "violations": violations,
+            "missing_evidence": missing,
+        }
+    return False, {
+        "reason": "rollout weight sync: insufficient "
+                  "evidence to settle the statement "
+                  "(unknown, not a pass)",
+        "kind": "insufficient_evidence",
+        "missing_evidence": missing,
+        "violations": [],
+    }
+
+
+def rollout_weight_sync_stats(record, model_revision,
+                              tokenizer_revision,
+                              sync_mode,
+                              num_rollout_workers,
+                              num_shards, weight_bytes,
+                              max_staleness,
+                              initial_version,
+                              tolerance=1e-6):
+    """Rollout weight sync arithmetic over a record,
+    without a verdict: sync, shard record, and
+    trajectory counts, admitted and dropped counts,
+    final version per worker, largest and mean admitted
+    staleness, total bytes transferred, and the
+    violation and missing evidence counts. Raises
+    ValueError for bad arguments; use
+    ``verify_rollout_weight_sync`` for the named
+    violations."""
+    _, _, _, stats = _rollout_sync_verdict(
+        record, model_revision, tokenizer_revision,
+        sync_mode, num_rollout_workers, num_shards,
+        weight_bytes, max_staleness, initial_version,
+        tolerance)
+    return stats
+
+
+def rollout_weight_sync_contract(model_revision,
+                                 tokenizer_revision,
+                                 sync_mode,
+                                 num_rollout_workers,
+                                 num_shards, weight_bytes,
+                                 max_staleness,
+                                 initial_version,
+                                 tolerance=1e-6,
+                                 name="rollout_weight_sync"):
+    """Contract for fn(spec, ...) -> weight sync record,
+    where the output record must pass the rollout weight
+    sync statement with full evidence; an unknown on
+    thin evidence fails the contract, since check()
+    passing on no evidence would prove nothing. The
+    statement is snapshotted when the contract is built,
+    so later mutation cannot rewrite it, and a
+    self-contradicting statement raises ValueError there
+    instead of failing every check later. The input must
+    be a dict stating a positive worker count and shard
+    count; that precondition is what lets check() shrink
+    a counterexample without shrinking it into a
+    malformed input that fails for the wrong reason."""
+    _validate_rollout_sync_args(
+        model_revision, tokenizer_revision, sync_mode,
+        num_rollout_workers, num_shards, weight_bytes,
+        max_staleness, initial_version, tolerance)
+    snapshot = copy.deepcopy(
+        (model_revision, tokenizer_revision, sync_mode,
+         num_rollout_workers, num_shards, weight_bytes,
+         max_staleness, initial_version, tolerance))
+
+    def requires(spec, *rest):
+        return isinstance(spec, dict) \
+            and isinstance(
+                spec.get("num_rollout_workers"), int) \
+            and not isinstance(
+                spec.get("num_rollout_workers"), bool) \
+            and spec["num_rollout_workers"] >= 1 \
+            and isinstance(spec.get("num_shards"), int) \
+            and not isinstance(spec.get("num_shards"),
+                               bool) \
+            and spec["num_shards"] >= 1
+
+    def ensures(*args):
+        result = args[-1]
+        if not isinstance(result, dict):
+            return False
+        ok, _ = rollout_weight_sync_ok(result, *snapshot)
+        return ok
+
+    return Contract(requires=requires, ensures=ensures,
+                    name=name)
+
+
+def check_rollout_weight_sync(record, model_revision,
+                              tokenizer_revision,
+                              sync_mode,
+                              num_rollout_workers,
+                              num_shards, weight_bytes,
+                              max_staleness,
+                              initial_version,
+                              tolerance=1e-6):
+    """Exact rollout weight sync check over a record you
+    already have. Verdict TESTED is a pass with full
+    evidence over these syncs and trajectories, FAILED
+    names every violation in the counterexample, and
+    UNKNOWN means the record states too little to settle
+    the statement (no revision, mode, worker or shard
+    count, weight bytes, staleness bound, initial
+    version, syncs, trajectories, or summaries, a sync,
+    shard, worker, or trajectory without its fields),
+    with the missing evidence named instead of a pass
+    dressed as proof."""
+    verdict, violations, missing, stats = \
+        _rollout_sync_verdict(
+            record, model_revision, tokenizer_revision,
+            sync_mode, num_rollout_workers, num_shards,
+            weight_bytes, max_staleness, initial_version,
+            tolerance)
+    report = Report(
+        function="check_rollout_weight_sync",
+        verdict={"pass": Verdict.TESTED,
+                 "fail": Verdict.FAILED,
+                 "unknown": Verdict.UNKNOWN}[verdict],
+        cases_run=stats["shard_records"]
+        + stats["trajectories"])
+    if verdict == "fail":
+        report.counterexample = {
+            **violations[0],
+            "violation_count": len(violations),
+            "violations": violations,
+            "missing_evidence": missing,
+        }
+    elif verdict == "unknown":
+        report.counterexample = {
+            "reason": "rollout weight sync: "
+                      "insufficient evidence to settle "
+                      "the statement (unknown, not a "
+                      "pass)",
+            "kind": "insufficient_evidence",
+            "missing_evidence": missing,
+        }
+    report.notes.append(
+        "exact over the record given, under the stated "
+        "barrier or async pinned sync policy with exact "
+        "staleness admission; whether the stated "
+        "checksums are the checksums of the tensors that "
+        "really moved, whether a worker really generated "
+        "with the version it states, and whether the "
+        "trainer really admitted the trajectories it "
+        "states are outside what these numbers can "
+        "settle, and later syncs are not covered")
+    report.notes.append(
+        f"rollout weight sync: mode={stats['sync_mode']} "
+        f"workers={stats['num_rollout_workers']} "
+        f"shards={stats['num_shards']} "
+        f"syncs={stats['syncs']} "
+        f"trajectories={stats['trajectories']} "
+        f"admitted={stats['admitted_trajectories']} "
+        f"dropped={stats['dropped_trajectories']} "
+        f"final_version={stats['final_version']} "
+        f"max_staleness="
+        f"{stats['max_observed_staleness']} "
+        f"violations={stats['violations']}")
+    return report
