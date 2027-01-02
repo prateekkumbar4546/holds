@@ -41,6 +41,19 @@ print(report.summary())
 | `PROVED_SMT` | An SMT solver proved the symbolic statement for every integer input meeting the precondition. Only as good as the symbolic statement matching the code. |
 | `UNKNOWN` | The solver could not decide in time. Reported, never rounded up to a pass. |
 
+## Install
+
+This project is not on PyPI, and the `holds` name there is a
+different project, so install from the repository:
+
+```bash
+pip install git+https://github.com/prateekkumbar4546/holds.git
+```
+
+Or run it straight from a checkout with `PYTHONPATH=src`, as in the
+demo below. Python 3.10 or newer, standard library only for the
+core checks.
+
 ## Demo
 
 `examples/demo.py` runs one of each verdict, plus a leaking split.
@@ -1766,7 +1779,8 @@ python3 suite/run_suite.py
 
 ## SMT backend (optional)
 
-With `z3-solver` installed (`pip install 'holds[smt]'`),
+With `z3-solver` installed (`pip install z3-solver`, or
+`pip install 'holds[smt] @ git+https://github.com/prateekkumbar4546/holds.git'`),
 `holds.smt.prove_smt` proves exact integer components for all
 inputs, not a bounded domain: state the implementation, the
 precondition, and the postcondition symbolically, and the solver
