@@ -1,7 +1,7 @@
 """Seeded-bug benchmark: can contract checking catch plausible but
 wrong implementations?
 
-Eighty-one buggy variants: twelve of the case-study components,
+Eighty-four buggy variants: twelve of the case-study components,
 each the kind of mistake a fast implementation makes (rounding
 the wrong way, sorting away the median anchor, dropping a chunk
 boundary row, and so on), three batch transforms that drift
@@ -65,7 +65,10 @@ weight sync records that leave one worker on the old
 version while the summary claims the fleet moved, admit
 a trajectory past the staleness bound, or relabel a
 trajectory with a version its worker had not applied
-when it started.
+when it started, and three gradient accumulation
+records that scale a partial final window by the full
+accumulation count, step the optimizer inside a
+window, or skip clipping on the accumulated gradient.
 Each
 variant is checked against the same contract as the correct
 version. Detection means a concrete counterexample was found.
@@ -95,6 +98,7 @@ from holds import (Contract, check, check_as_of_join,
                    check_moe_routing,
                    check_pipeline_parallel,
                    check_rollout_weight_sync,
+                   check_gradient_accumulation,
                    check_lag, check_nucleus, check_reconciliation,
                    check_rolling,
                    check_schema_evolution, ints,
@@ -148,6 +152,18 @@ from dataframe_contracts import (CHECKOUT_RULES, CHECKOUTS,
                                  route_moe_tokens,
                                  build_pipeline_schedule,
                                  build_rollout_weight_sync,
+                                 build_gradient_accumulation,
+                                 GRADIENT_ACCUMULATION_SPEC,
+                                 GRAD_ACCUM_BASE_LEARNING_RATE,
+                                 GRAD_ACCUM_INITIAL_STEP,
+                                 GRAD_ACCUM_MAX_GRAD_NORM,
+                                 GRAD_ACCUM_MAX_SEQUENCE_LENGTH,
+                                 GRAD_ACCUM_MODEL_REVISION,
+                                 GRAD_ACCUM_NORMALIZATION,
+                                 GRAD_ACCUM_SEQUENCES,
+                                 GRAD_ACCUM_STEPS,
+                                 GRAD_ACCUM_TOKENIZER_REVISION,
+                                 GRAD_ACCUM_WARMUP_STEPS,
                                  PIPELINE_ACTIVATION_BYTES,
                                  PIPELINE_BACKWARD_TIMES,
                                  PIPELINE_COMM_TIME,
@@ -210,6 +226,8 @@ PREFIX_CONTRACT = build_prefix_cache.__contract__
 MOE_CONTRACT = route_moe_tokens.__contract__
 PIPELINE_CONTRACT = build_pipeline_schedule.__contract__
 ROLLOUT_CONTRACT = build_rollout_weight_sync.__contract__
+GRAD_ACCUM_CONTRACT = \
+    build_gradient_accumulation.__contract__
 
 
 def cap_rounds_up(equity, bps):
@@ -1117,6 +1135,55 @@ def rollout_report(transform):
         ROLLOUT_INITIAL_VERSION)
 
 
+def grad_accum_partial_scaled_by_full(spec):
+    # The partial final window scales by the full
+    # accumulation count, shrinking its step by the
+    # missing fraction.
+    out = build_gradient_accumulation(spec)
+    window = out["windows"][-1]
+    factor = len(window["microbatches"]) \
+        / spec["accumulation_steps"]
+    for entry in window["microbatches"]:
+        entry["weight"] *= factor
+        entry["scaled_loss"] *= factor
+    return out
+
+
+def grad_accum_steps_inside_window(spec):
+    # The optimizer steps after the second microbatch,
+    # before the accumulated gradient is complete.
+    out = build_gradient_accumulation(spec)
+    out["windows"][0]["microbatches"][1][
+        "optimizer_stepped"] = True
+    return out
+
+
+def grad_accum_skips_clipping(spec):
+    # Clipping is skipped on a window whose accumulated
+    # norm sits past the stated bound.
+    out = build_gradient_accumulation(spec)
+    window = out["windows"][0]
+    window["clip_coefficient"] = 1.0
+    window["grad_norm_after_clip"] = \
+        window["grad_norm_before_clip"]
+    return out
+
+
+def grad_accum_report(transform):
+    import copy
+    return check_gradient_accumulation(
+        transform(copy.deepcopy(
+            GRADIENT_ACCUMULATION_SPEC)),
+        GRAD_ACCUM_MODEL_REVISION,
+        GRAD_ACCUM_TOKENIZER_REVISION,
+        GRAD_ACCUM_NORMALIZATION, GRAD_ACCUM_STEPS,
+        GRAD_ACCUM_SEQUENCES,
+        GRAD_ACCUM_MAX_SEQUENCE_LENGTH,
+        GRAD_ACCUM_BASE_LEARNING_RATE,
+        GRAD_ACCUM_WARMUP_STEPS, GRAD_ACCUM_MAX_GRAD_NORM,
+        GRAD_ACCUM_INITIAL_STEP)
+
+
 def lag_report(transform):
     rows = [dict(row) for row in SALES_DAYS]
     return check_lag(
@@ -1409,6 +1476,20 @@ VARIANTS = [
      rollout_relabels_trajectory, ROLLOUT_CONTRACT,
      lambda: rollout_report(
          rollout_relabels_trajectory)),
+    ("grad accum partial scaled by full",
+     grad_accum_partial_scaled_by_full,
+     GRAD_ACCUM_CONTRACT,
+     lambda: grad_accum_report(
+         grad_accum_partial_scaled_by_full)),
+    ("grad accum steps inside window",
+     grad_accum_steps_inside_window,
+     GRAD_ACCUM_CONTRACT,
+     lambda: grad_accum_report(
+         grad_accum_steps_inside_window)),
+    ("grad accum skips clipping",
+     grad_accum_skips_clipping, GRAD_ACCUM_CONTRACT,
+     lambda: grad_accum_report(
+         grad_accum_skips_clipping)),
 ]
 
 

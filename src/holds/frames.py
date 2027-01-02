@@ -17093,3 +17093,1063 @@ def check_rollout_weight_sync(record, model_revision,
         f"{stats['max_observed_staleness']} "
         f"violations={stats['violations']}")
     return report
+
+
+# Gradient accumulation window contracts.
+#
+# Gradient accumulation runs several microbatches before
+# one optimizer step, so the effective batch is larger
+# than the batch that fits in memory. The arithmetic
+# around it breaks quietly in ways a loss curve does not
+# announce. Dividing each microbatch loss by the full
+# accumulation count when the last window of an epoch
+# holds fewer microbatches shrinks that step by exactly
+# the missing fraction. Averaging microbatch means when
+# microbatches carry different numbers of valid tokens
+# (padding and masking make that the normal case) gives
+# a short sequence the same vote as a long one, so the
+# gradient is the gradient of a different objective
+# than the token mean the run claims. Stepping the
+# optimizer or the learning rate schedule per microbatch
+# instead of per window multiplies the step count and
+# walks the schedule ahead of the data. Clipping per
+# microbatch instead of once on the accumulated gradient
+# changes the direction, not just the length. Forgetting
+# to zero gradients between windows carries the previous
+# window into the next step. Each of those states a
+# training run that did not happen, and every later
+# comparison against that run inherits the error.
+#
+# The record is one accumulation run stating the model
+# and tokenizer revisions, the normalization mode, the
+# accumulation steps per window, the sequences per
+# microbatch, the maximum sequence length, the base
+# learning rate, the warmup steps, the maximum gradient
+# norm, the initial optimizer step, the windows, and
+# the summaries. Two normalization policies are stated
+# exactly so they can be recomputed. Under "token_mean"
+# a microbatch weight is its valid tokens over the
+# window valid tokens, so the window loss is the token
+# mean over the whole window however the tokens split
+# across microbatches. Under "microbatch_mean" a
+# microbatch weight is one over the microbatches in its
+# window, so each microbatch mean votes equally. In
+# both modes the denominator is the window that ran,
+# never the stated accumulation count: a partial final
+# window scales by its own microbatches and tokens, and
+# a partial window anywhere but last is a violation,
+# because a short window mid run is a dropped
+# microbatch wearing a schedule. Gradients are zeroed
+# before the first microbatch of a window and after the
+# previous optimizer step, clipping runs once on the
+# accumulated gradient after the last microbatch, with
+# coefficient min(1, max norm over the stated norm),
+# and the optimizer steps exactly once per window after
+# clipping, at the learning rate the linear warmup
+# schedule states for that optimizer step: base rate
+# times min(1, (step + 1) over warmup steps), or the
+# base rate when no warmup is stated. Microbatch and
+# window ids and optimizer steps run consecutively from
+# the stated initial step, microbatch intervals do not
+# overlap, and the summaries (window and microbatch
+# counts, optimizer steps, total valid tokens and
+# sequences, partial windows, token mean loss over the
+# run, final optimizer step, and effective batch
+# sequences for a full window) recompute from the
+# record. Loss normalization by sequence count with
+# variable sequences per microbatch, gradient
+# accumulation across data parallel ranks, and learning
+# rate schedules past linear warmup are different
+# policies and need a different contract; this one
+# states the two modes above and checks a record
+# against them.
+#
+# Verdicts name the evidence honestly. A record that
+# breaks a stated rule is a violation, and every
+# violation found is named, not just the first. Missing
+# evidence (no revision, mode, accumulation count,
+# geometry, learning rate, warmup, gradient norm bound,
+# initial step, windows, or summaries, a window without
+# its microbatches, zeroing, clipping, step, or rate, a
+# microbatch without its tokens, loss, weight, or times)
+# is unknown, not a pass. Malformed records (a window or
+# microbatch id out of sequence, a bool where a count
+# belongs, a negative loss or norm, a microbatch ending
+# at or before it starts) fail, because a record that
+# cannot be read is not thin evidence, it is wrong.
+# Whether the stated loss sums came from the stated
+# tokens, whether the gradients really accumulated
+# without an early step, and whether the optimizer
+# really stepped at the stated rate are outside what
+# these numbers can settle; the report note says so.
+
+
+def _validate_gradient_accumulation_args(
+        model_revision, tokenizer_revision, normalization,
+        accumulation_steps, sequences_per_microbatch,
+        max_sequence_length, base_learning_rate,
+        warmup_steps, max_grad_norm,
+        initial_optimizer_step, tolerance):
+    for label, value in (
+            ("model_revision", model_revision),
+            ("tokenizer_revision", tokenizer_revision)):
+        if not _is_token(value):
+            raise ValueError(
+                f"{label} must be a non-empty string or "
+                f"an int, got {value!r}; the record is "
+                "pinned to it, so it has to name a "
+                "revision")
+    if normalization not in ("token_mean",
+                             "microbatch_mean"):
+        raise ValueError(
+            "normalization must be 'token_mean' or "
+            f"'microbatch_mean', got {normalization!r}; "
+            "other loss normalizations are different "
+            "policies and need a different contract")
+    for label, value, floor in (
+            ("accumulation_steps", accumulation_steps, 2),
+            ("sequences_per_microbatch",
+             sequences_per_microbatch, 1),
+            ("max_sequence_length",
+             max_sequence_length, 1),
+            ("warmup_steps", warmup_steps, 0),
+            ("initial_optimizer_step",
+             initial_optimizer_step, 0)):
+        if isinstance(value, bool) \
+                or not isinstance(value, int) \
+                or value < floor:
+            raise ValueError(
+                f"{label} must be an int of at least "
+                f"{floor}, got {value!r}")
+    for label, value in (
+            ("base_learning_rate", base_learning_rate),
+            ("max_grad_norm", max_grad_norm)):
+        if not _pipeline_number_ok(value) or value <= 0:
+            raise ValueError(
+                f"{label} must be a positive finite "
+                f"number, got {value!r}")
+    if not _pipeline_number_ok(tolerance) \
+            or tolerance < 0:
+        raise ValueError(
+            "tolerance must be a nonnegative finite "
+            f"number, got {tolerance!r}")
+
+
+def _gradient_accumulation_scan(
+        record, model_revision, tokenizer_revision,
+        normalization, accumulation_steps,
+        sequences_per_microbatch, max_sequence_length,
+        base_learning_rate, warmup_steps, max_grad_norm,
+        initial_optimizer_step, tolerance):
+    violations = []
+    missing = []
+    stats = {
+        "normalization": normalization,
+        "accumulation_steps": accumulation_steps,
+        "windows": 0,
+        "microbatches": 0,
+        "optimizer_steps": 0,
+        "total_valid_tokens": 0,
+        "total_sequences": 0,
+        "partial_windows": 0,
+        "mean_loss": 0.0,
+        "final_optimizer_step": initial_optimizer_step,
+        "effective_batch_sequences":
+            accumulation_steps
+            * sequences_per_microbatch,
+        "clipped_windows": 0,
+        "max_grad_norm_before_clip": 0.0,
+    }
+
+    def violate(kind, reason, **fields):
+        violations.append({"kind": kind, "reason": reason,
+                           **fields})
+
+    def miss(text):
+        if text not in missing:
+            missing.append(text)
+
+    def is_int(value):
+        return isinstance(value, int) \
+            and not isinstance(value, bool)
+
+    def close(actual, expected):
+        return _pipeline_number_ok(actual) \
+            and abs(float(actual) - float(expected)) \
+            <= tolerance * max(1.0, abs(float(expected)))
+
+    if not isinstance(record, dict):
+        violate("malformed_record",
+                "gradient accumulation record is not a "
+                "dict, so nothing in it can be "
+                "recomputed",
+                record_type=type(record).__name__)
+        return violations, missing, stats
+
+    for field, wanted in (
+            ("model_revision", model_revision),
+            ("tokenizer_revision", tokenizer_revision),
+            ("normalization", normalization),
+            ("accumulation_steps", accumulation_steps),
+            ("sequences_per_microbatch",
+             sequences_per_microbatch),
+            ("max_sequence_length", max_sequence_length),
+            ("base_learning_rate", base_learning_rate),
+            ("warmup_steps", warmup_steps),
+            ("max_grad_norm", max_grad_norm),
+            ("initial_optimizer_step",
+             initial_optimizer_step)):
+        if field not in record:
+            miss(f"record does not state {field}")
+        elif record[field] != wanted \
+                or isinstance(record[field], bool):
+            violate(f"{field}_mismatch",
+                    f"record states {field} "
+                    f"{record[field]!r}, not the stated "
+                    f"{wanted!r}",
+                    field=field,
+                    expected=repr(wanted),
+                    actual=repr(record[field]))
+    for field in ("windows", "window_count",
+                  "microbatch_count", "optimizer_steps",
+                  "total_valid_tokens",
+                  "total_sequences", "partial_windows",
+                  "mean_loss", "final_optimizer_step",
+                  "effective_batch_sequences"):
+        if field not in record:
+            miss(f"record does not state {field}")
+
+    windows = record.get("windows")
+    if windows is not None \
+            and not isinstance(windows, list):
+        violate("malformed_record",
+                "windows is not a list, so the window "
+                "order is not stated",
+                windows_type=type(windows).__name__)
+        windows = None
+    if isinstance(windows, list) and not windows:
+        miss("record states no windows, so no "
+             "accumulation is evidenced")
+        windows = None
+
+    # Parsed window facts the summaries recompute from.
+    # A window that cannot be read in full sets
+    # windows_complete False, which suppresses the
+    # summary checks that would otherwise turn thin
+    # evidence into a second, misleading failure.
+    windows_complete = windows is not None
+    total_loss_sum = 0.0
+    next_microbatch_id = 0
+    previous_step_at = None
+    previous_finish = None
+    if windows is not None:
+        stats["windows"] = len(windows)
+        for index, window in enumerate(windows):
+            if not isinstance(window, dict):
+                windows_complete = False
+                violate("malformed_window",
+                        "a window is not a dict, so its "
+                        "microbatches and step cannot "
+                        "be recomputed",
+                        window_index=index)
+                continue
+            fields = ("window_id", "optimizer_step",
+                      "microbatches",
+                      "gradient_zeroed_before",
+                      "gradient_zeroed_at",
+                      "grad_norm_before_clip",
+                      "clip_coefficient",
+                      "grad_norm_after_clip",
+                      "clipped_at", "optimizer_stepped",
+                      "optimizer_step_at",
+                      "learning_rate",
+                      "microbatch_count", "valid_tokens",
+                      "weighted_loss", "partial")
+            absent = [field for field in fields
+                      if field not in window]
+            for field in absent:
+                windows_complete = False
+                miss(f"window {index} does not state "
+                     f"{field}")
+            if absent:
+                # Keep the microbatch sequence readable
+                # for the next window, so thin evidence
+                # here does not manufacture an id break
+                # there.
+                listed = window.get("microbatches")
+                if isinstance(listed, list):
+                    next_microbatch_id += len(listed)
+                    stats["microbatches"] += len(listed)
+                continue
+            microbatches = window["microbatches"]
+            if not isinstance(microbatches, list) \
+                    or not microbatches:
+                windows_complete = False
+                violate("malformed_window",
+                        "a window states no microbatch "
+                        "list, so its accumulation "
+                        "cannot be recomputed",
+                        window_index=index)
+                continue
+            if not is_int(window["window_id"]) \
+                    or window["window_id"] != index:
+                violate("window_id_mismatch",
+                        "a window id is not its place "
+                        "in the run, so windows cannot "
+                        "be tied to optimizer steps in "
+                        "order",
+                        window_index=index,
+                        window_id=repr(
+                            window["window_id"]))
+            expected_step = initial_optimizer_step + index
+            if not is_int(window["optimizer_step"]) \
+                    or window["optimizer_step"] \
+                    != expected_step:
+                violate("optimizer_step_mismatch",
+                        "a window states an optimizer "
+                        "step that is not the next step "
+                        "in sequence, so the step count "
+                        "and the data disagree",
+                        window_index=index,
+                        expected=expected_step,
+                        actual=repr(
+                            window["optimizer_step"]))
+            size = len(microbatches)
+            stats["microbatches"] += size
+            last = index == len(windows) - 1
+            if size > accumulation_steps:
+                violate("window_size_mismatch",
+                        "a window holds more "
+                        "microbatches than the stated "
+                        "accumulation steps, so one "
+                        "optimizer step covers more "
+                        "data than the run states",
+                        window_index=index, size=size,
+                        accumulation_steps=
+                        accumulation_steps)
+            elif size < accumulation_steps and not last:
+                violate("window_size_mismatch",
+                        "a window before the last holds "
+                        "fewer microbatches than the "
+                        "stated accumulation steps, so "
+                        "a microbatch was dropped or "
+                        "the step ran early",
+                        window_index=index, size=size,
+                        accumulation_steps=
+                        accumulation_steps)
+            partial = size < accumulation_steps
+            if partial:
+                stats["partial_windows"] += 1
+            if window["partial"] is not partial:
+                violate("partial_flag_mismatch",
+                        "a window states a partial flag "
+                        "that disagrees with its "
+                        "microbatch count against the "
+                        "stated accumulation steps",
+                        window_index=index, size=size,
+                        partial=repr(window["partial"]))
+            if window["microbatch_count"] != size \
+                    or isinstance(
+                        window["microbatch_count"], bool):
+                violate(
+                    "window_microbatch_count_mismatch",
+                    "a window states a microbatch "
+                    "count that is not the number of "
+                    "microbatches it lists",
+                    window_index=index, expected=size,
+                    actual=repr(
+                        window["microbatch_count"]))
+
+            # Microbatches: parse first, judge second,
+            # so the weights recompute from the whole
+            # window rather than a prefix of it.
+            parsed = []
+            window_complete = True
+            for position, entry in enumerate(
+                    microbatches):
+                if not isinstance(entry, dict):
+                    window_complete = False
+                    windows_complete = False
+                    next_microbatch_id += 1
+                    violate("malformed_microbatch",
+                            "a microbatch is not a "
+                            "dict, so its tokens and "
+                            "loss cannot be recomputed",
+                            window_index=index,
+                            position=position)
+                    continue
+                entry_fields = (
+                    "microbatch_id", "sequences",
+                    "valid_tokens", "loss_sum",
+                    "loss_mean", "weight",
+                    "scaled_loss", "optimizer_stepped",
+                    "clipped", "started_at",
+                    "finished_at")
+                entry_absent = [
+                    field for field in entry_fields
+                    if field not in entry]
+                for field in entry_absent:
+                    window_complete = False
+                    windows_complete = False
+                    miss(f"window {index} microbatch "
+                         f"{position} does not state "
+                         f"{field}")
+                if entry_absent:
+                    next_microbatch_id += 1
+                    continue
+                if not is_int(entry["microbatch_id"]) \
+                        or entry["microbatch_id"] \
+                        != next_microbatch_id:
+                    violate("microbatch_id_mismatch",
+                            "a microbatch id is not "
+                            "the next id in sequence, "
+                            "so a microbatch was "
+                            "dropped, replayed, or "
+                            "reordered",
+                            window_index=index,
+                            position=position,
+                            expected=next_microbatch_id,
+                            actual=repr(
+                                entry["microbatch_id"]))
+                next_microbatch_id += 1
+                if entry["sequences"] \
+                        != sequences_per_microbatch \
+                        or isinstance(
+                            entry["sequences"], bool):
+                    violate("sequences_mismatch",
+                            "a microbatch states a "
+                            "sequence count other than "
+                            "the stated geometry, so "
+                            "the effective batch is "
+                            "not the stated one",
+                            window_index=index,
+                            position=position,
+                            expected=
+                            sequences_per_microbatch,
+                            actual=repr(
+                                entry["sequences"]))
+                valid = entry["valid_tokens"]
+                if not is_int(valid) or valid < 1 \
+                        or valid > \
+                        sequences_per_microbatch \
+                        * max_sequence_length:
+                    violate("valid_tokens_out_of_range",
+                            "a microbatch states valid "
+                            "tokens outside one to "
+                            "sequences times maximum "
+                            "sequence length, so its "
+                            "weight cannot be the "
+                            "stated one",
+                            window_index=index,
+                            position=position,
+                            valid_tokens=repr(valid))
+                    window_complete = False
+                    windows_complete = False
+                    continue
+                if not _pipeline_number_ok(
+                        entry["loss_sum"]) \
+                        or entry["loss_sum"] < 0 \
+                        or not _pipeline_number_ok(
+                            entry["started_at"]) \
+                        or not _pipeline_number_ok(
+                            entry["finished_at"]) \
+                        or entry["started_at"] < 0 \
+                        or entry["finished_at"] \
+                        <= entry["started_at"]:
+                    violate("malformed_microbatch",
+                            "a microbatch states a "
+                            "loss or times that cannot "
+                            "be read",
+                            window_index=index,
+                            position=position,
+                            loss_sum=repr(
+                                entry["loss_sum"]),
+                            started_at=repr(
+                                entry["started_at"]),
+                            finished_at=repr(
+                                entry["finished_at"]))
+                    window_complete = False
+                    windows_complete = False
+                    continue
+                if previous_finish is not None \
+                        and entry["started_at"] \
+                        < previous_finish - tolerance:
+                    violate("microbatch_time_overlap",
+                            "a microbatch starts before "
+                            "the previous microbatch "
+                            "finished, so one device "
+                            "states two accumulations "
+                            "at once",
+                            window_index=index,
+                            position=position,
+                            started_at=
+                            entry["started_at"],
+                            previous_finished_at=
+                            previous_finish)
+                previous_finish = max(
+                    previous_finish or 0.0,
+                    float(entry["finished_at"]))
+                if entry["optimizer_stepped"] is not False:
+                    violate("premature_optimizer_step",
+                            "the optimizer stepped "
+                            "inside a window, before "
+                            "the accumulated gradient "
+                            "was complete",
+                            window_index=index,
+                            position=position)
+                if entry["clipped"] is not False:
+                    violate("microbatch_clipped",
+                            "a microbatch was clipped "
+                            "on its own instead of "
+                            "once on the accumulated "
+                            "gradient, which changes "
+                            "the update direction",
+                            window_index=index,
+                            position=position)
+                parsed.append(entry)
+            if not window_complete \
+                    or len(parsed) != size:
+                continue
+
+            window_tokens = sum(
+                entry["valid_tokens"] for entry in parsed)
+            stats["total_valid_tokens"] += window_tokens
+            stats["total_sequences"] += \
+                size * sequences_per_microbatch
+            total_loss_sum += sum(
+                float(entry["loss_sum"])
+                for entry in parsed)
+            if window["valid_tokens"] != window_tokens \
+                    or isinstance(
+                        window["valid_tokens"], bool):
+                violate("window_valid_tokens_mismatch",
+                        "a window states valid tokens "
+                        "that do not sum from its "
+                        "microbatches",
+                        window_index=index,
+                        expected=window_tokens,
+                        actual=repr(
+                            window["valid_tokens"]))
+            weight_sum = 0.0
+            weighted_loss = 0.0
+            for position, entry in enumerate(parsed):
+                if normalization == "token_mean":
+                    weight = entry["valid_tokens"] \
+                        / window_tokens
+                else:
+                    weight = 1.0 / size
+                loss_mean = float(entry["loss_sum"]) \
+                    / entry["valid_tokens"]
+                if not close(entry["loss_mean"],
+                             loss_mean):
+                    violate("loss_mean_mismatch",
+                            "a microbatch states a "
+                            "mean loss that is not "
+                            "its loss sum over its "
+                            "valid tokens",
+                            window_index=index,
+                            position=position,
+                            expected=loss_mean,
+                            actual=repr(
+                                entry["loss_mean"]))
+                if not close(entry["weight"], weight):
+                    violate(
+                        "microbatch_weight_mismatch",
+                        "a microbatch weight is not "
+                        "the stated normalization "
+                        "over the window that ran, "
+                        "so its gradient votes with "
+                        "the wrong share",
+                        window_index=index,
+                        position=position,
+                        expected=weight,
+                        actual=repr(entry["weight"]))
+                if _pipeline_number_ok(entry["weight"]):
+                    weight_sum += float(entry["weight"])
+                scaled = weight * loss_mean
+                weighted_loss += scaled
+                if not close(entry["scaled_loss"],
+                             scaled):
+                    violate("scaled_loss_mismatch",
+                            "a microbatch scaled loss "
+                            "is not its weight times "
+                            "its mean loss under the "
+                            "stated normalization",
+                            window_index=index,
+                            position=position,
+                            expected=scaled,
+                            actual=repr(
+                                entry["scaled_loss"]))
+            if not close(weight_sum, 1.0):
+                violate("weight_sum_mismatch",
+                        "the microbatch weights in a "
+                        "window do not sum to one, so "
+                        "the step is scaled by that "
+                        "sum instead of the stated "
+                        "normalization",
+                        window_index=index,
+                        weight_sum=weight_sum)
+            if not close(window["weighted_loss"],
+                         weighted_loss):
+                violate("weighted_loss_mismatch",
+                        "a window states a weighted "
+                        "loss that does not recompute "
+                        "from its microbatches under "
+                        "the stated normalization",
+                        window_index=index,
+                        expected=weighted_loss,
+                        actual=repr(
+                            window["weighted_loss"]))
+
+            first_start = float(parsed[0]["started_at"])
+            last_finish = float(
+                parsed[-1]["finished_at"])
+            zeroed_at = window["gradient_zeroed_at"]
+            if window["gradient_zeroed_before"] \
+                    is not True \
+                    or not _pipeline_number_ok(zeroed_at) \
+                    or zeroed_at < 0 \
+                    or zeroed_at > first_start + tolerance \
+                    or (previous_step_at is not None
+                        and zeroed_at
+                        < previous_step_at - tolerance):
+                violate("gradients_not_zeroed",
+                        "gradients were not zeroed "
+                        "after the previous step and "
+                        "before this window, so the "
+                        "previous window carries into "
+                        "this step",
+                        window_index=index,
+                        gradient_zeroed_at=repr(zeroed_at),
+                        first_microbatch_started_at=
+                        first_start)
+            norm_before = window["grad_norm_before_clip"]
+            if not _pipeline_number_ok(norm_before) \
+                    or norm_before < 0:
+                violate("malformed_window",
+                        "a window states a gradient "
+                        "norm that cannot be read",
+                        window_index=index,
+                        grad_norm_before_clip=repr(
+                            norm_before))
+                windows_complete = False
+                continue
+            stats["max_grad_norm_before_clip"] = max(
+                stats["max_grad_norm_before_clip"],
+                float(norm_before))
+            if norm_before > max_grad_norm:
+                stats["clipped_windows"] += 1
+            coefficient = 1.0 if norm_before == 0 else min(
+                1.0, float(max_grad_norm)
+                / float(norm_before))
+            if not close(window["clip_coefficient"],
+                         coefficient):
+                violate("clip_coefficient_mismatch",
+                        "a window clip coefficient is "
+                        "not min(1, maximum norm over "
+                        "the accumulated norm)",
+                        window_index=index,
+                        expected=coefficient,
+                        actual=repr(
+                            window["clip_coefficient"]))
+            norm_after = float(norm_before) * coefficient
+            if not close(window["grad_norm_after_clip"],
+                         norm_after):
+                violate("grad_norm_after_clip_mismatch",
+                        "a window states a clipped "
+                        "norm that is not the "
+                        "accumulated norm times the "
+                        "clip coefficient, so the "
+                        "update length is not the "
+                        "stated one",
+                        window_index=index,
+                        expected=norm_after,
+                        actual=repr(
+                            window["grad_norm_after_clip"]))
+            clipped_at = window["clipped_at"]
+            step_at = window["optimizer_step_at"]
+            if not _pipeline_number_ok(clipped_at) \
+                    or clipped_at < last_finish - tolerance \
+                    or (_pipeline_number_ok(step_at)
+                        and clipped_at
+                        > step_at + tolerance):
+                violate("clip_time_out_of_order",
+                        "clipping did not run after "
+                        "the last microbatch and "
+                        "before the optimizer step, "
+                        "so it clipped a partial "
+                        "gradient",
+                        window_index=index,
+                        clipped_at=repr(clipped_at),
+                        last_microbatch_finished_at=
+                        last_finish)
+            if window["optimizer_stepped"] is not True:
+                violate("optimizer_not_stepped",
+                        "a window accumulated "
+                        "gradients and never stepped, "
+                        "so its data trained nothing",
+                        window_index=index)
+            if not _pipeline_number_ok(step_at) \
+                    or step_at < last_finish - tolerance:
+                violate("optimizer_step_early",
+                        "the optimizer step time is "
+                        "before the last microbatch "
+                        "finished, so the step used a "
+                        "partial gradient",
+                        window_index=index,
+                        optimizer_step_at=repr(step_at),
+                        last_microbatch_finished_at=
+                        last_finish)
+            elif previous_step_at is not None \
+                    and step_at <= previous_step_at:
+                violate("optimizer_step_early",
+                        "an optimizer step time is "
+                        "not after the previous "
+                        "window step, so the steps "
+                        "cannot be told apart",
+                        window_index=index,
+                        optimizer_step_at=step_at,
+                        previous_step_at=
+                        previous_step_at)
+            if _pipeline_number_ok(step_at):
+                previous_step_at = float(step_at)
+                stats["optimizer_steps"] += 1
+            if warmup_steps:
+                rate = float(base_learning_rate) * min(
+                    1.0, (expected_step + 1)
+                    / warmup_steps)
+            else:
+                rate = float(base_learning_rate)
+            if not close(window["learning_rate"], rate):
+                violate("learning_rate_mismatch",
+                        "a window learning rate is "
+                        "not the stated warmup "
+                        "schedule at its optimizer "
+                        "step, so the schedule ran "
+                        "per microbatch or per "
+                        "something else",
+                        window_index=index,
+                        expected=rate,
+                        actual=repr(
+                            window["learning_rate"]))
+        stats["final_optimizer_step"] = \
+            initial_optimizer_step + stats["windows"]
+        if stats["total_valid_tokens"]:
+            stats["mean_loss"] = total_loss_sum \
+                / stats["total_valid_tokens"]
+
+    if windows_complete:
+        for field, expected in (
+                ("window_count", stats["windows"]),
+                ("microbatch_count",
+                 stats["microbatches"]),
+                ("optimizer_steps",
+                 stats["optimizer_steps"]),
+                ("total_valid_tokens",
+                 stats["total_valid_tokens"]),
+                ("total_sequences",
+                 stats["total_sequences"]),
+                ("partial_windows",
+                 stats["partial_windows"]),
+                ("final_optimizer_step",
+                 stats["final_optimizer_step"]),
+                ("effective_batch_sequences",
+                 stats["effective_batch_sequences"])):
+            if field in record \
+                    and (record[field] != expected
+                         or isinstance(record[field],
+                                       bool)):
+                violate("summary_mismatch",
+                        f"record states {field} "
+                        f"{record[field]!r}, not the "
+                        f"{expected!r} the windows "
+                        "recompute to",
+                        field=field, expected=expected,
+                        actual=repr(record[field]))
+        if "mean_loss" in record \
+                and not close(record["mean_loss"],
+                              stats["mean_loss"]):
+            violate("summary_mismatch",
+                    "record states a mean loss that "
+                    "is not the total loss sum over "
+                    "the total valid tokens",
+                    field="mean_loss",
+                    expected=stats["mean_loss"],
+                    actual=repr(record["mean_loss"]))
+    return violations, missing, stats
+
+
+def _gradient_accumulation_verdict(
+        record, model_revision, tokenizer_revision,
+        normalization, accumulation_steps,
+        sequences_per_microbatch, max_sequence_length,
+        base_learning_rate, warmup_steps, max_grad_norm,
+        initial_optimizer_step, tolerance):
+    _validate_gradient_accumulation_args(
+        model_revision, tokenizer_revision, normalization,
+        accumulation_steps, sequences_per_microbatch,
+        max_sequence_length, base_learning_rate,
+        warmup_steps, max_grad_norm,
+        initial_optimizer_step, tolerance)
+    violations, missing, stats = \
+        _gradient_accumulation_scan(
+            record, model_revision, tokenizer_revision,
+            normalization, accumulation_steps,
+            sequences_per_microbatch, max_sequence_length,
+            base_learning_rate, warmup_steps,
+            max_grad_norm, initial_optimizer_step,
+            tolerance)
+    if violations:
+        verdict = "fail"
+    elif missing:
+        verdict = "unknown"
+    else:
+        verdict = "pass"
+    stats = {**stats,
+             "violations": len(violations),
+             "missing_evidence": list(missing)}
+    return verdict, violations, missing, stats
+
+
+def verify_gradient_accumulation(
+        record, model_revision, tokenizer_revision,
+        normalization, accumulation_steps,
+        sequences_per_microbatch, max_sequence_length,
+        base_learning_rate, warmup_steps, max_grad_norm,
+        initial_optimizer_step, tolerance=1e-6):
+    """Verify a gradient accumulation record, naming
+    every violation found.
+
+    Returns a dict with ``verdict`` (``"pass"``,
+    ``"fail"``, or ``"unknown"`` on thin evidence),
+    ``violations`` (one entry per broken rule, with the
+    window and microbatch named), ``missing_evidence``
+    (what the record does not state, which is why an
+    unknown is not a pass), and ``stats``. The record
+    states the model and tokenizer revisions, the
+    normalization (``"token_mean"`` or
+    ``"microbatch_mean"``), the accumulation steps, the
+    sequences per microbatch, the maximum sequence
+    length, the base learning rate, the warmup steps,
+    the maximum gradient norm, the initial optimizer
+    step, the windows with their microbatches, and the
+    summaries. Weights must recompute under the stated
+    normalization over the window that ran, a partial
+    window is last only and scales by itself, gradients
+    are zeroed before each window, clipping runs once
+    on the accumulated gradient, the optimizer steps
+    once per window at the warmup schedule rate for
+    that step, and the summaries must recompute. Bad
+    arguments (an unknown normalization, fewer than two
+    accumulation steps, a nonpositive rate or norm
+    bound) raise ValueError instead of stating
+    nothing."""
+    verdict, violations, missing, stats = \
+        _gradient_accumulation_verdict(
+            record, model_revision, tokenizer_revision,
+            normalization, accumulation_steps,
+            sequences_per_microbatch, max_sequence_length,
+            base_learning_rate, warmup_steps,
+            max_grad_norm, initial_optimizer_step,
+            tolerance)
+    return {"verdict": verdict,
+            "violations": violations,
+            "missing_evidence": missing,
+            "stats": stats}
+
+
+def gradient_accumulation_ok(
+        record, model_revision, tokenizer_revision,
+        normalization, accumulation_steps,
+        sequences_per_microbatch, max_sequence_length,
+        base_learning_rate, warmup_steps, max_grad_norm,
+        initial_optimizer_step, tolerance=1e-6):
+    """Predicate form: (True, None) only when the record
+    passes with full evidence. A fail returns (False,
+    counterexample) carrying every violation; an unknown
+    on thin evidence also returns False, with the
+    missing evidence named, because a contract that
+    passes on no evidence proves nothing. Use
+    ``verify_gradient_accumulation`` when pass, fail,
+    and unknown must stay distinct."""
+    verdict, violations, missing, stats = \
+        _gradient_accumulation_verdict(
+            record, model_revision, tokenizer_revision,
+            normalization, accumulation_steps,
+            sequences_per_microbatch, max_sequence_length,
+            base_learning_rate, warmup_steps,
+            max_grad_norm, initial_optimizer_step,
+            tolerance)
+    if verdict == "pass":
+        return True, None
+    if verdict == "fail":
+        first = violations[0]
+        return False, {
+            **first,
+            "violation_count": len(violations),
+            "violations": violations,
+            "missing_evidence": missing,
+        }
+    return False, {
+        "reason": "gradient accumulation: insufficient "
+                  "evidence to settle the statement "
+                  "(unknown, not a pass)",
+        "kind": "insufficient_evidence",
+        "missing_evidence": missing,
+        "violations": [],
+    }
+
+
+def gradient_accumulation_stats(
+        record, model_revision, tokenizer_revision,
+        normalization, accumulation_steps,
+        sequences_per_microbatch, max_sequence_length,
+        base_learning_rate, warmup_steps, max_grad_norm,
+        initial_optimizer_step, tolerance=1e-6):
+    """Gradient accumulation arithmetic over a record,
+    without a verdict: window and microbatch counts,
+    optimizer steps, total valid tokens and sequences,
+    partial and clipped window counts, token mean loss,
+    final optimizer step, effective batch sequences,
+    largest accumulated norm, and the violation and
+    missing evidence counts. Raises ValueError for bad
+    arguments; use ``verify_gradient_accumulation`` for
+    the named violations."""
+    _, _, _, stats = _gradient_accumulation_verdict(
+        record, model_revision, tokenizer_revision,
+        normalization, accumulation_steps,
+        sequences_per_microbatch, max_sequence_length,
+        base_learning_rate, warmup_steps, max_grad_norm,
+        initial_optimizer_step, tolerance)
+    return stats
+
+
+def gradient_accumulation_contract(
+        model_revision, tokenizer_revision,
+        normalization, accumulation_steps,
+        sequences_per_microbatch, max_sequence_length,
+        base_learning_rate, warmup_steps, max_grad_norm,
+        initial_optimizer_step, tolerance=1e-6,
+        name="gradient_accumulation"):
+    """Contract for fn(spec, ...) -> accumulation record,
+    where the output record must pass the gradient
+    accumulation statement with full evidence; an
+    unknown on thin evidence fails the contract, since
+    check() passing on no evidence would prove nothing.
+    The statement is snapshotted when the contract is
+    built, so later mutation cannot rewrite it, and a
+    self-contradicting statement raises ValueError
+    there instead of failing every check later. The
+    input must be a dict stating at least two
+    accumulation steps and a positive sequence count;
+    that precondition is what lets check() shrink a
+    counterexample without shrinking it into a malformed
+    input that fails for the wrong reason."""
+    _validate_gradient_accumulation_args(
+        model_revision, tokenizer_revision, normalization,
+        accumulation_steps, sequences_per_microbatch,
+        max_sequence_length, base_learning_rate,
+        warmup_steps, max_grad_norm,
+        initial_optimizer_step, tolerance)
+    snapshot = copy.deepcopy(
+        (model_revision, tokenizer_revision,
+         normalization, accumulation_steps,
+         sequences_per_microbatch, max_sequence_length,
+         base_learning_rate, warmup_steps, max_grad_norm,
+         initial_optimizer_step, tolerance))
+
+    def requires(spec, *rest):
+        return isinstance(spec, dict) \
+            and isinstance(
+                spec.get("accumulation_steps"), int) \
+            and not isinstance(
+                spec.get("accumulation_steps"), bool) \
+            and spec["accumulation_steps"] >= 2 \
+            and isinstance(
+                spec.get("sequences_per_microbatch"),
+                int) \
+            and not isinstance(
+                spec.get("sequences_per_microbatch"),
+                bool) \
+            and spec["sequences_per_microbatch"] >= 1
+
+    def ensures(*args):
+        result = args[-1]
+        if not isinstance(result, dict):
+            return False
+        ok, _ = gradient_accumulation_ok(result,
+                                         *snapshot)
+        return ok
+
+    return Contract(requires=requires, ensures=ensures,
+                    name=name)
+
+
+def check_gradient_accumulation(
+        record, model_revision, tokenizer_revision,
+        normalization, accumulation_steps,
+        sequences_per_microbatch, max_sequence_length,
+        base_learning_rate, warmup_steps, max_grad_norm,
+        initial_optimizer_step, tolerance=1e-6):
+    """Exact gradient accumulation check over a record
+    you already have. Verdict TESTED is a pass with
+    full evidence over these windows, FAILED names
+    every violation in the counterexample, and UNKNOWN
+    means the record states too little to settle the
+    statement (no revision, mode, accumulation count,
+    geometry, rate, warmup, norm bound, initial step,
+    windows, or summaries, a window or microbatch
+    without its fields), with the missing evidence
+    named instead of a pass dressed as proof."""
+    verdict, violations, missing, stats = \
+        _gradient_accumulation_verdict(
+            record, model_revision, tokenizer_revision,
+            normalization, accumulation_steps,
+            sequences_per_microbatch, max_sequence_length,
+            base_learning_rate, warmup_steps,
+            max_grad_norm, initial_optimizer_step,
+            tolerance)
+    report = Report(
+        function="check_gradient_accumulation",
+        verdict={"pass": Verdict.TESTED,
+                 "fail": Verdict.FAILED,
+                 "unknown": Verdict.UNKNOWN}[verdict],
+        cases_run=stats["microbatches"])
+    if verdict == "fail":
+        report.counterexample = {
+            **violations[0],
+            "violation_count": len(violations),
+            "violations": violations,
+            "missing_evidence": missing,
+        }
+    elif verdict == "unknown":
+        report.counterexample = {
+            "reason": "gradient accumulation: "
+                      "insufficient evidence to settle "
+                      "the statement (unknown, not a "
+                      "pass)",
+            "kind": "insufficient_evidence",
+            "missing_evidence": missing,
+        }
+    report.notes.append(
+        "exact over the record given, under the stated "
+        "token mean or microbatch mean normalization "
+        "with partial windows scaling by themselves; "
+        "whether the stated loss sums came from the "
+        "stated tokens, whether the gradients really "
+        "accumulated without an early step, and whether "
+        "the optimizer really stepped at the stated "
+        "rate are outside what these numbers can "
+        "settle, and later windows are not covered")
+    report.notes.append(
+        f"gradient accumulation: "
+        f"normalization={stats['normalization']} "
+        f"accumulation_steps="
+        f"{stats['accumulation_steps']} "
+        f"windows={stats['windows']} "
+        f"microbatches={stats['microbatches']} "
+        f"optimizer_steps={stats['optimizer_steps']} "
+        f"partial_windows={stats['partial_windows']} "
+        f"mean_loss={stats['mean_loss']:.6f} "
+        f"violations={stats['violations']}")
+    return report

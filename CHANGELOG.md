@@ -1,5 +1,93 @@
 # Changelog
 
+## 0.31.0
+
+- Gradient accumulation window contracts in
+  `holds.frames`: `verify_gradient_accumulation`,
+  `gradient_accumulation_ok`,
+  `gradient_accumulation_stats`,
+  `gradient_accumulation_contract`, and
+  `check_gradient_accumulation` verify a declared
+  accumulation record against stated model and
+  tokenizer revisions, normalization mode,
+  accumulation steps, sequences per microbatch,
+  maximum sequence length, base learning rate, warmup
+  steps, maximum gradient norm, and initial optimizer
+  step. Under the token mean mode a microbatch weight
+  is its valid tokens over the window valid tokens,
+  and under the microbatch mean mode it is one over
+  the microbatches in the window, so averaging
+  microbatch means over uneven token counts while
+  claiming a token mean fails naming the microbatch.
+  The denominator is the window that ran, never the
+  stated accumulation count: a partial final window
+  scales by its own microbatches and tokens, and a
+  partial window anywhere but last fails as a dropped
+  microbatch. Gradients must zero after the previous
+  step and before each window, clipping runs once on
+  the accumulated gradient after the last microbatch
+  with coefficient min(1, maximum norm over the
+  accumulated norm), and the optimizer steps exactly
+  once per window after clipping at the linear warmup
+  rate stated for that optimizer step, so stepping or
+  advancing the schedule per microbatch, clipping per
+  microbatch, and skipping clipping past the bound
+  all fail naming the window. Microbatch and window
+  ids and optimizer steps run consecutively from the
+  stated initial step, microbatch intervals do not
+  overlap, and the window and microbatch counts,
+  optimizer steps, total valid tokens and sequences,
+  partial windows, token mean loss, final optimizer
+  step, and effective batch sequences must recompute
+  from the record. Loss normalization by sequence
+  count with variable sequences per microbatch,
+  accumulation across data parallel ranks, and
+  schedules past linear warmup are different policies
+  and need a different contract. Every violation
+  found is named, not just the first. Thin evidence
+  (no revision, mode, accumulation count, geometry,
+  rate, warmup, norm bound, initial step, windows, or
+  summaries, a window or microbatch without its
+  fields) returns unknown with the missing evidence
+  named, never a pass; malformed records (a window or
+  microbatch id out of sequence, a bool where a count
+  belongs, a negative loss or norm, a microbatch
+  ending at or before it starts) fail.
+  `gradient_accumulation_stats` reports window and
+  microbatch counts, optimizer steps, total valid
+  tokens and sequences, partial and clipped window
+  counts, token mean loss, final optimizer step,
+  effective batch sequences, and the largest
+  accumulated norm, without a verdict. Whether the
+  stated loss sums came from the stated tokens,
+  whether the gradients really accumulated without an
+  early step, and whether the optimizer really
+  stepped at the stated rate are outside what these
+  numbers can settle; the report note says so.
+- Worked example: three full windows of four
+  microbatches and a partial final window of two,
+  eight sequences per microbatch with varying valid
+  tokens under token mean normalization, two windows
+  clipping and two not, in
+  `examples/dataframe_contracts.py`.
+- Seeded-bug benchmark: three gradient accumulation
+  faults added (a partial final window scaled by the
+  full accumulation count, the optimizer stepping
+  inside a window, clipping skipped past the bound),
+  84 of 84 caught. Seeded random eval in the tests:
+  300 seeded synthetic runs with clean records pass
+  300 of 300, a norm exactly at the clip bound
+  passes 300 of 300, and a partial window scaled by
+  the full count, a premature optimizer step, skipped
+  clipping, gradients not zeroed, a learning rate
+  ahead of the schedule, an understated mean loss,
+  and a revision mismatch are each detected in 300 of
+  300 cases with their named kinds. The eval losses,
+  norms, and times are synthetic, with no real model,
+  no real optimizer, and no GPU.
+- Tests: 828 total (41 new gradient accumulation
+  tests), 4 SMT tests skip when z3-solver is absent.
+
 ## 0.30.0
 
 - Rollout weight sync contracts for reinforcement

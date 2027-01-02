@@ -89,7 +89,7 @@ It is deliberately honest about limits:
 4. CSV field round trip: quoting then decoding is identity,
    including commas, quotes, and line breaks.
 
-`examples/dataframe_contracts.py` adds twenty-six dataframe shaped
+`examples/dataframe_contracts.py` adds twenty-seven dataframe shaped
 components over plain dict rows: group split (no group on both
 sides), time split (train strictly before the cutoff), feature
 selection (no target, no forbidden columns, nothing dropped), a
@@ -142,11 +142,18 @@ gate weights, capacity admission, and expert loads
 recompute from the router probabilities, and a pipeline
 parallel schedule published only while its phase order,
 dependencies, bubble fraction, and peak held activations
-recompute from the stated stage times.
+recompute from the stated stage times, and a rollout
+weight sync published only while every worker applies
+the new version after its shards arrive and admission
+matches the staleness bound, and gradient accumulation
+windows published only while microbatch weights
+recompute under the stated normalization, a partial
+final window scales by itself, and the optimizer steps
+once per window.
 
 ## Seeded-bug benchmark
 
-`benchmarks/seeded_bugs.py` runs seventy-eight plausible but wrong
+`benchmarks/seeded_bugs.py` runs eighty-four plausible but wrong
 implementations against the same contracts: rounding the wrong
 way, float money math, sorting away the median anchor, dropping a
 chunk boundary, a batch shifted by a unit change, order ids cast
@@ -190,8 +197,11 @@ bubble of zero or half its peak held activations, a
 rollout weight sync leaving one worker on the old
 version, admitting stale work, or relabelling a
 trajectory with a version its worker had not applied,
-and similar.
-Current result: 81 of 81 caught, each with a concrete
+a gradient accumulation run scaling a partial final
+window by the full accumulation count, stepping the
+optimizer inside a window, or skipping clipping, and
+similar.
+Current result: 84 of 84 caught, each with a concrete
 counterexample. Results in `benchmarks/results.json`.
 
 One honest note from building it: the first quantile contract
@@ -1124,6 +1134,68 @@ over plain dict rows, no dataframe library needed:
   eval versions, checksums, and times are synthetic,
   with no real trainer, no real rollout workers, and no
   GPU, and that limit is stated with the numbers.
+- Gradient accumulation windows: microbatch weights
+  recompute under the stated normalization over the
+  window that ran, token mean weighting each microbatch
+  by its share of the window valid tokens and
+  microbatch mean weighting each microbatch mean
+  equally, so averaging means over uneven token counts
+  while claiming a token mean fails naming the
+  microbatch. A partial window is last only and scales
+  by its own microbatches and tokens, never by the
+  stated accumulation count, so the short final window
+  of an epoch shrinking its step by the missing
+  fraction fails, and a short window mid run fails as
+  a dropped microbatch. Gradients are zeroed after the
+  previous step and before each window, clipping runs
+  once on the accumulated gradient after the last
+  microbatch with coefficient min(1, maximum norm over
+  the accumulated norm), and the optimizer steps
+  exactly once per window after clipping, at the
+  linear warmup rate stated for that optimizer step,
+  so stepping or advancing the schedule per microbatch
+  and clipping per microbatch both fail. Microbatch
+  and window ids and optimizer steps run consecutively
+  from the stated initial step, microbatch intervals
+  do not overlap, and the window and microbatch
+  counts, optimizer steps, total valid tokens and
+  sequences, partial windows, token mean loss, final
+  optimizer step, and effective batch sequences must
+  recompute from the record. The record is pinned to
+  the stated model and tokenizer revisions,
+  normalization, accumulation steps, sequences per
+  microbatch, maximum sequence length, base learning
+  rate, warmup steps, maximum gradient norm, and
+  initial optimizer step. Loss normalization by
+  sequence count with variable sequences per
+  microbatch, accumulation across data parallel ranks,
+  and schedules past linear warmup are different
+  policies and need a different contract; this one
+  states the two modes above. Every violation found
+  is named, not just the first. Thin evidence (no
+  revision, mode, accumulation count, geometry, rate,
+  warmup, norm bound, initial step, windows, or
+  summaries, a window or microbatch without its
+  fields) is unknown, not a pass, with the missing
+  evidence named; `verify_gradient_accumulation`
+  returns pass, fail, or unknown with the full
+  violation list. Whether the stated loss sums came
+  from the stated tokens, whether the gradients really
+  accumulated without an early step, and whether the
+  optimizer really stepped at the stated rate are
+  outside what these numbers can settle, and the
+  report note says so. In the seeded eval behind the
+  tests, 300 seeded synthetic runs with clean records
+  pass 300 of 300, a norm exactly at the clip bound
+  passes 300 of 300, and a partial window scaled by
+  the full count, a premature optimizer step, skipped
+  clipping, gradients not zeroed, a learning rate
+  ahead of the schedule, an understated mean loss,
+  and a revision mismatch are each detected in 300 of
+  300 cases with their named kinds. The eval losses,
+  norms, and times are synthetic, with no real model,
+  no real optimizer, and no GPU, and that limit is
+  stated with the numbers.
 
 Each invariant is a predicate (`is_separated`, `schema_holds`,
 `leakage_free`, `unique_keys`, `point_in_time_ok`,
@@ -1137,7 +1209,8 @@ Each invariant is a predicate (`is_separated`, `schema_holds`,
 `constrained_decoding_ok`, `lora_merge_ok`,
 `speculative_decoding_ok`, `prefix_cache_ok`,
 `moe_routing_ok`, `pipeline_parallel_ok`,
-`rollout_weight_sync_ok`),
+`rollout_weight_sync_ok`,
+`gradient_accumulation_ok`),
 a contract
 factory for `check()`
 (`separation_contract`, `schema_contract`, `leakage_contract`,
@@ -1156,7 +1229,8 @@ factory for `check()`
 `speculative_decoding_contract`,
 `prefix_cache_contract`, `moe_routing_contract`,
 `pipeline_parallel_contract`,
-`rollout_weight_sync_contract`),
+`rollout_weight_sync_contract`,
+`gradient_accumulation_contract`),
 and a direct checker for data you already have
 (`check_separation`, `check_schema`, `check_leakage`,
 `check_unique`, `check_point_in_time`, `check_join`,
@@ -1171,7 +1245,8 @@ and a direct checker for data you already have
 `check_speculative_decoding`,
 `check_prefix_cache`, `check_moe_routing`,
 `check_pipeline_parallel`,
-`check_rollout_weight_sync`).
+`check_rollout_weight_sync`,
+`check_gradient_accumulation`).
 `drift_stats` gives the
 per-column PSI, bin
 shares, and quantile shifts without a verdict, the way
@@ -1185,8 +1260,9 @@ shares, and quantile shifts without a verdict, the way
 `lora_merge_stats`,
 `speculative_decoding_stats`,
 `prefix_cache_stats`, `moe_routing_stats`,
-`pipeline_parallel_stats`, and
-`rollout_weight_sync_stats` give their
+`pipeline_parallel_stats`,
+`rollout_weight_sync_stats`, and
+`gradient_accumulation_stats` give their
 arithmetic.
 Direct checks return verdict TESTED with the row count: exact
 over these rows, silent about tomorrow's.

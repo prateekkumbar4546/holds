@@ -118,7 +118,15 @@ receives every weight shard with the trainer checksum
 and applies only after its last shard arrived, a
 trajectory states the policy version its worker had
 applied when it started, admission matches the stated
-staleness bound exactly, and thin evidence is unknown).
+staleness bound exactly, and thin evidence is unknown),
+and gradient accumulation windows (microbatch weights
+recompute under the stated token mean or microbatch
+mean normalization over the window that ran, a partial
+final window scales by itself, gradients are zeroed
+before each window, clipping runs once on the
+accumulated gradient, and the optimizer steps once per
+window at the warmup schedule rate, and thin evidence
+is unknown).
 
 Standard library only. Runs on a laptop.
 """
@@ -240,6 +248,11 @@ from .frames import (
     rollout_weight_sync_stats,
     check_rollout_weight_sync,
     verify_rollout_weight_sync,
+    gradient_accumulation_contract,
+    gradient_accumulation_ok,
+    gradient_accumulation_stats,
+    check_gradient_accumulation,
+    verify_gradient_accumulation,
     lora_merge_stats,
     check_lora_merge,
     verify_lora_merge,
@@ -266,7 +279,7 @@ from .frames import (
     separation_contract,
 )
 
-__version__ = "0.30.0"
+__version__ = "0.31.0"
 __all__ = [
     "Contract",
     "ContractViolation",
@@ -404,6 +417,11 @@ __all__ = [
     "rollout_weight_sync_stats",
     "check_rollout_weight_sync",
     "verify_rollout_weight_sync",
+    "gradient_accumulation_contract",
+    "gradient_accumulation_ok",
+    "gradient_accumulation_stats",
+    "check_gradient_accumulation",
+    "verify_gradient_accumulation",
     "join_cardinality",
     "join_contract",
     "check_join",

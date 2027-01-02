@@ -1,6 +1,6 @@
 {
-  "caught": 81,
-  "total": 81,
+  "caught": 84,
+  "total": 84,
   "variants": [
     {
       "variant": "cap rounds up",
@@ -3490,6 +3490,115 @@
             "field": "mean_admitted_staleness",
             "actual": "1.55",
             "expected": 1.45
+          }
+        ],
+        "missing_evidence": []
+      }
+    },
+    {
+      "variant": "grad accum partial scaled by full",
+      "detected": true,
+      "verdict": "FAILED",
+      "cases_run": 14,
+      "counterexample": {
+        "kind": "microbatch_weight_mismatch",
+        "reason": "a microbatch weight is not the stated normalization over the window that ran, so its gradient votes with the wrong share",
+        "window_index": 3,
+        "position": 0,
+        "expected": 0.48996336996337,
+        "actual": "0.244981684981685",
+        "violation_count": 5,
+        "violations": [
+          {
+            "kind": "microbatch_weight_mismatch",
+            "reason": "a microbatch weight is not the stated normalization over the window that ran, so its gradient votes with the wrong share",
+            "window_index": 3,
+            "position": 0,
+            "expected": 0.48996336996337,
+            "actual": "0.244981684981685"
+          },
+          {
+            "kind": "scaled_loss_mismatch",
+            "reason": "a microbatch scaled loss is not its weight times its mean loss under the stated normalization",
+            "window_index": 3,
+            "position": 0,
+            "expected": 0.9995252747252747,
+            "actual": "0.4997626373626374"
+          },
+          {
+            "kind": "microbatch_weight_mismatch",
+            "reason": "a microbatch weight is not the stated normalization over the window that ran, so its gradient votes with the wrong share",
+            "window_index": 3,
+            "position": 1,
+            "expected": 0.51003663003663,
+            "actual": "0.255018315018315"
+          },
+          {
+            "kind": "scaled_loss_mismatch",
+            "reason": "a microbatch scaled loss is not its weight times its mean loss under the stated normalization",
+            "window_index": 3,
+            "position": 1,
+            "expected": 1.0251736263736262,
+            "actual": "0.5125868131868131"
+          },
+          {
+            "kind": "weight_sum_mismatch",
+            "reason": "the microbatch weights in a window do not sum to one, so the step is scaled by that sum instead of the stated normalization",
+            "window_index": 3,
+            "weight_sum": 0.5
+          }
+        ],
+        "missing_evidence": []
+      }
+    },
+    {
+      "variant": "grad accum steps inside window",
+      "detected": true,
+      "verdict": "FAILED",
+      "cases_run": 14,
+      "counterexample": {
+        "kind": "premature_optimizer_step",
+        "reason": "the optimizer stepped inside a window, before the accumulated gradient was complete",
+        "window_index": 0,
+        "position": 1,
+        "violation_count": 1,
+        "violations": [
+          {
+            "kind": "premature_optimizer_step",
+            "reason": "the optimizer stepped inside a window, before the accumulated gradient was complete",
+            "window_index": 0,
+            "position": 1
+          }
+        ],
+        "missing_evidence": []
+      }
+    },
+    {
+      "variant": "grad accum skips clipping",
+      "detected": true,
+      "verdict": "FAILED",
+      "cases_run": 14,
+      "counterexample": {
+        "kind": "clip_coefficient_mismatch",
+        "reason": "a window clip coefficient is not min(1, maximum norm over the accumulated norm)",
+        "window_index": 0,
+        "expected": 0.625,
+        "actual": "1.0",
+        "violation_count": 2,
+        "violations": [
+          {
+            "kind": "clip_coefficient_mismatch",
+            "reason": "a window clip coefficient is not min(1, maximum norm over the accumulated norm)",
+            "window_index": 0,
+            "expected": 0.625,
+            "actual": "1.0"
+          },
+          {
+            "kind": "grad_norm_after_clip_mismatch",
+            "reason": "a window states a clipped norm that is not the accumulated norm times the clip coefficient, so the update length is not the stated one",
+            "window_index": 0,
+            "expected": 1.0,
+            "actual": "1.6"
           }
         ],
         "missing_evidence": []

@@ -23,8 +23,10 @@ parallel schedule whose bubble fraction and peak held
 activations recompute from the stated stage times, and a
 rollout weight sync whose shard deliveries, worker
 applies, pinned trajectory versions, and staleness
-admission recompute from the stated syncs, checked with
-holds.frames.
+admission recompute from the stated syncs, and gradient
+accumulation windows whose microbatch weights, partial
+window scaling, clipping, and optimizer steps recompute
+from the stated windows, checked with holds.frames.
 
 The split functions are ordinary code. The contract next to each
 one is the part a reviewer reads: no id, group, or time leakage
@@ -50,6 +52,7 @@ from holds import (aggregation_contract, as_of_join_contract,
                    moe_routing_contract,
                    pipeline_parallel_contract,
                    rollout_weight_sync_contract,
+                   gradient_accumulation_contract,
                    reconciliation_contract,
                    schema_evolution_contract,
                    separation_contract)
@@ -2247,4 +2250,220 @@ def build_rollout_weight_sync(spec: dict):
             if staleness else 0.0,
         "total_bytes_transferred":
             len(syncs) * num_workers * weight_bytes,
+    }
+
+
+# Gradient accumulation windows. Four microbatches of
+# eight sequences accumulate into one optimizer step,
+# three full windows and a partial final window of two
+# microbatches at the end of the epoch. Valid tokens
+# vary per microbatch, as padding and masking make them
+# do, so under the token mean normalization each
+# microbatch votes with its share of the window tokens
+# and the partial window scales by its own tokens, not
+# by the full accumulation count. Gradients zero before
+# each window, clipping runs once on the accumulated
+# gradient (two windows clip, two do not), and the
+# optimizer steps once per window at the warmup rate
+# for that step. The builder states the windows, their
+# microbatches, and the summaries recomputed from them.
+GRAD_ACCUM_MODEL_REVISION = "model-v7"
+GRAD_ACCUM_TOKENIZER_REVISION = "tok-v3"
+GRAD_ACCUM_NORMALIZATION = "token_mean"
+GRAD_ACCUM_STEPS = 4
+GRAD_ACCUM_SEQUENCES = 8
+GRAD_ACCUM_MAX_SEQUENCE_LENGTH = 512
+GRAD_ACCUM_BASE_LEARNING_RATE = 0.002
+GRAD_ACCUM_WARMUP_STEPS = 50
+GRAD_ACCUM_MAX_GRAD_NORM = 1.0
+GRAD_ACCUM_INITIAL_STEP = 40
+GRAD_ACCUM_WINDOW_SIZES = [4, 4, 4, 2]
+GRADIENT_ACCUMULATION_SPEC = {
+    "model_revision": GRAD_ACCUM_MODEL_REVISION,
+    "tokenizer_revision": GRAD_ACCUM_TOKENIZER_REVISION,
+    "normalization": GRAD_ACCUM_NORMALIZATION,
+    "accumulation_steps": GRAD_ACCUM_STEPS,
+    "sequences_per_microbatch": GRAD_ACCUM_SEQUENCES,
+    "max_sequence_length":
+        GRAD_ACCUM_MAX_SEQUENCE_LENGTH,
+    "base_learning_rate": GRAD_ACCUM_BASE_LEARNING_RATE,
+    "warmup_steps": GRAD_ACCUM_WARMUP_STEPS,
+    "max_grad_norm": GRAD_ACCUM_MAX_GRAD_NORM,
+    "initial_optimizer_step": GRAD_ACCUM_INITIAL_STEP,
+    "window_sizes": list(GRAD_ACCUM_WINDOW_SIZES),
+}
+
+_gradient_accumulation = gradient_accumulation_contract(
+    GRAD_ACCUM_MODEL_REVISION,
+    GRAD_ACCUM_TOKENIZER_REVISION,
+    GRAD_ACCUM_NORMALIZATION, GRAD_ACCUM_STEPS,
+    GRAD_ACCUM_SEQUENCES, GRAD_ACCUM_MAX_SEQUENCE_LENGTH,
+    GRAD_ACCUM_BASE_LEARNING_RATE,
+    GRAD_ACCUM_WARMUP_STEPS, GRAD_ACCUM_MAX_GRAD_NORM,
+    GRAD_ACCUM_INITIAL_STEP,
+    name="build_gradient_accumulation")
+
+
+def _gradient_accumulation_ensures(spec, result):
+    # The contract judges the record it is handed, so a
+    # builder that rewrites the geometry and then audits
+    # the rewrite would pass. Conservation of the stated
+    # revisions and geometry is the other half, as in
+    # the examples above.
+    if not isinstance(result, dict):
+        return False
+    for field in ("model_revision", "tokenizer_revision",
+                  "normalization", "accumulation_steps",
+                  "sequences_per_microbatch",
+                  "max_sequence_length",
+                  "base_learning_rate", "warmup_steps",
+                  "max_grad_norm",
+                  "initial_optimizer_step"):
+        if result.get(field) != spec.get(field):
+            return False
+    # The accumulation statement is the one the spec
+    # states, so the same builder runs the microbatch
+    # mean normalization or a different window geometry
+    # under its own stated geometry.
+    statement = gradient_accumulation_contract(
+        spec["model_revision"],
+        spec["tokenizer_revision"],
+        spec["normalization"],
+        spec["accumulation_steps"],
+        spec["sequences_per_microbatch"],
+        spec["max_sequence_length"],
+        spec["base_learning_rate"],
+        spec["warmup_steps"], spec["max_grad_norm"],
+        spec["initial_optimizer_step"])
+    return statement.ensures(spec, result)
+
+
+@contract(requires=_gradient_accumulation.requires,
+          ensures=_gradient_accumulation_ensures,
+          name="build_gradient_accumulation")
+def build_gradient_accumulation(spec: dict):
+    """Build a gradient accumulation record: windows of
+    the stated sizes accumulate microbatches whose
+    weights follow the stated normalization over the
+    window that ran, gradients zero before each window,
+    clipping runs once on the accumulated gradient, and
+    the optimizer steps once per window at the warmup
+    rate, with the summaries stated from the record.
+    The contract fails naming each violation when a
+    partial window scales by the full accumulation
+    count, the optimizer steps inside a window, or
+    clipping is skipped or run per microbatch."""
+    steps = spec["accumulation_steps"]
+    sequences = spec["sequences_per_microbatch"]
+    base_rate = spec["base_learning_rate"]
+    warmup = spec["warmup_steps"]
+    max_norm = spec["max_grad_norm"]
+    initial_step = spec["initial_optimizer_step"]
+    windows = []
+    microbatch_id = 0
+    cursor = 0.0
+    total_tokens = 0
+    total_loss_sum = 0.0
+    norms = [1.6, 0.8, 2.5, 0.5]
+    for index, size in enumerate(spec["window_sizes"]):
+        zeroed_at = cursor
+        entries = []
+        for _ in range(size):
+            valid = 2600 + (microbatch_id * 137) % 900
+            # Valid tokens stay inside the stated
+            # geometry however the spec sizes it.
+            valid = min(
+                valid,
+                sequences
+                * spec["max_sequence_length"])
+            loss_mean = 2.4 - 0.03 * microbatch_id
+            started = cursor + 0.1
+            entries.append({
+                "microbatch_id": microbatch_id,
+                "sequences": sequences,
+                "valid_tokens": valid,
+                "loss_sum": loss_mean * valid,
+                "loss_mean": loss_mean,
+                "weight": 0.0,
+                "scaled_loss": 0.0,
+                "optimizer_stepped": False,
+                "clipped": False,
+                "started_at": started,
+                "finished_at": started + 1.0,
+            })
+            cursor = started + 1.0
+            microbatch_id += 1
+        window_tokens = sum(
+            entry["valid_tokens"] for entry in entries)
+        weighted_loss = 0.0
+        for entry in entries:
+            if spec["normalization"] == "token_mean":
+                weight = entry["valid_tokens"] \
+                    / window_tokens
+            else:
+                weight = 1.0 / size
+            entry["weight"] = weight
+            entry["scaled_loss"] = \
+                weight * entry["loss_mean"]
+            weighted_loss += entry["scaled_loss"]
+            total_loss_sum += entry["loss_sum"]
+        total_tokens += window_tokens
+        norm_before = norms[index % len(norms)] \
+            * max_norm
+        coefficient = min(1.0, max_norm / norm_before)
+        clipped_at = cursor + 0.1
+        step_at = clipped_at + 0.1
+        step = initial_step + index
+        if warmup:
+            rate = base_rate * min(
+                1.0, (step + 1) / warmup)
+        else:
+            rate = base_rate
+        windows.append({
+            "window_id": index,
+            "optimizer_step": step,
+            "microbatches": entries,
+            "gradient_zeroed_before": True,
+            "gradient_zeroed_at": zeroed_at,
+            "grad_norm_before_clip": norm_before,
+            "clip_coefficient": coefficient,
+            "grad_norm_after_clip":
+                norm_before * coefficient,
+            "clipped_at": clipped_at,
+            "optimizer_stepped": True,
+            "optimizer_step_at": step_at,
+            "learning_rate": rate,
+            "microbatch_count": size,
+            "valid_tokens": window_tokens,
+            "weighted_loss": weighted_loss,
+            "partial": size < steps,
+        })
+        cursor = step_at + 0.1
+    microbatches = sum(spec["window_sizes"])
+    return {
+        "model_revision": spec["model_revision"],
+        "tokenizer_revision":
+            spec["tokenizer_revision"],
+        "normalization": spec["normalization"],
+        "accumulation_steps": steps,
+        "sequences_per_microbatch": sequences,
+        "max_sequence_length":
+            spec["max_sequence_length"],
+        "base_learning_rate": base_rate,
+        "warmup_steps": warmup,
+        "max_grad_norm": max_norm,
+        "initial_optimizer_step": initial_step,
+        "windows": windows,
+        "window_count": len(windows),
+        "microbatch_count": microbatches,
+        "optimizer_steps": len(windows),
+        "total_valid_tokens": total_tokens,
+        "total_sequences": microbatches * sequences,
+        "partial_windows": sum(
+            1 for size in spec["window_sizes"]
+            if size < steps),
+        "mean_loss": total_loss_sum / total_tokens,
+        "final_optimizer_step":
+            initial_step + len(windows),
+        "effective_batch_sequences": steps * sequences,
     }
